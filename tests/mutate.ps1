@@ -296,6 +296,51 @@ $mutations = @(
 if ($Only) { $mutations = @($mutations | Where-Object { $_.Name -eq $Only }) }
 if (-not $mutations.Count) { Write-Host "no mutation by that name" -ForegroundColor Red; exit 2 }
 
+# Leftovers from an earlier mutation hold the binary open, and Windows will
+# not let cargo replace a running exe: the build dies with "Access is denied.
+# (os error 5)", or - when the lock clears mid-build - leaves a silently stale
+# binary that reports a mutation as uncaught when it was never built.
+#
+# This has to run BEFORE the build, which is the only place it can help. It
+# used to run after one, where the comment claiming it prevented a stale build
+# was true of the NEXT build and no use at all to the one that had just died on
+# the lock - so in the single situation it was written for, the throw jumped
+# over it and it never ran. That is what took the 2026-11-15 run down after
+# five of thirty mutations.
+#
+# Only ever this runner's own target directory, never the repo's and never
+# WindowsApps. The daily driver on a dev machine runs from the repo's target,
+# and an earlier version of this sweep would have killed it mid-session; it
+# never fired only because a corrupted string in the path matched nothing.
+# The filter is that safety property, not an optimisation - keep it.
+function Stop-LeftoverApps {
+  $mine = @(Get-CimInstance Win32_Process | Where-Object {
+    $_.Name -like "gterminal*" -and
+    $_.ExecutablePath -like "$target*" -and
+    $_.ExecutablePath -notlike "*WindowsApps*"
+  })
+  foreach ($p in $mine) {
+    Write-Host "   stopping a leftover gterminal (pid $($p.ProcessId)) that still holds the binary" -ForegroundColor DarkYellow
+    Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+  }
+
+  # Stop-Process returns before the handles are released, and waiting for the
+  # pids to vanish is not enough either - a dying process keeps its image
+  # mapped for a moment longer. So ask the filesystem the question cargo is
+  # about to ask: can this file be replaced?
+  $exe = Join-Path $target "debug\gterminal.exe"
+  if (-not (Test-Path $exe)) { return }
+  $deadline = (Get-Date).AddSeconds(30)
+  while ((Get-Date) -lt $deadline) {
+    try {
+      $h = [IO.File]::Open($exe, 'Open', 'ReadWrite', 'None')
+      $h.Close()
+      return
+    } catch { Start-Sleep -Milliseconds 250 }
+  }
+  Write-Host "   $exe is still locked after 30s - the build is about to fail on it" -ForegroundColor Yellow
+}
+
 # The suites do not all run the same binary. The visual scenes take one
 # on the command line; lifecycle and typing run the repo's own debug
 # build from its default location. Building only one of those is how a
@@ -318,6 +363,7 @@ function Build-For {
     #
     # Nothing here writes to the repo's target now, so nothing here has to
     # kill anything to get at it.
+    Stop-LeftoverApps
     $env:CARGO_TARGET_DIR = $target
     try {
       & npm run build 2>&1 | Out-Null
@@ -337,15 +383,6 @@ function Build-For {
 
     $exe = Join-Path $target "debug\gterminal.exe"
     if (-not (Test-Path $exe)) { throw "build produced no binary at $exe" }
-    # Leftovers from an earlier mutation hold this file open and turn the
-    # next build into a silently stale binary - which reports a mutation
-    # as uncaught when it was never built. Only ever this runner's own
-    # target, never the repo's and never WindowsApps.
-    Get-CimInstance Win32_Process | Where-Object {
-      $_.Name -like "gterminal*" -and
-      $_.ExecutablePath -like "$target*" -and
-      $_.ExecutablePath -notlike "*WindowsApps*"
-    } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     return $exe
   } finally { Pop-Location }
 }
@@ -385,6 +422,10 @@ function Invoke-Check {
 }
 
 $uncaught = @()
+# Kept apart from $uncaught: "nobody caught this" is a verdict about a test,
+# "this would not build" is a verdict about the run. Reporting the second as
+# the first is how a broken runner reads as a rotted guard.
+$unbuilt = @()
 foreach ($m in $mutations) {
   $path = Join-Path $repo $m.File
   $original = Get-Content $path -Raw
@@ -410,15 +451,29 @@ foreach ($m in $mutations) {
     # and cargo test compiles what it runs. Sending them through Build-For
     # would also make a mutation that does not compile abort the whole run
     # instead of being reported as the one entry it is.
+    $buildError = $null
     if ($m.Check -eq "bundle") { Push-Location $repo; & npm run build 2>&1 | Out-Null; Pop-Location }
     elseif ($m.Check -eq "rust" -or $m.Check -eq "node") { }
-    else { $exe = Build-For $m.Check }
-    $r = Invoke-Check $m.Check $exe
-    if ($r.Failed) {
-      Write-Host "   caught by $($m.Check)" -ForegroundColor Green
+    else {
+      # A mutation that cannot be built is one entry, the same way a
+      # mutation that does not compile is for the checks routed around
+      # Build-For above. It used to end the run: a single locked binary
+      # left 25 of the 30 mutations never attempted, and reported it as
+      # one red X indistinguishable from a guard having rotted.
+      try { $exe = Build-For $m.Check }
+      catch { $buildError = $_.Exception.Message }
+    }
+    if ($buildError) {
+      Write-Host "   could not build: $buildError" -ForegroundColor Yellow
+      $unbuilt += "$($m.Name): could not build - $buildError"
     } else {
-      Write-Host "   NOT CAUGHT - $($m.Check) passed with this broken on purpose" -ForegroundColor Red
-      $uncaught += "$($m.Name): $($m.Check) did not notice"
+      $r = Invoke-Check $m.Check $exe
+      if ($r.Failed) {
+        Write-Host "   caught by $($m.Check)" -ForegroundColor Green
+      } else {
+        Write-Host "   NOT CAUGHT - $($m.Check) passed with this broken on purpose" -ForegroundColor Red
+        $uncaught += "$($m.Name): $($m.Check) did not notice"
+      }
     }
   } finally {
     # Always, whatever happened. A mutation left behind is a bug shipped.
@@ -435,10 +490,20 @@ try {
   & cargo build --manifest-path src-tauri/Cargo.toml 2>&1 | Out-Null
 } finally { Pop-Location }
 
+if ($unbuilt.Count) {
+  Write-Host ""
+  Write-Host "mutations that never got as far as being tested:" -ForegroundColor Yellow
+  $unbuilt | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }
+}
 if ($uncaught.Count) {
   Write-Host ""
   Write-Host "mutations nobody caught:" -ForegroundColor Red
   $uncaught | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+  exit 1
+}
+if ($unbuilt.Count) {
+  Write-Host ""
+  Write-Host "every mutation that was tested was caught, but $($unbuilt.Count) could not be built" -ForegroundColor Yellow
   exit 1
 }
 Write-Host ""
