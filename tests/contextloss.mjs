@@ -92,12 +92,12 @@ function probe(scenario) {
   const main = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
   check(
     "a context loss schedules a WebGL recovery",
-    /onContextLoss\([\s\S]{0,800}scheduleWebglRecovery\(tab\)/.test(main),
+    /onContextLoss\([\s\S]{0,1200}scheduleWebglRecovery\(tab\)/.test(main),
     "guardWebglContext must try to recover after a loss"
   );
   check(
     "the recovery re-creates the WebGL addon",
-    /function scheduleWebglRecovery[\s\S]{0,600}new WebglAddon\(\)/.test(main),
+    /function scheduleWebglRecovery[\s\S]{0,1200}new WebglAddon\(\)/.test(main),
     "scheduleWebglRecovery must attempt a fresh WebglAddon"
   );
   check(

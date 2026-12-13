@@ -1372,28 +1372,7 @@ fn on_any_window_event(win: &tauri::Window, event: &tauri::WindowEvent) {
         // A window that has gone cannot own a session. Released here
         // rather than from the page, because a window can also be
         // destroyed without its JavaScript getting a say.
-        tauri::WindowEvent::Destroyed => {
-            if let Some(state) = handle.try_state::<PtyManager>() {
-                let mine: Vec<u32> = state
-                    .owners
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|(_, owner)| *owner == &label)
-                    .map(|(id, _)| *id)
-                    .collect();
-                for id in mine {
-                    state.owners.lock().unwrap().remove(&id);
-                    let stream = state.attached.lock().unwrap().remove(&id);
-                    if let Some(mut stream) = stream {
-                        let _ = mux::write_line(
-                            &mut stream,
-                            &serde_json::to_value(Request::Detach).unwrap(),
-                        );
-                    }
-                }
-            }
-        }
+        tauri::WindowEvent::Destroyed => release_window_sessions(&handle, &label),
         // Closing the last window hides it to the tray, which is what
         // keeps the summon hotkey worth having. Closing any other simply
         // closes it.
@@ -1413,6 +1392,109 @@ fn on_any_window_event(win: &tauri::Window, event: &tauri::WindowEvent) {
         }
         _ => {}
     }
+}
+
+/// Detach every session a window holds, so they read as free again.
+fn release_window_sessions(handle: &AppHandle, label: &str) {
+    let Some(state) = handle.try_state::<PtyManager>() else { return };
+    let mine: Vec<u32> = state
+        .owners
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, owner)| owner.as_str() == label)
+        .map(|(id, _)| *id)
+        .collect();
+    for id in mine {
+        state.owners.lock().unwrap().remove(&id);
+        let stream = state.attached.lock().unwrap().remove(&id);
+        if let Some(mut stream) = stream {
+            let _ = mux::write_line(&mut stream, &serde_json::to_value(Request::Detach).unwrap());
+        }
+    }
+}
+
+/// When a window's renderer was last brought back, per window.
+static RENDERER_RELOADED: Mutex<Option<HashMap<String, std::time::Instant>>> = Mutex::new(None);
+
+/// Bring a window back when its renderer dies, and record why it died.
+///
+/// A dead renderer is WebView2's grey "This page is having a problem"
+/// page with a sad face. The host process lives on, so no window event
+/// fires and the page cannot log its own death: until this, the only
+/// remedy was restarting the app and the only record was nothing.
+///
+/// The sessions are safe in the daemon, so recovery is a reload. That
+/// is not enough by itself: this process still holds the dead page's
+/// attach connections, so the daemon reports those sessions as attached
+/// and a fresh page skips every one of them (see `adoptable` in
+/// restore.ts). Release them first, as a destroyed window would.
+///
+/// At most one reload per window every 30s. A page that crashes as it
+/// loads stays on the sad face rather than flickering forever, and the
+/// log says so.
+#[cfg(windows)]
+fn watch_renderer(webview: &tauri::Webview) {
+    let handle = webview.app_handle().clone();
+    let label = webview.label().to_string();
+    let _ = webview.with_webview(move |pw| unsafe {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2ProcessFailedEventArgs2, COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+        };
+        use webview2_com::ProcessFailedEventHandler;
+        use windows::core::Interface;
+        let Ok(core) = pw.controller().CoreWebView2() else { return };
+        let mut token = Default::default();
+        let _ = core.add_ProcessFailed(
+            &ProcessFailedEventHandler::create(Box::new(move |sender, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut kind = Default::default();
+                args.ProcessFailedKind(&mut kind)?;
+                let (mut reason, mut exit) = (Default::default(), 0i32);
+                if let Ok(more) = args.cast::<ICoreWebView2ProcessFailedEventArgs2>() {
+                    let _ = more.Reason(&mut reason);
+                    let _ = more.ExitCode(&mut exit);
+                }
+                let renderer = kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED;
+                let reload = renderer && {
+                    let mut seen = RENDERER_RELOADED.lock().unwrap();
+                    let seen = seen.get_or_insert_with(HashMap::new);
+                    let now = std::time::Instant::now();
+                    let recent = seen
+                        .get(&label)
+                        .is_some_and(|t| now.duration_since(*t) < std::time::Duration::from_secs(30));
+                    if !recent {
+                        seen.insert(label.clone(), now);
+                    }
+                    !recent
+                };
+                // Kind, reason and exit code are WebView2's own numbers:
+                // COREWEBVIEW2_PROCESS_FAILED_KIND / _REASON, and the
+                // process's NTSTATUS (e.g. -1073741819 = access violation,
+                // -536870904 = out of memory).
+                let _ = log_ui(
+                    serde_json::json!({
+                        "t": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                        "ev": "error.webview",
+                        "window": label,
+                        "kind": kind.0,
+                        "reason": reason.0,
+                        "exitCode": exit,
+                        "reloaded": reload,
+                    })
+                    .to_string(),
+                );
+                if reload {
+                    release_window_sessions(&handle, &label);
+                    if let Some(core) = sender {
+                        core.Reload()?;
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
+    });
 }
 
 /// Is this window the one the user is looking at?
@@ -1633,6 +1715,15 @@ pub fn run() {
     }
     builder
         .on_window_event(|win, event| on_any_window_event(win, event))
+        // Every webview, including windows the page opens later.
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("renderer-watch")
+                .on_webview_ready(|_webview| {
+                    #[cfg(windows)]
+                    watch_renderer(&_webview);
+                })
+                .build(),
+        )
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         // Toasts for a command that finished while nobody was looking.

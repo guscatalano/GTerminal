@@ -1,0 +1,74 @@
+<!doctype html>
+<!--
+  How many WebGL terminals can one page hold?
+
+  Driven by tests/webglbudget.mjs. Chromium allows a page 16 live WebGL
+  contexts and takes the oldest when a 17th is made. scenario=everytab is
+  the old app: 17 terminals, each with WebGL, and a lost context re-created
+  two seconds later the way scheduleWebglRecovery did - which should take
+  the next one, and so on. scenario=budget&max=N gives only N of the 17
+  WebGL, as budgetWebgl() does, and should lose nothing.
+
+  Reports: webgl (ok|none), losses (context losses seen), writes (how many
+  of the 17 terminals took a write at the end).
+-->
+<meta charset="utf-8" />
+<link rel="stylesheet" href="../../node_modules/@xterm/xterm/css/xterm.css" />
+<style>
+  body { margin: 0; background: #101020; }
+  .t { width: 320px; height: 60px; display: inline-block; }
+  #verdict { font: 14px monospace; color: #000; background: #fff; }
+</style>
+<div id="verdict">RESULT pending</div>
+<div id="terms"></div>
+<script type="module">
+  import { Terminal } from "../../node_modules/@xterm/xterm/lib/xterm.mjs";
+  import { WebglAddon } from "../../node_modules/@xterm/addon-webgl/lib/addon-webgl.mjs";
+
+  const report = (t) => (document.getElementById("verdict").textContent = t);
+  window.addEventListener("error", (e) => report(`RESULT threw ${e.message}`));
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const q = new URLSearchParams(location.search);
+  const scenario = q.get("scenario");
+  const max = Number(q.get("max") ?? "17");
+
+  (async () => {
+    if (!document.createElement("canvas").getContext("webgl2")) {
+      report("RESULT webgl=none losses=0 writes=0");
+      return;
+    }
+    let losses = 0;
+    const terms = [];
+    const attach = (term) => {
+      const addon = new WebglAddon();
+      term.loadAddon(addon);
+      addon.onContextLoss(() => {
+        losses++;
+        addon.dispose();
+        // The old recovery: try again two seconds later, whether or not
+        // anyone is looking at this terminal.
+        if (scenario === "everytab") setTimeout(() => attach(term), 2000);
+      });
+    };
+    for (let i = 0; i < 17; i++) {
+      const el = document.createElement("div");
+      el.className = "t";
+      document.getElementById("terms").appendChild(el);
+      const term = new Terminal({ cols: 30, rows: 3, fontFamily: "monospace", fontSize: 12 });
+      term.open(el);
+      if (scenario === "everytab" || i >= 17 - max) attach(term);
+      term.write(`terminal ${i}\r\n`);
+      terms.push(term);
+      await sleep(50);
+    }
+    await sleep(18000);
+    let writes = 0;
+    for (const t of terms) {
+      try {
+        t.write("x");
+        writes++;
+      } catch {}
+    }
+    report(`RESULT webgl=ok losses=${losses} writes=${writes}`);
+  })();
+</script>
