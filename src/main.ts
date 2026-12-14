@@ -46,6 +46,7 @@ import {
   sessionState,
 } from "./restore";
 import type { SessionState } from "./restore";
+import { webglEvictions, WEBGL_MAX_LIVE } from "./webglbudget";
 import { SHORTCUTS } from "./shortcuts";
 import { daemonAction, shellsAtRisk, daemonNotice } from "./daemon";
 import { normalizeCloseMode, CLOSE_CHOICES } from "./closebehavior";
@@ -2864,6 +2865,9 @@ function guardWebglContext(tab: Tab) {
   const addon = tab.webgl;
   if (!addon) return;
   addon.onContextLoss(() => {
+    // An addon the budget already retired is not this tab's renderer any
+    // more; its loss is nothing to recover from.
+    if (tab.webgl !== addon) return;
     logUi("render.contextloss", { id: tab.id });
     addon.dispose();
     if (tab.webgl === addon) tab.webgl = undefined; // xterm falls back to DOM.
@@ -2876,6 +2880,53 @@ function guardWebglContext(tab: Tab) {
     // after I killed DWM" report. Try to recover.
     scheduleWebglRecovery(tab);
   });
+}
+
+/// When each tab was last on screen, for choosing whose WebGL goes first.
+const webglShown = new Map<number, number>();
+
+/// The panes on screen: every leaf of the active tab's layout.
+function visibleTabIds(): Set<number> {
+  if (activeId === null) return new Set();
+  const key = paneTab.get(activeId) ?? activeId;
+  return new Set(leavesOf(treeOf(key)));
+}
+
+/// Keep the window's WebGL contexts inside WEBGL_MAX_LIVE.
+///
+/// Whatever is on screen gets WebGL; past the budget, the tabs shown
+/// longest ago give theirs up and fall back to the DOM renderer, which
+/// costs nothing while hidden. They get WebGL back when shown. Without
+/// this every tab held a context, and past 16 Chromium started taking
+/// them - see webglbudget.ts for the ring that made.
+function budgetWebgl() {
+  if (effRenderer() === "dom") return;
+  const visible = visibleTabIds();
+  const now = performance.now();
+  for (const id of visible) {
+    webglShown.set(id, now);
+    const t = tabs.get(id);
+    if (t && !t.webgl) {
+      try {
+        const addon = new WebglAddon();
+        t.term.loadAddon(addon);
+        t.webgl = addon;
+        guardWebglContext(t);
+      } catch {
+        t.webgl = undefined;
+      }
+    }
+  }
+  const live = [...tabs.values()].filter((t) => t.webgl).map((t) => t.id);
+  for (const id of webglEvictions(live, visible, webglShown, WEBGL_MAX_LIVE)) {
+    const t = tabs.get(id);
+    const addon = t?.webgl;
+    if (!t || !addon) continue;
+    t.webgl = undefined; // first, so the guard ignores this addon's loss
+    window.clearTimeout(t.webglRetryTimer);
+    addon.dispose();
+    logUi("render.webgl.parked", { id, live: live.length });
+  }
 }
 
 /// The most attempts a single run of losses gets before the tab is left on
@@ -2896,6 +2947,10 @@ function scheduleWebglRecovery(tab: Tab) {
   tab.webglRetryTimer = window.setTimeout(() => {
     // Gone, switched to DOM on purpose, or already back: nothing to do.
     if (!tabs.has(tab.id) || effRenderer() === "dom" || tab.webgl) return;
+    // Only a tab on screen climbs back. Re-creating a hidden tab's context
+    // is what kept the eviction ring going (see webglbudget.ts); a hidden
+    // tab gets one from budgetWebgl() when it is shown again.
+    if (!visibleTabIds().has(tab.id)) return;
     tab.webglTries = tries + 1;
     try {
       const addon = new WebglAddon();
@@ -2904,6 +2959,7 @@ function scheduleWebglRecovery(tab: Tab) {
       guardWebglContext(tab); // a fresh loss re-enters this same recovery
       if (tab.id === activeId) tab.term.refresh(0, tab.term.rows - 1);
       logUi("render.webgl.recovered", { id: tab.id, tries: tab.webglTries });
+      budgetWebgl();
       // Only call it a real recovery once the context has held for a while:
       // a GPU still settling can accept the addon and drop it a frame later,
       // and resetting the budget then would let that loop. Reset only if
@@ -2935,16 +2991,9 @@ function applyAppearance() {
   const wantWebgl = effRenderer() !== "dom";
   for (const tab of tabs.values()) {
     if (!wantWebgl && tab.webgl) {
-      tab.webgl.dispose();
+      const addon = tab.webgl;
       tab.webgl = undefined;
-    } else if (wantWebgl && !tab.webgl) {
-      try {
-        tab.webgl = new WebglAddon();
-        tab.term.loadAddon(tab.webgl);
-        guardWebglContext(tab);
-      } catch {
-        tab.webgl = undefined;
-      }
+      addon.dispose();
     }
     tab.term.options.theme = t.xterm;
     tab.term.options.fontFamily = effFont();
@@ -2954,6 +3003,7 @@ function applyAppearance() {
     tab.term.options.cursorBlink = effCursorBlink();
     if (tab.id === activeId) fitTab(tab);
   }
+  budgetWebgl();
 }
 
 function applyTheme(key: string) {
@@ -3867,6 +3917,7 @@ function setActive(id: number) {
   for (const [k, root] of tabRoots) root.classList.toggle("active", k === key);
   for (const [tid, t] of tabs) t.button.classList.toggle("active", tid === key);
   fitPanes(key);
+  budgetWebgl();
   markFocus(key);
   const focusedTerm = tabs.get(focused)?.term;
   focusedTerm?.focus();
@@ -5745,6 +5796,12 @@ async function createTab(
   });
 
   tabs.set(id, tab);
+  // A new tab is born with WebGL so it draws at once; if that puts the
+  // window over budget, a hidden tab gives its context up now rather than
+  // Chromium taking one later. Counted as just shown, so that tab is an
+  // older one and not this one, which is about to be put on screen.
+  webglShown.set(id, performance.now());
+  budgetWebgl();
   const backlog = pending.get(id);
   if (backlog) {
     pending.delete(id);
@@ -6196,6 +6253,8 @@ function removeTab(id: number, closeWindowIfLast = true) {
   const remaining = dropLeaf(treeOf(key), id);
   tabs.delete(id);
   paneTab.delete(id);
+  webglShown.delete(id);
+  window.clearTimeout(tab.webglRetryTimer);
   tab.term.dispose();
   tab.pane.remove();
 
@@ -12624,6 +12683,10 @@ async function main() {
   }
   if (tabCount() === 0) await createTab();
   refreshChrome();
+  // One line per page start. A reload after a dead renderer is otherwise
+  // invisible from outside: whether it took its sessions back or opened
+  // a fresh shell is the difference between recovered and lost tabs.
+  logUi("window.boot", { adopted: adoptable.length, tabs: tabCount() });
   // Last, and never blocking: the window works, one thing in it may not.
   void checkDaemonVersion(sessions);
   suggestThemesOnce(freshInstall);

@@ -127,7 +127,7 @@ if (-not $Yes) {
 # launches and thousands of synthetic keystrokes in a single session, a
 # fresh process does not inherit it. Isolation is cheaper than the next
 # five theories, and scenes are independent by nature anyway.
-$scenes = @("pwsh", "paste", "cmd", "switch", "restore", "restore-none", "restore-zero", "restore-again", "copy", "hover", "clipboard", "cliphist", "tui", "multiwindow", "twowindows", "preview", "movetab", "lastfocused", "vim", "copilot", "copilot-mcp", "ctrlc", "altscreen", "tui-bg", "tui-dom", "tui-fast", "reboot", "decrqm", "closeall", "newwindow", "replayquery", "ghost", "pasteonce", "pastecontent", "selectionlives", "selectright", "selectmax", "pasteboth", "tabkeys", "maxtop", "tray", "tuicopy", "notify", "copyselect", "opensearch")
+$scenes = @("pwsh", "paste", "cmd", "switch", "restore", "restore-none", "restore-zero", "restore-again", "copy", "hover", "clipboard", "cliphist", "tui", "multiwindow", "twowindows", "preview", "movetab", "lastfocused", "vim", "copilot", "copilot-mcp", "ctrlc", "altscreen", "tui-bg", "tui-dom", "tui-fast", "reboot", "decrqm", "closeall", "newwindow", "replayquery", "ghost", "pasteonce", "pastecontent", "selectionlives", "selectright", "selectmax", "pasteboth", "tabkeys", "maxtop", "tray", "tuicopy", "notify", "copyselect", "opensearch", "rendererdeath", "webglring")
 if (-not $Only) {
   $badScenes = @()
   foreach ($s in $scenes) {
@@ -1210,6 +1210,78 @@ if ($Only) {
 # captured early and a "new tab" frame captured late disagreed about in
 # the ghost scene, reading as 3.2% of ghosting that was really the hint.
 $baseCfg = '"grace_minutes":5,"prediction":"off","summon_hotkey":"Control+Alt+F9","close_action":"hide","bell":"none","themes_hint_shown":true,"shortcuts_hint_shown":true'
+
+# ══ scene: renderer death ══════════════════════════════════════════════
+# WebView2's renderer can die while the window lives on, and what is left
+# is its grey "This page is having a problem" page with a sad face: every
+# tab gone from view, though the shells are fine in the daemon. Nothing
+# noticed and nothing was logged. Kill the renderer the way a crash would
+# and require the window to say so in ui.log and come back holding the
+# same session, not a fresh shell and not an empty window.
+if (-not $Only -or $Only -eq "rendererdeath") {
+  $ctx = Start-App "{$baseCfg,`"default_shell`":`"pwsh`",`"ui_log`":`"full`"}"
+  $null = Wait-Prompt 1
+  $before = @(Daemon-Sessions | Where-Object { $_.attached })
+  $all = Get-CimInstance Win32_Process
+  $browser = @($all | Where-Object { $_.Name -eq 'msedgewebview2.exe' -and $_.ParentProcessId -eq $ctx.App.Id })
+  $renderers = @($all | Where-Object {
+    $_.Name -eq 'msedgewebview2.exe' -and $_.CommandLine -match '--type=renderer' -and
+    ($browser.ProcessId -contains $_.ParentProcessId) })
+  if (-not $before.Count) { Fail "rendererdeath" "no attached session before the kill - nothing below was tested" }
+  elseif (-not $renderers.Count) { Fail "rendererdeath" "found no renderer under the window's WebView2 - nothing below was tested" }
+  else {
+    Write-Host ("  killing renderer(s) {0}; attached before: {1}" -f ($renderers.ProcessId -join ","), ($before.id -join ",")) -ForegroundColor DarkGray
+    foreach ($r in $renderers) { Stop-Process -Id $r.ProcessId -Force -ErrorAction SilentlyContinue }
+    $logged = Wait-Until { @(Ui-Events "error.webview").Count -gt 0 } 20 "an error.webview line"
+    $ev = @(Ui-Events "error.webview") | Select-Object -First 1
+    if ($logged -and $ev.reloaded) { Pass "rendererdeath: the dead renderer is logged and the page reloaded (kind=$($ev.kind) reason=$($ev.reason) exit=$($ev.exitCode))" }
+    else { Dump-UiLog 15; Fail "rendererdeath" "a killed renderer left no error.webview line with reloaded=true" }
+    # Wait for the reloaded page to finish starting, not for "attached":
+    # the dead page's own connection keeps the session reading attached
+    # throughout, so polling that passes before the new page has done
+    # anything - which is how a first version passed with the fix removed.
+    $want = @($before.id)
+    $booted = Wait-Until { @(Ui-Events "window.boot").Count -ge 2 } 45 "the reloaded page's window.boot line"
+    $boot = @(Ui-Events "window.boot") | Select-Object -Last 1
+    $after = @(Daemon-Sessions)
+    $same = @($want | Where-Object { $id = $_; $after | Where-Object { $_.id -eq $id -and $_.attached } }).Count -eq $want.Count
+    if ($booted -and $boot.adopted -eq $want.Count -and $same -and $after.Count -eq $before.Count) { Pass "and the reloaded window took back session(s) $($want -join ',') rather than starting fresh" }
+    else {
+      Write-Host ("  boot: adopted={0} tabs={1}; after: {2}" -f $boot.adopted, $boot.tabs, (($after | ForEach-Object { "$($_.id)(attached=$($_.attached))" }) -join " ")) -ForegroundColor DarkGray
+      Fail "rendererdeath" "after the reload the window did not reattach its session(s)"
+    }
+  }
+  Stop-App $ctx
+}
+
+# ══ scene: more tabs than WebGL contexts ═══════════════════════════════
+# Chromium gives a page 16 WebGL contexts and takes the oldest when a 17th
+# is made. Every tab used to own one, so 17 tabs started a ring: a tab
+# lost its context, recovery made a new one, that took the next tab's -
+# one every five seconds, forever, and a white terminal with a small sad
+# face whenever it reached the tab on screen. Seventeen restored shells,
+# then forty seconds of ui.log: no context may be lost.
+if (-not $Only -or $Only -eq "webglring") {
+  $cfg = "{$baseCfg,`"default_shell`":`"cmd`",`"restore_prompt`":false,`"ui_log`":`"full`"}"
+  $seed = Seed-Daemon 17 $cfg
+  $ctx = Start-AppSeeded $seed
+  $ctx.Pids += @($seed.Daemon.Id)
+  $restored = Wait-Until { @(Daemon-Sessions | Where-Object { $_.attached }).Count -ge 17 } 90 "all 17 sessions attached"
+  if (-not $restored) { Fail "webglring" "the 17 seeded sessions never all attached - nothing below was tested" }
+  else {
+    $t0 = @(Ui-Events "render.contextloss").Count
+    Start-Sleep -Seconds 40
+    $lost = @(Ui-Events "render.contextloss")
+    $parked = @(Ui-Events "render.webgl.parked")
+    Write-Host ("  context losses: {0} ({1} during the watch); hidden tabs parked off WebGL: {2}" -f $lost.Count, ($lost.Count - $t0), $parked.Count) -ForegroundColor DarkGray
+    if ($lost.Count -eq 0) { Pass "webglring: 17 tabs and not one WebGL context lost in 40s" }
+    else {
+      Dump-UiLog 12 'render\.'
+      Fail "webglring" ("{0} WebGL context(s) lost with 17 tabs open - the eviction ring" -f $lost.Count)
+    }
+  }
+  Stop-App $ctx
+}
 
 # ══ scene: powershell ══════════════════════════════════════════════════
 if (-not $Only -or $Only -eq "pwsh") {
