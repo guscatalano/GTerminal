@@ -3330,7 +3330,14 @@ fn start_session(
         // The D is emitted at the start of every prompt, which puts one
         // above the first command; feed() ignores a D with no open block,
         // so the phantom costs nothing.
-        cmd.args(["/K", "prompt $E]133;D$E\\$E]133;A$E\\$E]9;9;$P$E\\$P$G$E]133;B$E\\"]);
+        //
+        // `prompt` and its value are separate arguments on purpose. As one
+        // ("prompt $E]...") the space got it quoted, and Windows quoting
+        // doubles a backslash before the closing quote - this one ends in
+        // ESC \ - while cmd /K reads its command line as written. So cmd
+        // printed the second backslash after every prompt: `C:\Users\you>\`.
+        // The value has no spaces, so it goes unquoted and arrives intact.
+        cmd.args(["/K", "prompt", "$E]133;D$E\\$E]133;A$E\\$E]9;9;$P$E\\$P$G$E]133;B$E\\"]);
         cmd.cwd(&cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env_remove("NO_COLOR");

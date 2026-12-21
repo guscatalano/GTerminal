@@ -1547,6 +1547,15 @@ if (-not $cmdSeen.Contains('\u001b]133;A')) {
 
 if ($cmdSeen.Contains('\u001b]133;A')) { Pass "cmd marks where its prompt begins" } else { Fail "cmd-marks" "no 133;A from cmd" }
 if ($cmdSeen.Contains('\u001b]133;B')) { Pass "and where typing starts" } else { Fail "cmd-marks" "no 133;B from cmd" }
+# The prompt ends in the B mark's terminator, ESC \ - the last character of
+# the argument. Passed as one argument with a space in it, it was quoted, and
+# Windows quoting doubles a backslash that sits before the closing quote; cmd
+# /K takes its command line as it is, so it printed the extra one, and every
+# cmd prompt read `C:\Users\you>\`. (Seen here as JSON: ESC is \u001b and a
+# backslash is \\.)
+if ($cmdSeen.Contains('\u001b]133;B\u001b\\') -and -not $cmdSeen.Contains('\u001b]133;B\u001b\\\\')) {
+  Pass "and the prompt ends at its terminator, with no stray backslash after it"
+} else { Fail "cmd-prompt" "the B mark is not followed by just ESC \ - cmd printed a stray backslash after its prompt" }
 if ($cmdSeen.Contains('\u001b]9;9;')) { Pass "and still reports its folder" } else { Fail "cmd-marks" "cmd stopped reporting its cwd" }
 # D after the command: the second prompt carries it, and it has to be
 # bare - a made-up code would be a lie the scrollbar then tells.
