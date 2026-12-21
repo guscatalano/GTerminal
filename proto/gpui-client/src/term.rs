@@ -1,0 +1,679 @@
+//! A terminal view: alacritty_terminal's grid, drawn by GPUI, fed by and
+//! answering to one daemon session.
+//!
+//! Replaces gpui-terminal's view, which drew one shaped glyph per cell,
+//! ignored the scroll position (so scrollback could never be seen), had
+//! selection, scrolling and mouse reporting as TODOs, and dropped the
+//! terminal's replies to the shell - a ConPTY shell waits forever for the
+//! answer to its cursor-position question. Kept from it: the key encoding
+//! and the colour palette (src/vendor).
+//!
+//! Drawing: per visible row, cells are grouped into runs of one style and
+//! each run is shaped once with every glyph forced to the cell width, so a
+//! row is a handful of shaping calls rather than one per character and the
+//! grid cannot drift. Backgrounds, selection and cursor are quads.
+
+use crate::vendor::colors::ColorPalette;
+use crate::vendor::input::keystroke_to_bytes;
+use alacritty_terminal::event::{Event as AlacEvent, EventListener};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::test::TermSize;
+use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor};
+use gpui::{
+    canvas, div, fill, outline, prelude::*, px, BorderStyle, Bounds, ClipboardItem, Context,
+    EventEmitter, FocusHandle, Font, FontFeatures, FontStyle, FontWeight, Hsla, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollWheelEvent,
+    SharedString, Task, TextRun, UnderlineStyle, Window,
+};
+use parking_lot::Mutex;
+use serde_json::json;
+use std::cell::Cell as StdCell;
+use std::io::Write;
+use std::net::TcpStream;
+use std::rc::Rc;
+use std::sync::Arc;
+
+/// What the view tells whoever holds it.
+pub enum TermEvent {
+    Title(String),
+    /// The stream ended: the shell exited, the tab was closed, or another
+    /// window took the session.
+    Exited,
+}
+
+/// Where the terminal's own output goes: replies (cursor position, device
+/// attributes, ...) back to the daemon as typed input, everything else to
+/// the view.
+#[derive(Clone)]
+pub struct Listener {
+    daemon: Arc<std::sync::Mutex<TcpStream>>,
+    ui: flume::Sender<AlacEvent>,
+}
+
+impl EventListener for Listener {
+    fn send_event(&self, event: AlacEvent) {
+        match event {
+            AlacEvent::PtyWrite(text) => send_input(&self.daemon, &text),
+            AlacEvent::Title(_) | AlacEvent::ResetTitle | AlacEvent::Bell => {
+                let _ = self.ui.send(event);
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn send_input(daemon: &Arc<std::sync::Mutex<TcpStream>>, text: &str) {
+    if let Ok(mut c) = daemon.lock() {
+        let _ = writeln!(c, "{}", json!({ "cmd": "write", "data": text }));
+    }
+}
+
+/// Cell geometry from the last paint, for turning mouse positions into
+/// grid points.
+#[derive(Clone, Copy)]
+struct Geometry {
+    origin: Point<Pixels>,
+    cell_w: Pixels,
+    cell_h: Pixels,
+    cols: usize,
+    rows: usize,
+}
+
+pub struct TermView {
+    term: Arc<Mutex<Term<Listener>>>,
+    parser: Processor,
+    daemon: Arc<std::sync::Mutex<TcpStream>>,
+    ui_rx: flume::Receiver<AlacEvent>,
+    focus: FocusHandle,
+    palette: ColorPalette,
+    font: Font,
+    font_size: Pixels,
+    line_mult: f32,
+    cell: Option<(Pixels, Pixels)>,
+    geometry: Rc<StdCell<Option<Geometry>>>,
+    selecting: bool,
+    scroll_acc: f32,
+    _reader: Task<()>,
+}
+
+impl EventEmitter<TermEvent> for TermView {}
+
+pub struct Style {
+    pub font_family: SharedString,
+    pub font_size: Pixels,
+    pub line_height: f32,
+    pub palette: ColorPalette,
+    pub cols: usize,
+    pub rows: usize,
+}
+
+impl TermView {
+    /// `output` is the session's bytes as they arrive; its end is the end
+    /// of the session.
+    pub fn new(
+        daemon: Arc<std::sync::Mutex<TcpStream>>,
+        output: flume::Receiver<Vec<u8>>,
+        style: Style,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (ui_tx, ui_rx) = flume::unbounded();
+        let listener = Listener { daemon: daemon.clone(), ui: ui_tx };
+        let config = Config { scrolling_history: 10_000, ..Config::default() };
+        let term = Term::new(config, &TermSize::new(style.cols, style.rows), listener);
+
+        let reader = cx.spawn(async move |this, cx| {
+            while let Ok(first) = output.recv_async().await {
+                // Everything already waiting goes in one batch, so a flood of
+                // output is one parse and one repaint, not thousands.
+                let mut batch = first;
+                while batch.len() < 1 << 20 {
+                    match output.try_recv() {
+                        Ok(more) => batch.extend_from_slice(&more),
+                        Err(_) => break,
+                    }
+                }
+                if this.update(cx, |v, cx| v.feed(&batch, cx)).is_err() {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |_v, cx| cx.emit(TermEvent::Exited));
+        });
+
+        Self {
+            term: Arc::new(Mutex::new(term)),
+            parser: Processor::new(),
+            daemon,
+            ui_rx,
+            focus: cx.focus_handle(),
+            palette: style.palette,
+            font: Font {
+                family: style.font_family,
+                features: FontFeatures::default(),
+                fallbacks: None,
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+            font_size: style.font_size,
+            line_mult: style.line_height,
+            cell: None,
+            geometry: Rc::new(StdCell::new(None)),
+            selecting: false,
+            scroll_acc: 0.0,
+            _reader: reader,
+        }
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    fn feed(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        {
+            let mut t = self.term.lock();
+            self.parser.advance(&mut *t, bytes);
+        }
+        while let Ok(ev) = self.ui_rx.try_recv() {
+            match ev {
+                AlacEvent::Title(t) => cx.emit(TermEvent::Title(t)),
+                AlacEvent::ResetTitle => cx.emit(TermEvent::Title(String::new())),
+                _ => {}
+            }
+        }
+        cx.notify();
+    }
+
+    fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        {
+            let mut t = self.term.lock();
+            t.scroll_display(Scroll::Bottom);
+            t.selection = None;
+        }
+        send_input(&self.daemon, text);
+        cx.notify();
+    }
+
+    fn mode(&self) -> TermMode {
+        *self.term.lock().mode()
+    }
+
+    // ── keys ────────────────────────────────────────────────────────────
+
+    fn on_key(&mut self, e: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        let k = &e.keystroke;
+        let m = k.modifiers;
+        let has_selection = self.term.lock().selection.as_ref().is_some_and(|s| !s.is_empty());
+        match k.key.as_str() {
+            // Windows Terminal's rules: Ctrl+C copies when something is
+            // selected and is ^C otherwise; Ctrl+Shift+C always copies.
+            "c" if m.control && (m.shift || has_selection) => {
+                self.copy(cx);
+                cx.stop_propagation();
+                return;
+            }
+            "v" if m.control => {
+                self.paste(cx);
+                cx.stop_propagation();
+                return;
+            }
+            "pageup" if m.shift => {
+                self.term.lock().scroll_display(Scroll::PageUp);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            "pagedown" if m.shift => {
+                self.term.lock().scroll_display(Scroll::PageDown);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            _ => {}
+        }
+        if let Some(bytes) = keystroke_to_bytes(k, self.mode()) {
+            self.type_text(&String::from_utf8_lossy(&bytes), cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        let text = {
+            let mut t = self.term.lock();
+            let s = t.selection_to_string();
+            t.selection = None;
+            s
+        };
+        if let Some(text) = text.filter(|s| !s.is_empty()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        cx.notify();
+    }
+
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else { return };
+        // A paste is not typing: line ends become CR, and a shell that asked
+        // for bracketed paste gets it, so a multi-line paste is not run line
+        // by line as it lands.
+        let text = text.replace("\r\n", "\r").replace('\n', "\r");
+        if self.mode().contains(TermMode::BRACKETED_PASTE) {
+            let clean = text.replace('\x1b', "");
+            self.type_text(&format!("\x1b[200~{clean}\x1b[201~"), cx);
+        } else {
+            self.type_text(&text, cx);
+        }
+    }
+
+    // ── mouse ───────────────────────────────────────────────────────────
+
+    /// The grid point under a window position, and which half of the cell.
+    fn point_at(&self, pos: Point<Pixels>) -> Option<(GridPoint, Side, usize, usize)> {
+        let g = self.geometry.get()?;
+        let x = ((pos.x - g.origin.x) / g.cell_w).max(0.0);
+        let y = ((pos.y - g.origin.y) / g.cell_h).max(0.0);
+        let col = (x as usize).min(g.cols.saturating_sub(1));
+        let row = (y as usize).min(g.rows.saturating_sub(1));
+        let side = if x.fract() > 0.5 { Side::Right } else { Side::Left };
+        let offset = self.term.lock().grid().display_offset() as i32;
+        Some((GridPoint::new(Line(row as i32 - offset), Column(col)), side, col, row))
+    }
+
+    /// Whether a click goes to the program (mouse reporting on, and Shift
+    /// not held to override it - the same escape hatch every terminal has).
+    fn reporting(&self, shift: bool) -> bool {
+        !shift && self.mode().intersects(TermMode::MOUSE_MODE)
+    }
+
+    /// One mouse report: SGR if the program asked for it, the old X10 form
+    /// otherwise.
+    fn report(&mut self, button: u8, col: usize, row: usize, pressed: bool, cx: &mut Context<Self>) {
+        let seq = if self.mode().contains(TermMode::SGR_MOUSE) {
+            format!("\x1b[<{};{};{}{}", button, col + 1, row + 1, if pressed { 'M' } else { 'm' })
+        } else {
+            let b = if pressed { button } else { 3 };
+            if col > 222 || row > 222 {
+                return;
+            }
+            let mut s = String::from("\x1b[M");
+            s.push((32 + b) as char);
+            s.push((33 + col as u8) as char);
+            s.push((33 + row as u8) as char);
+            s
+        };
+        send_input(&self.daemon, &seq);
+        cx.notify();
+    }
+
+    fn on_mouse_down(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        w.focus(&self.focus);
+        let Some((point, side, col, row)) = self.point_at(e.position) else { return };
+        if self.reporting(e.modifiers.shift) {
+            self.report(0, col, row, true, cx);
+            return;
+        }
+        let ty = match e.click_count {
+            2 => SelectionType::Semantic,
+            3 => SelectionType::Lines,
+            _ => SelectionType::Simple,
+        };
+        self.term.lock().selection = Some(Selection::new(ty, point, side));
+        self.selecting = true;
+        cx.notify();
+    }
+
+    fn on_mouse_move(&mut self, e: &MouseMoveEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if e.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let Some((point, side, col, row)) = self.point_at(e.position) else { return };
+        if self.reporting(e.modifiers.shift) {
+            if self.mode().intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
+                self.report(32, col, row, true, cx);
+            }
+            return;
+        }
+        if self.selecting {
+            if let Some(sel) = self.term.lock().selection.as_mut() {
+                sel.update(point, side);
+            }
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_up(&mut self, e: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.reporting(e.modifiers.shift) {
+            if let Some((_, _, col, row)) = self.point_at(e.position) {
+                self.report(0, col, row, false, cx);
+            }
+            return;
+        }
+        self.selecting = false;
+    }
+
+    /// Right click: copy if something is selected, paste otherwise - the
+    /// Windows console's habit, and what hands reach for.
+    fn on_right_down(&mut self, _e: &MouseDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        let has_selection = self.term.lock().selection.as_ref().is_some_and(|s| !s.is_empty());
+        if has_selection {
+            self.copy(cx);
+        } else {
+            self.paste(cx);
+        }
+    }
+
+    fn on_scroll(&mut self, e: &ScrollWheelEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        let Some(g) = self.geometry.get() else { return };
+        self.scroll_acc += e.delta.pixel_delta(g.cell_h).y / g.cell_h;
+        let lines = self.scroll_acc.trunc() as i32;
+        if lines == 0 {
+            return;
+        }
+        self.scroll_acc -= lines as f32;
+        let mode = self.mode();
+        if self.reporting(e.modifiers.shift) {
+            if let Some((_, _, col, row)) = self.point_at(e.position) {
+                let button = if lines > 0 { 64 } else { 65 };
+                for _ in 0..lines.unsigned_abs() {
+                    self.report(button, col, row, true, cx);
+                }
+            }
+        } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+            // A full-screen program without mouse reporting (less, man)
+            // scrolls on arrow keys.
+            let arrow = match (lines > 0, mode.contains(TermMode::APP_CURSOR)) {
+                (true, true) => "\x1bOA",
+                (true, false) => "\x1b[A",
+                (false, true) => "\x1bOB",
+                (false, false) => "\x1b[B",
+            };
+            send_input(&self.daemon, &arrow.repeat(lines.unsigned_abs() as usize));
+        } else {
+            self.term.lock().scroll_display(Scroll::Delta(lines));
+            cx.notify();
+        }
+    }
+
+    // ── drawing ─────────────────────────────────────────────────────────
+
+    fn measure(&mut self, window: &mut Window) -> (Pixels, Pixels) {
+        if let Some(c) = self.cell {
+            return c;
+        }
+        let run = TextRun {
+            len: 1,
+            font: self.font.clone(),
+            color: gpui::black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let m = window.text_system().shape_line("M".into(), self.font_size, &[run], None);
+        let c = (m.width.max(px(1.0)), ((m.ascent + m.descent) * self.line_mult).max(px(1.0)));
+        self.cell = Some(c);
+        c
+    }
+}
+
+const PAD: f32 = 6.0;
+
+/// For tests: with GTPROTO_DUMP naming a file, the focused terminal writes
+/// what it just drew there on every paint - the text of each visible row,
+/// the scroll position, the selection, and the cell geometry in physical
+/// pixels so a test can aim the mouse at a cell. What the person sees,
+/// rather than what the daemon holds: scrollback and selection only exist
+/// here.
+fn dump_screen(
+    runs: &[Vec<Run>],
+    term: &Term<Listener>,
+    origin: Point<Pixels>,
+    cell_w: Pixels,
+    cell_h: Pixels,
+    scale: f32,
+) {
+    static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let Some(path) = PATH.get_or_init(|| std::env::var_os("GTPROTO_DUMP").map(Into::into)) else { return };
+    let lines: Vec<String> = runs
+        .iter()
+        .map(|row| {
+            let mut s = String::new();
+            for r in row {
+                while s.chars().count() < r.col {
+                    s.push(' ');
+                }
+                s.push_str(&r.text);
+            }
+            s.trim_end().to_string()
+        })
+        .collect();
+    let v = json!({
+        "lines": lines,
+        "display_offset": term.grid().display_offset(),
+        "cols": term.columns(),
+        "rows": term.screen_lines(),
+        "selection": term.selection_to_string(),
+        "origin_x": f32::from(origin.x) * scale,
+        "origin_y": f32::from(origin.y) * scale,
+        "cell_w": f32::from(cell_w) * scale,
+        "cell_h": f32::from(cell_h) * scale,
+    });
+    // Whole-file replace, so a reader never sees half of one.
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, v.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// One style's worth of adjacent cells in a row.
+struct Run {
+    col: usize,
+    text: String,
+    cells: usize,
+    fg: Hsla,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+}
+
+impl Render for TermView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (cell_w, cell_h) = self.measure(window);
+        let term = self.term.clone();
+        let daemon = self.daemon.clone();
+        let palette = self.palette.clone();
+        let font = self.font.clone();
+        let font_size = self.font_size;
+        let geometry = self.geometry.clone();
+        let focused = self.focus.is_focused(window);
+
+        div()
+            .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .child(
+                canvas(
+                    // Size the grid to the space it was given, and tell the
+                    // daemon, which resizes the pty.
+                    move |bounds, _w, _cx| {
+                        let cols = (((bounds.size.width - px(2.0 * PAD)) / cell_w) as usize).max(2);
+                        let rows = (((bounds.size.height - px(2.0 * PAD)) / cell_h) as usize).max(1);
+                        let mut t = term.lock();
+                        if t.columns() != cols || t.screen_lines() != rows {
+                            t.resize(TermSize::new(cols, rows));
+                            if let Ok(mut c) = daemon.lock() {
+                                let _ = writeln!(c, "{}", json!({ "cmd": "resize", "cols": cols, "rows": rows }));
+                            }
+                        }
+                        drop(t);
+                        geometry.set(Some(Geometry {
+                            origin: bounds.origin + Point::new(px(PAD), px(PAD)),
+                            cell_w,
+                            cell_h,
+                            cols,
+                            rows,
+                        }));
+                        term
+                    },
+                    move |bounds, term, window, cx| {
+                        paint_grid(bounds, &term.lock(), &palette, &font, font_size, cell_w, cell_h, focused, window, cx);
+                    },
+                )
+                .size_full(),
+            )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_grid(
+    bounds: Bounds<Pixels>,
+    term: &Term<Listener>,
+    palette: &ColorPalette,
+    font: &Font,
+    font_size: Pixels,
+    cell_w: Pixels,
+    cell_h: Pixels,
+    focused: bool,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    let content = term.renderable_content();
+    let colors = content.colors;
+    let default_bg = palette.resolve(Color::Named(NamedColor::Background), colors);
+    let default_fg = palette.resolve(Color::Named(NamedColor::Foreground), colors);
+    let cursor_color = palette.resolve(Color::Named(NamedColor::Cursor), colors);
+    let sel_bg = Hsla { a: 0.35, ..default_fg };
+    window.paint_quad(fill(bounds, default_bg));
+
+    let origin = bounds.origin + Point::new(px(PAD), px(PAD));
+    let offset = content.display_offset as i32;
+    let rows = term.screen_lines();
+    let cursor = content.cursor;
+    let cursor_row = cursor.point.line.0 + offset;
+    let show_cursor = cursor.shape != CursorShape::Hidden && cursor_row >= 0 && (cursor_row as usize) < rows;
+    let selection = content.selection;
+
+    let mut runs: Vec<Vec<Run>> = (0..rows).map(|_| Vec::new()).collect();
+    let mut bgs: Vec<(usize, usize, usize, Hsla)> = Vec::new(); // row, col, width, colour
+
+    for indexed in content.display_iter {
+        let row = indexed.point.line.0 + offset;
+        if row < 0 || row as usize >= rows {
+            continue;
+        }
+        let row = row as usize;
+        let col = indexed.point.column.0;
+        let cell = &indexed.cell;
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+            continue;
+        }
+        let width = if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
+        let mut fg = palette.resolve(cell.fg, colors);
+        let mut bg = palette.resolve(cell.bg, colors);
+        if cell.flags.contains(Flags::INVERSE) {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        if cell.flags.contains(Flags::DIM) {
+            fg.a *= 0.66;
+        }
+        let selected = selection.is_some_and(|s| s.contains(indexed.point));
+        let is_cursor = show_cursor && focused && cursor.shape == CursorShape::Block && indexed.point == cursor.point;
+        if is_cursor {
+            bg = cursor_color;
+            fg = default_bg;
+        }
+        if bg != default_bg {
+            match bgs.last_mut() {
+                Some(last) if last.0 == row && last.1 + last.2 == col && last.3 == bg => last.2 += width,
+                _ => bgs.push((row, col, width, bg)),
+            }
+        }
+        if selected {
+            bgs.push((row, col, width, sel_bg));
+        }
+        let hidden = cell.flags.contains(Flags::HIDDEN);
+        let ch = if hidden || cell.c == '\0' { ' ' } else { cell.c };
+        let bold = cell.flags.contains(Flags::BOLD);
+        let italic = cell.flags.contains(Flags::ITALIC);
+        let underline = cell.flags.intersects(Flags::ALL_UNDERLINES);
+        let strike = cell.flags.contains(Flags::STRIKEOUT);
+        let line = &mut runs[row];
+        // A wide glyph gets a run of its own: forced widths are per glyph,
+        // and it needs two cells.
+        let joins = width == 1
+            && line.last().is_some_and(|r| {
+                r.col + r.cells == col && r.fg == fg && r.bold == bold && r.italic == italic
+                    && r.underline == underline && r.strike == strike && r.cells == r.text.chars().count()
+            });
+        if joins {
+            let r = line.last_mut().unwrap();
+            r.text.push(ch);
+            r.cells += 1;
+        } else {
+            line.push(Run { col, text: ch.to_string(), cells: width, fg, bold, italic, underline, strike });
+        }
+        if let Some(zw) = cell.zerowidth() {
+            // Combining marks ride on their base character; they make the run
+            // longer than its cell count, so nothing joins after them.
+            let r = line.last_mut().unwrap();
+            r.text.extend(zw.iter());
+        }
+    }
+
+    if focused {
+        dump_screen(&runs, term, origin, cell_w, cell_h, window.scale_factor());
+    }
+
+    for (row, col, width, color) in bgs {
+        let b = Bounds::new(
+            origin + Point::new(cell_w * col as f32, cell_h * row as f32),
+            gpui::size(cell_w * width as f32, cell_h),
+        );
+        window.paint_quad(fill(b, color));
+    }
+
+    for (row, line) in runs.into_iter().enumerate() {
+        for r in line {
+            if r.text.trim().is_empty() && !r.underline && !r.strike {
+                continue;
+            }
+            let run = TextRun {
+                len: r.text.len(),
+                font: Font {
+                    weight: if r.bold { FontWeight::BOLD } else { FontWeight::NORMAL },
+                    style: if r.italic { FontStyle::Italic } else { FontStyle::Normal },
+                    ..font.clone()
+                },
+                color: r.fg,
+                background_color: None,
+                underline: r.underline.then(|| UnderlineStyle { thickness: px(1.0), color: Some(r.fg), wavy: false }),
+                strikethrough: r.strike.then(|| gpui::StrikethroughStyle { thickness: px(1.0), color: Some(r.fg) }),
+            };
+            let force = if r.cells == 2 && r.text.chars().count() == 1 { cell_w * 2.0 } else { cell_w };
+            let shaped = window.text_system().shape_line(r.text.into(), font_size, &[run], Some(force));
+            let at = origin + Point::new(cell_w * r.col as f32, cell_h * row as f32);
+            let _ = shaped.paint(at, cell_h, window, cx);
+        }
+    }
+
+    // Unfocused, or a bar/underline shape: drawn over the text instead.
+    if show_cursor && !(focused && cursor.shape == CursorShape::Block) {
+        let at = origin + Point::new(cell_w * cursor.point.column.0 as f32, cell_h * cursor_row as f32);
+        let b = match (focused, cursor.shape) {
+            (true, CursorShape::Beam) => Bounds::new(at, gpui::size(px(2.0), cell_h)),
+            (true, CursorShape::Underline) => Bounds::new(at + Point::new(px(0.0), cell_h - px(2.0)), gpui::size(cell_w, px(2.0))),
+            _ => Bounds::new(at, gpui::size(cell_w, cell_h)),
+        };
+        if focused {
+            window.paint_quad(fill(b, cursor_color));
+        } else {
+            window.paint_quad(outline(b, cursor_color, BorderStyle::default()));
+        }
+    }
+}

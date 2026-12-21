@@ -4,32 +4,39 @@
 //! Not a product yet. Tabs, and nothing else of the app's: no sidebar,
 //! themes or restore. It speaks the daemon's NDJSON protocol directly
 //! (token greeting, attach, write, resize, create, kill) and hands each
-//! session's bytes to gpui-terminal, which parses them with
-//! alacritty_terminal and draws them with GPUI.
+//! session's bytes to its own terminal view (src/term.rs): an
+//! alacritty_terminal grid drawn with GPUI.
 //!
 //!   gterminal-gpui-proto              adopt every free session, or create one
 //!   gterminal-gpui-proto --id N ...   only these sessions
 //!
 //! Keys: Ctrl+Shift+T new tab, Ctrl+Shift+W close tab (a soft kill, so the
 //! daemon's grace window applies), Ctrl+Tab / Ctrl+Shift+Tab cycle,
-//! Ctrl+1..9 jump.
+//! Ctrl+1..9 jump. In a terminal: drag to select, double-click a word,
+//! triple-click a line; Ctrl+C copies a selection (^C otherwise),
+//! Ctrl+Shift+C copies, Ctrl+V pastes, right-click copies or pastes;
+//! wheel and Shift+PageUp/PageDown scroll back. Shift overrides a program's
+//! mouse reporting.
 //!
 //! The state directory is %LOCALAPPDATA%\GTerminal, as the app's is, so a
 //! benchmark that points LOCALAPPDATA somewhere else isolates both alike.
 #![windows_subsystem = "windows"]
 
+mod term;
+mod vendor;
+
 use anyhow::{anyhow, Context as _, Result};
 use gpui::{
-    div, prelude::*, px, rgb, App, Context, Edges, Entity, KeyDownEvent, SharedString, Window,
-    WindowOptions,
+    div, prelude::*, px, rgb, App, Context, Entity, KeyDownEvent, SharedString, Subscription,
+    Window, WindowOptions,
 };
-use gpui_terminal::{ColorPalette, TerminalConfig, TerminalView};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
+use term::{TermEvent, TermView};
+use vendor::colors::ColorPalette;
 use std::time::Instant;
 
 const COLS: u16 = 120;
@@ -115,69 +122,14 @@ fn startup_sessions() -> Result<Vec<u32>> {
     Ok(free)
 }
 
-/// Keystrokes out: each write becomes one `write` request on the attached
-/// connection. UTF-8 that arrives split across writes is held until whole,
-/// because the protocol carries text, not bytes.
-struct DaemonWriter {
-    conn: Arc<Mutex<TcpStream>>,
-    pending: Vec<u8>,
-}
-
-impl Write for DaemonWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.pending.extend_from_slice(buf);
-        let valid = match std::str::from_utf8(&self.pending) {
-            Ok(_) => self.pending.len(),
-            Err(e) => e.valid_up_to(),
-        };
-        if valid > 0 {
-            let text = String::from_utf8_lossy(&self.pending[..valid]).into_owned();
-            self.pending.drain(..valid);
-            let mut c = self.conn.lock().unwrap();
-            writeln!(c, "{}", json!({ "cmd": "write", "data": text }))?;
-        }
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Output in: the `data` events, as bytes, for gpui-terminal's reader thread.
-/// End of stream (the session exited, was closed, or was taken by another
-/// window) reads as EOF, which gpui-terminal reports as Exit.
-struct DaemonReader {
-    rx: mpsc::Receiver<Vec<u8>>,
-    buf: Vec<u8>,
-    at: usize,
-}
-
-impl Read for DaemonReader {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        if self.at >= self.buf.len() {
-            match self.rx.recv() {
-                Ok(b) => {
-                    self.buf = b;
-                    self.at = 0;
-                }
-                Err(_) => return Ok(0),
-            }
-        }
-        let n = out.len().min(self.buf.len() - self.at);
-        out[..n].copy_from_slice(&self.buf[self.at..self.at + n]);
-        self.at += n;
-        Ok(n)
-    }
-}
-
-/// Attach to a session: its own connection, a thread reading it.
-fn attach(id: u32) -> Result<(DaemonWriter, DaemonReader, Arc<Mutex<TcpStream>>)> {
+/// Attach to a session: its own connection, and a thread turning its `data`
+/// events into bytes. The channel closing is the session ending (exited,
+/// closed, or taken by another window).
+fn attach(id: u32) -> Result<(Arc<Mutex<TcpStream>>, flume::Receiver<Vec<u8>>)> {
     let mut conn = connect()?;
     writeln!(conn, "{}", json!({ "cmd": "attach", "id": id }))?;
     let reader_conn = conn.try_clone()?;
-    let conn = Arc::new(Mutex::new(conn));
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
-    let answer = conn.clone();
+    let (tx, rx) = flume::unbounded::<Vec<u8>>();
     std::thread::spawn(move || {
         let mut first = true;
         for line in BufReader::new(reader_conn).lines() {
@@ -185,18 +137,11 @@ fn attach(id: u32) -> Result<(DaemonWriter, DaemonReader, Arc<Mutex<TcpStream>>)
             let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
             match v["ev"].as_str() {
                 Some("data") => {
-                    let data = v["data"].as_str().unwrap_or_default();
-                    // gpui-terminal drops alacritty's replies (PtyWrite), and
-                    // a ConPTY shell draws nothing until its cursor-position
-                    // question is answered. Answer the one that matters.
-                    if data.contains("\x1b[6n") {
-                        let mut c = answer.lock().unwrap();
-                        let _ = writeln!(c, "{}", json!({ "cmd": "write", "data": "\x1b[1;1R" }));
-                    }
                     if first {
                         trace(&format!("session {id}: first output"));
                         first = false;
                     }
+                    let data = v["data"].as_str().unwrap_or_default();
                     if tx.send(data.as_bytes().to_vec()).is_err() {
                         break;
                     }
@@ -206,32 +151,31 @@ fn attach(id: u32) -> Result<(DaemonWriter, DaemonReader, Arc<Mutex<TcpStream>>)
             }
         }
     });
-    Ok((DaemonWriter { conn: conn.clone(), pending: Vec::new() }, DaemonReader { rx, buf: Vec::new(), at: 0 }, conn))
+    Ok((Arc::new(Mutex::new(conn)), rx))
 }
 
 // ── the window ──────────────────────────────────────────────────────────
 
-fn terminal_config() -> TerminalConfig {
-    TerminalConfig {
+fn term_style() -> term::Style {
+    term::Style {
         font_family: "Cascadia Mono".into(),
         font_size: px(14.0),
-        cols: COLS as usize,
-        rows: ROWS as usize,
-        scrollback: 10000,
-        line_height_multiplier: 1.2,
-        padding: Edges::all(px(6.0)),
-        colors: ColorPalette::builder()
+        line_height: 1.2,
+        palette: ColorPalette::builder()
             .background(0x0c, 0x0c, 0x0c)
             .foreground(0xcc, 0xcc, 0xcc)
             .cursor(0xcc, 0xcc, 0xcc)
             .build(),
+        cols: COLS as usize,
+        rows: ROWS as usize,
     }
 }
 
 struct Tab {
     id: u32,
     title: SharedString,
-    view: Entity<TerminalView>,
+    view: Entity<TermView>,
+    _events: Subscription,
 }
 
 struct Workspace {
@@ -244,35 +188,18 @@ struct Workspace {
 
 impl Workspace {
     fn open_tab(&mut self, id: u32, cx: &mut Context<Self>) -> Result<()> {
-        let (writer, reader, conn) = attach(id)?;
-        let me = cx.entity().downgrade();
-        let me_title = me.clone();
-        let view = cx.new(|cx| {
-            TerminalView::new(writer, reader, terminal_config(), cx)
-                .with_resize_callback(move |c, r| {
-                    let mut s = conn.lock().unwrap();
-                    let _ = writeln!(s, "{}", json!({ "cmd": "resize", "cols": c, "rows": r }));
-                })
-                .with_title_callback(move |_w, cx, title| {
-                    let title: SharedString = title.to_string().into();
-                    let me = me_title.clone();
-                    cx.defer(move |cx| {
-                        let _ = me.update(cx, |ws, cx| {
-                            if let Some(t) = ws.tabs.iter_mut().find(|t| t.id == id) {
-                                t.title = title;
-                                cx.notify();
-                            }
-                        });
-                    });
-                })
-                .with_exit_callback(move |_w, cx| {
-                    let me = me.clone();
-                    cx.defer(move |cx| {
-                        let _ = me.update(cx, |ws, cx| ws.drop_tab(id, cx));
-                    });
-                })
+        let (conn, output) = attach(id)?;
+        let view = cx.new(|cx| TermView::new(conn, output, term_style(), cx));
+        let events = cx.subscribe(&view, move |ws, _view, ev: &TermEvent, cx| match ev {
+            TermEvent::Title(t) => {
+                if let Some(tab) = ws.tabs.iter_mut().find(|tab| tab.id == id) {
+                    tab.title = if t.is_empty() { format!("session {id}").into() } else { t.clone().into() };
+                    cx.notify();
+                }
+            }
+            TermEvent::Exited => ws.drop_tab(id, cx),
         });
-        self.tabs.push(Tab { id, title: format!("session {id}").into(), view });
+        self.tabs.push(Tab { id, title: format!("session {id}").into(), view, _events: events });
         Ok(())
     }
 
