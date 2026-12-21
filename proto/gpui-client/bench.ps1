@@ -23,7 +23,10 @@ param(
   [Parameter(Mandatory)] [string] $Proto,
   [int] $Runs = 5,
   [string] $Scratch = (Join-Path $env:TEMP "gterm-bench-$PID"),
-  [int] $BurstLines = 200000
+  [int] $BurstLines = 200000,
+  # Sessions in the daemon, all of which both clients adopt as tabs.
+  [int] $Tabs = 1,
+  [switch] $NoBurst
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -117,7 +120,9 @@ function Send-Daemon([string] $json) {
   } finally { $c.Close() }
 }
 
-# A daemon of our own with one cmd session whose screen is rows of '#'.
+# A daemon of our own with $Tabs cmd sessions, each screen rows of '#' -
+# whichever one a client shows first, it is bright when painted. Seeded in
+# parallel: one at a time is four seconds a session.
 function Start-Daemon {
   Remove-Item $state -Recurse -Force -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Force $state | Out-Null
@@ -125,22 +130,31 @@ function Start-Daemon {
   $d = Start-Process -FilePath $App -ArgumentList "--daemon" -WindowStyle Hidden -PassThru
   foreach ($i in 1..50) { Start-Sleep -Milliseconds 100; if (Test-Path (Join-Path $state "daemon.port")) { break } }
   Start-Sleep -Milliseconds 300
-  $id = (Send-Daemon '{"cmd":"create","cols":120,"rows":32,"shell":"cmd"}').id
-  # Answer the shell's cursor question so it draws, then fill the screen.
+  $ids = @(foreach ($n in 1..$Tabs) { (Send-Daemon '{"cmd":"create","cols":120,"rows":32,"shell":"cmd"}').id })
   $port = [int](Get-Content (Join-Path $state "daemon.port") -Raw).Trim()
   $tok = (Get-Content (Join-Path $state "daemon.token") -Raw).Trim()
-  $c = [System.Net.Sockets.TcpClient]::new("127.0.0.1", $port)
-  $w = [System.IO.StreamWriter]::new($c.GetStream()); $w.NewLine = "`n"; $w.AutoFlush = $true
-  $r = [System.IO.StreamReader]::new($c.GetStream())
-  $w.WriteLine("{`"token`":`"$tok`"}")
-  $w.WriteLine("{`"cmd`":`"attach`",`"id`":$id}"); $null = $r.ReadLine()
-  $w.WriteLine('{"cmd":"write","data":"\u001b[1;1R"}')
+  $conns = foreach ($id in $ids) {
+    $c = [System.Net.Sockets.TcpClient]::new("127.0.0.1", $port)
+    $w = [System.IO.StreamWriter]::new($c.GetStream()); $w.NewLine = "`n"; $w.AutoFlush = $true
+    $r = [System.IO.StreamReader]::new($c.GetStream())
+    $w.WriteLine("{`"token`":`"$tok`"}")
+    $w.WriteLine("{`"cmd`":`"attach`",`"id`":$id}"); $null = $r.ReadLine()
+    # Answer the shell's cursor question so it draws.
+    $w.WriteLine('{"cmd":"write","data":"\u001b[1;1R"}')
+    [pscustomobject]@{ C = $c; W = $w }
+  }
   Start-Sleep -Seconds 2
   $hashes = '#' * 110
-  $w.WriteLine("{`"cmd`":`"write`",`"data`":`"cls & for /L %i in (1,1,40) do @echo $hashes\r`"}")
+  foreach ($x in $conns) { $x.W.WriteLine("{`"cmd`":`"write`",`"data`":`"cls & for /L %i in (1,1,40) do @echo $hashes\r`"}") }
   Start-Sleep -Seconds 2
-  $w.WriteLine('{"cmd":"detach"}'); Start-Sleep -Milliseconds 300; $c.Close()
-  [pscustomobject]@{ Proc = $d; Id = $id }
+  foreach ($x in $conns) { $x.W.WriteLine('{"cmd":"detach"}') }
+  Start-Sleep -Milliseconds 300
+  foreach ($x in $conns) { $x.C.Close() }
+  [pscustomobject]@{ Proc = $d; Id = $ids[0]; Ids = $ids }
+}
+
+function Count-Attached {
+  @((Send-Daemon '{"cmd":"list"}').sessions | Where-Object { $_.attached }).Count
 }
 
 function Stop-Daemon($d) {
@@ -188,7 +202,14 @@ function Start-Client([string] $name, [string] $exe, [string] $shot) {
     Start-Sleep -Milliseconds 15
   }
   if ($h -ne [IntPtr]::Zero -and $shot) { [void][Bench.Win]::Bright($h, $shot) }
-  [pscustomobject]@{ Proc = $p; Hwnd = $h; Ms = $ms }
+  # And every tab holding its session: a window with one tab drawn and
+  # sixteen still connecting has not finished starting.
+  $all = $null
+  while ($sw.ElapsedMilliseconds -lt 60000) {
+    if ((Count-Attached) -ge $Tabs) { $all = $sw.ElapsedMilliseconds; break }
+    Start-Sleep -Milliseconds 50
+  }
+  [pscustomobject]@{ Proc = $p; Hwnd = $h; Ms = $ms; AllMs = $all }
 }
 
 $clients = [ordered]@{ "WebView2 (Tauri)" = $App; "GPUI proto" = $Proto }
@@ -196,7 +217,7 @@ $results = @()
 foreach ($name in $clients.Keys) {
   $exe = $clients[$name]
   Write-Host "`n== $name" -ForegroundColor Cyan
-  $times = @()
+  $times = @(); $allTimes = @()
   for ($run = 0; $run -le $Runs; $run++) {
     $d = Start-Daemon
     $slug = ($name -replace '\W', '')
@@ -204,9 +225,10 @@ foreach ($name in $clients.Keys) {
     $tree = Get-Tree $c.Proc.Id
     Stop-Tree $tree
     Stop-Daemon $d
-    if ($run -eq 0) { Write-Host "  warm-up: $($c.Ms) ms"; continue }
-    Write-Host "  run ${run}: $($c.Ms) ms"
+    if ($run -eq 0) { Write-Host "  warm-up: $($c.Ms) ms, all $Tabs attached $($c.AllMs) ms"; continue }
+    Write-Host "  run ${run}: $($c.Ms) ms, all $Tabs attached $($c.AllMs) ms"
     $times += $c.Ms
+    $allTimes += $c.AllMs
   }
 
   # One long-lived client for memory and the burst.
@@ -224,6 +246,7 @@ foreach ($name in $clients.Keys) {
   $idleRate = ($i1.Cpu - $i0.Cpu) / 5.0
   $before = Measure-Tree $tree
   $sw = [Diagnostics.Stopwatch]::StartNew()
+  if (-not $NoBurst) {
   $null = Send-Daemon "{`"cmd`":`"send`",`"id`":$($d.Id),`"data`":`"type $($big -replace '\\','\\\\')\r`"}"
   # Quiet = under 3% of one core for two consecutive half-seconds.
   $peak = 0; $quiet = 0; $last = $before.Cpu; $lastT = 0
@@ -236,6 +259,7 @@ foreach ($name in $clients.Keys) {
     $last = $m.Cpu; $lastT = $t
     if ($t -gt 1500 -and $rate -lt ($idleRate + 0.03)) { $quiet++ } else { $quiet = 0 }
     if ($quiet -ge 2) { break }
+  }
   }
   $burstWall = ($sw.ElapsedMilliseconds - 1000) / 1000.0
   $after = Measure-Tree $tree
@@ -250,6 +274,10 @@ foreach ($name in $clients.Keys) {
     Client            = $name
     "Startup median ms" = if ($sorted) { $sorted[[int][math]::Floor(($sorted.Count - 1) / 2)] } else { "timeout" }
     "Startup range ms"  = if ($sorted) { "$($sorted[0])-$($sorted[-1])" } else { "" }
+    Tabs              = $Tabs
+    "All attached median ms" = $(
+      $a = $allTimes | Where-Object { $_ } | Sort-Object
+      if ($a) { $a[[int][math]::Floor(($a.Count - 1) / 2)] } else { "timeout" })
     Processes         = $idle.Procs
     "Idle private MB" = [math]::Round($idle.Private / 1MB)
     "Idle WS MB"      = [math]::Round($idle.WS / 1MB)

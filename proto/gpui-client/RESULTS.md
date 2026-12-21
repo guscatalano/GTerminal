@@ -22,6 +22,25 @@ profile. `bench.ps1` reproduces it:
 Both final screens were checked by screenshot: line 199981 visible, same
 colours, nothing dropped.
 
+## 17 tabs
+
+The load that set off the WebGL ring: 17 live cmd sessions, both clients
+adopting all of them as tabs. `-Tabs 17 -NoBurst -Runs 3`, same machine,
+same day. The prototype now has a tab strip (Ctrl+Shift+T / W, Ctrl+Tab,
+Ctrl+1..9), one attach connection and one alacritty grid per tab.
+
+| | WebView2 (Tauri) | GPUI proto |
+|---|---|---|
+| Launch to painted text, median of 3 | 2664 ms (2500-2697) | 709 ms (692-753) |
+| Launch to all 17 sessions attached | 3184 ms | 1143 ms |
+| Idle private memory (whole tree) | 620 MB | 155 MB |
+| Idle working set | 598 MB | 114 MB |
+| Idle CPU | 12.2 % of a core | 1.2 % |
+
+Going from 1 to 17 tabs cost the WebView2 window +182 MB private, and the
+prototype +33 MB - about 2 MB a tab, most of it the 10,000-line scrollback
+grid alacritty allocates per terminal.
+
 ## What this does not measure
 
 - The prototype is one session in one window. No tabs, sidebar, themes,
