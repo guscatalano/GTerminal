@@ -889,6 +889,31 @@ $gone = @((Request2 $port '{"cmd":"list"}').sessions | Where-Object { $_.id -eq 
 if ($gone.Count -eq 0) { Pass "killing twice ends the session for real" }
 else { Fail "grace" "session survived a hard kill" }
 
+# And when the window runs out, it goes when it says it will. Deadlines
+# were checked every 15s, so "Closing soon" sat at 0:00 for up to that
+# long - reported as closed tabs that never actually closed. A 3s window
+# (fractional minutes are allowed for exactly this) and 2s of slack.
+Set-Content "$env:LOCALAPPDATA\GTerminal\config.json" '{"grace_minutes": 0.05, "prediction": "off"}'
+# Something else alive, so the daemon has a reason to stay up after.
+$keeper = (Request2 $port '{"cmd":"create","cols":80,"rows":24}').id
+$g2 = (Request2 $port '{"cmd":"create","cols":80,"rows":24}').id
+$null = Request2 $port "{""cmd"":""kill"",""id"":$g2}"
+$deadline = (@((Request2 $port '{"cmd":"list"}').sessions | Where-Object { $_.id -eq $g2 }))[0].expires_ms
+$sw = [Diagnostics.Stopwatch]::StartNew(); $goneAt = $null
+while ($sw.ElapsedMilliseconds -lt 25000) {
+  Start-Sleep -Milliseconds 250
+  if (-not @((Request2 $port '{"cmd":"list"}').sessions | Where-Object { $_.id -eq $g2 }).Count) {
+    $goneAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); break
+  }
+}
+if ($null -eq $deadline) { Fail "grace expiry" "no expires_ms with grace_minutes 0.05" }
+elseif ($null -eq $goneAt) { Fail "grace expiry" "still listed 25s after a 3s grace window" }
+elseif ($goneAt - $deadline -le 2000) { Pass "an expired grace window ends within 2s of its deadline ($($goneAt - $deadline) ms)" }
+else { Fail "grace expiry" "ended $($goneAt - $deadline) ms after its deadline" }
+Set-Content "$env:LOCALAPPDATA\GTerminal\config.json" '{"grace_minutes": 5, "prediction": "off"}'
+$null = Request2 $port "{""cmd"":""kill"",""id"":$keeper}"
+$null = Request2 $port "{""cmd"":""kill"",""id"":$keeper}"
+
 # ── writing to a session that is gone ──
 # A window can hold a stale id across a kill; the daemon has to say no
 # rather than fall over, because it is holding everyone else's sessions.

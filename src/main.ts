@@ -47,6 +47,7 @@ import {
 } from "./restore";
 import type { SessionState } from "./restore";
 import { webglEvictions, WEBGL_MAX_LIVE } from "./webglbudget";
+import { nextExpiryRefresh } from "./expiry";
 import { SHORTCUTS } from "./shortcuts";
 import { daemonAction, shellsAtRisk, daemonNotice } from "./daemon";
 import { normalizeCloseMode, CLOSE_CHOICES } from "./closebehavior";
@@ -8283,10 +8284,18 @@ async function aiAutoTitleTick() {
 
 /// Poll session state: update tab icons from what's running, and keep the
 /// sidebar countdowns fresh.
+/// The extra refresh booked for when the next "Closing soon" countdown ends.
+let expiryRefreshTimer: number | undefined;
 async function updateLiveInfo() {
   const sessions = await invoke<SessionInfo[]>("list_sessions").catch(() => []);
   lastInfo.clear();
   for (const s of sessions) lastInfo.set(s.id, s);
+  // The regular poll is every 5s, so an entry whose countdown reached 0:00
+  // sat there showing 0:00 until the next one - on top of the daemon's own
+  // delay. Look again just after the soonest deadline instead.
+  const due = nextExpiryRefresh(sessions, Date.now());
+  window.clearTimeout(expiryRefreshTimer);
+  expiryRefreshTimer = due === null ? undefined : window.setTimeout(() => void updateLiveInfo(), due);
   recomputeLabels();
   for (const s of sessions) {
     const tab = tabs.get(s.id);

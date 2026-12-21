@@ -820,14 +820,16 @@ pub fn write_config(value: &serde_json::Value) -> Result<(), String> {
 }
 
 fn grace_ms() -> Option<u64> {
+    // Fractions are allowed - 0.05 is three seconds - which is what lets a
+    // test watch a grace window run out without waiting minutes for it.
     let minutes = read_config()
         .get("grace_minutes")
-        .and_then(|g| g.as_u64())
-        .unwrap_or(5);
-    if minutes == 0 {
+        .and_then(|g| g.as_f64())
+        .unwrap_or(5.0);
+    if minutes <= 0.0 || !minutes.is_finite() {
         None
     } else {
-        Some(minutes * 60_000)
+        Some((minutes * 60_000.0).round() as u64)
     }
 }
 
@@ -2442,9 +2444,17 @@ fn spawn_child_monitor(sessions: Sessions) {
 
 /// Enforce the "oops" grace windows: hard-kill soft-killed sessions and
 /// delete trashed checkpoints once their time is up.
+///
+/// Deadlines are checked every second. They were checked every 15, and a
+/// closed tab sat in "Closing soon" at 0:00 for up to that long after its
+/// countdown said it was gone - reported as "it doesn't actually close".
+/// The check is a lock and a walk over a handful of sessions; the
+/// transcript sweep, which touches the disk, keeps the slower beat.
 fn spawn_purge_thread(sessions: Sessions) {
+    let mut tick: u64 = 0;
     std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(15));
+        std::thread::sleep(Duration::from_secs(1));
+        tick += 1;
         let now = now_ms();
         let mut purged: Vec<u32> = Vec::new();
         {
@@ -2473,7 +2483,9 @@ fn spawn_purge_thread(sessions: Sessions) {
                 purged.push(id);
             }
         }
-        purge_history(&sessions, now);
+        if tick % 15 == 0 {
+            purge_history(&sessions, now);
+        }
         if !purged.is_empty() {
             for id in &purged {
                 delete_persist(*id);
