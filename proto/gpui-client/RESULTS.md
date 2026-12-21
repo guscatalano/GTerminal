@@ -41,6 +41,35 @@ Going from 1 to 17 tabs cost the WebView2 window +182 MB private, and the
 prototype +33 MB - about 2 MB a tab, most of it the 10,000-line scrollback
 grid alacritty allocates per terminal.
 
+## With its own terminal view (src/term.rs)
+
+Rerun after replacing gpui-terminal's view, same day, both clients back to
+back. The machine was busier than for the runs above - both clients
+started slower - so compare within this table, not across tables.
+
+| | WebView2 (Tauri) | GPUI proto |
+|---|---|---|
+| 1 tab: launch to painted, median of 5 | 2027 ms | 742 ms |
+| 1 tab: idle private / working set | 273 / 406 MB | 65 / 54 MB |
+| 1 tab: idle CPU | 16.9 % | 1.2 % |
+| 200k lines: client CPU | 91.3 s | 12.3 s |
+| 200k lines: wall until quiet | 29.7 s | 26.1 s |
+| 200k lines: peak working set | 721 MB | 72 MB |
+| after the burst, private | 537 MB | 81 MB |
+| 17 tabs: launch to painted, median of 3 | 4918 ms | 1233 ms |
+| 17 tabs: all attached | 5828 ms | 2134 ms |
+| 17 tabs: idle private | 622 MB | 150 MB |
+| 17 tabs: idle CPU | 17.5 % | 1.9 % |
+
+The new view roughly halved the prototype's own memory against the
+gpui-terminal one (one tab: 122 -> 65 MB idle, 157 -> 81 MB after the
+burst). Wall time under the burst is now close for both: it is bound by
+ConPTY feeding `type` through the pty, not by either client.
+
+`check.ps1` (9 checks: prompt via answered query, typing, resize reaching
+the daemon, scrollback, drag selection, copy, back-to-bottom, paste,
+Ctrl+C) passes against this build.
+
 ## What this does not measure
 
 - The prototype is one session in one window. No tabs, sidebar, themes,
