@@ -132,6 +132,20 @@ if (-not $Only) {
   $badScenes = @()
   foreach ($s in $scenes) {
     Write-Host ""
+    # On CI, the machine's state before each scene. Since 16 Dec every full
+    # run has ended the same way: 45 scenes pass, rendererdeath starts, and
+    # 0.3 s later the runner gets a shutdown signal - yet rendererdeath run
+    # alone passes. Something the run builds up is the trigger; this is the
+    # trend line that says what.
+    if ($env:GITHUB_ACTIONS) {
+      $os = Get-CimInstance Win32_OperatingSystem
+      $procs = @(Get-Process -ErrorAction SilentlyContinue)
+      $by = { param($pat) $m = @($procs | Where-Object { $_.ProcessName -like $pat }); "{0}/{1:n0}MB" -f $m.Count, (($m | Measure-Object WorkingSet64 -Sum).Sum / 1MB) }
+      $drives = (Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Used -ne $null } | ForEach-Object { "{0}:{1:n1}GB" -f $_.Name, ($_.Free / 1GB) }) -join " "
+      Write-Host ("  [machine] free RAM {0:n0}MB of {1:n0}MB, commit free {2:n0}MB; {3}; procs {4}; webview2 {5}; gterminal {6}; pwsh {7}; conhost {8}; ffmpeg {9}" -f
+        ($os.FreePhysicalMemory / 1KB), ($os.TotalVisibleMemorySize / 1KB), ($os.FreeVirtualMemory / 1KB), $drives, $procs.Count,
+        (& $by 'msedgewebview2'), (& $by 'gterminal*'), (& $by 'pwsh'), (& $by 'conhost'), (& $by 'ffmpeg')) -ForegroundColor DarkGray
+    }
     Write-Host "── scene: $s ──" -ForegroundColor Cyan
     # -Force on the child: the idle check already ran here, and by now the
     # only thing touching the keyboard is this test.
@@ -1001,6 +1015,10 @@ function Clear-WebviewStore {
     $holders = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
       Where-Object { $_.CommandLine -and $_.CommandLine -like "*$path*" })
     foreach ($h in $holders) {
+      if ($env:GITHUB_ACTIONS) {
+        $cl = "$($h.CommandLine)"; if ($cl.Length -gt 160) { $cl = $cl.Substring(0, 160) + "..." }
+        [Console]::Out.WriteLine("  [clear-webview] pass $i killing pid $($h.ProcessId) (parent $($h.ParentProcessId)): $cl"); [Console]::Out.Flush()
+      }
       Stop-Process -Id $h.ProcessId -Force -ErrorAction SilentlyContinue
     }
     Start-Sleep -Milliseconds (400 * $i)
@@ -1016,8 +1034,13 @@ function Start-App {
   # that were checkpointed before everything was killed. That is what
   # starting up after a reboot actually is.
   param([string]$config, [switch]$KeepState)
+  # CI breadcrumbs: which step the runner was on when it went down.
+  $crumb = { param($m) if ($env:GITHUB_ACTIONS) { [Console]::Out.WriteLine("  [start-app] $m"); [Console]::Out.Flush() } }
+  & $crumb "begin"
   if (-not $KeepState) {
+  & $crumb "removing $scratch\GTerminal"
   Remove-Item "$scratch\GTerminal" -Recurse -Force -ErrorAction SilentlyContinue
+  & $crumb "clearing the WebView2 store"
   # The WebView2 store goes too, so every scene starts from the same UI
   # state. Without this a scene that toggles the sidebar leaves it on for
   # the next run, and a coordinate that worked yesterday clicks into the
@@ -1027,7 +1050,9 @@ function Start-App {
   New-Item -ItemType Directory -Force "$scratch\GTerminal" | Out-Null
   Set-Content "$scratch\GTerminal\config.json" $config
   }
+  & $crumb "launching $exe"
   $app = Start-Process -FilePath $exe -PassThru
+  & $crumb "launched pid $($app.Id)"
   $hwnd = [IntPtr]::Zero
   foreach ($i in 1..60) {
     Start-Sleep -Milliseconds 500
