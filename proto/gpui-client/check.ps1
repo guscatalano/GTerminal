@@ -222,6 +222,34 @@ try {
   if (@($s.lines | Where-Object { $_ -eq $intl }).Count -ge 1) { Pass "text input reached the shell: $intl" }
   else { Fail "non-ASCII text input did not arrive
 $(Text $s)" }
+
+  # 10. A screen reader can find the terminal and read what it shows, and
+  # sees the tabs as a tab list. Read through UI Automation, as Narrator and
+  # NVDA do: nothing is typed or clicked, and connecting is what switches the
+  # app's accessibility tree on.
+  Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+  $A = [System.Windows.Automation.AutomationElement]
+  $root = $A::FromHandle($script:hwnd)
+  $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+  $termEl = $null; $tabs = @()
+  foreach ($e in $all) {
+    $c = $e.Current
+    if ($c.Name -eq 'Terminal') { $termEl = $e }
+    if ($c.ControlType -eq [System.Windows.Automation.ControlType]::TabItem) { $tabs += $c.Name }
+  }
+  $heard = ''
+  if ($termEl) {
+    $vp = $null
+    foreach ($i in 1..30) {
+      if ($termEl.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) { $heard = $vp.Current.Value }
+      if ($heard -match [regex]::Escape($intl)) { break }
+      Start-Sleep -Milliseconds 200
+    }
+  }
+  if (-not $termEl) { Fail "no element named 'Terminal' in the accessibility tree ( $($all.Count) elements)" }
+  elseif ($heard -notmatch [regex]::Escape($intl)) { Fail "the terminal's accessible text lacks what is on screen: '$heard'" }
+  elseif ($tabs.Count -lt 1) { Fail "no tab items in the accessibility tree" }
+  else { Pass "screen reader: terminal text readable, $($tabs.Count) tab(s): $($tabs -join ', ')" }
 } finally {
   foreach ($id in $started) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
   if ($null -ne $savedClip) { Set-Clipboard -Value $savedClip }

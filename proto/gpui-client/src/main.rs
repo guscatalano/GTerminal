@@ -30,7 +30,7 @@ mod vendor;
 use anyhow::{anyhow, Context as _, Result};
 use gpui::{
     div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, App, Context, Entity, Hsla, KeyDownEvent,
-    ObjectFit, SharedString, Subscription, Window, WindowOptions,
+    ObjectFit, Role, SharedString, Subscription, Window, WindowOptions,
 };
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -298,7 +298,11 @@ impl Render for Workspace {
         } else {
             (rgb(0x1b1b1b).into(), rgb(0x1b1b1b).into(), alpha(theme.bg, 1.0))
         };
+        let count = self.tabs.len();
         let strip = div()
+            .id("tabs")
+            .role(Role::TabList)
+            .aria_label("Tabs")
             .flex()
             .flex_row()
             .h(px(30.0))
@@ -308,6 +312,11 @@ impl Render for Workspace {
                 let active = i == self.active;
                 div()
                     .id(("tab", i))
+                    .role(Role::Tab)
+                    .aria_label(t.title.clone())
+                    .aria_selected(active)
+                    .aria_position_in_set(i + 1)
+                    .aria_size_of_set(count)
                     .flex()
                     .items_center()
                     .px(px(12.0))

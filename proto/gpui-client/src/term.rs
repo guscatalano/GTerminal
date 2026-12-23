@@ -28,7 +28,7 @@ use gpui::{
     ElementInputHandler, EntityInputHandler, UTF16Selection,
     EventEmitter, FocusHandle, Font, FontFeatures, FontStyle, FontWeight, Hsla, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent,
-    SharedString, Task, TextRun, UnderlineStyle, Window,
+    Role, SharedString, Task, TextRun, UnderlineStyle, Window,
 };
 use parking_lot::Mutex;
 use serde_json::json;
@@ -530,6 +530,35 @@ impl EntityInputHandler for TermView {
     }
 }
 
+/// The text a screen reader gets: the rows on screen (scrolled back or not),
+/// trailing blanks trimmed and trailing empty rows dropped. A wide
+/// character's spacer cell is skipped, so CJK and emoji read as themselves.
+pub fn screen_text<L: EventListener>(term: &Term<L>) -> String {
+    let g = term.grid();
+    let offset = g.display_offset() as i32;
+    let mut lines: Vec<String> = (0..term.screen_lines() as i32)
+        .map(|i| {
+            let row = &g[Line(i - offset)];
+            let mut s = String::new();
+            for c in 0..term.columns() {
+                let cell = &row[Column(c)];
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                s.push(cell.c);
+                if let Some(z) = cell.zerowidth() {
+                    s.extend(z);
+                }
+            }
+            s.trim_end().to_string()
+        })
+        .collect();
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
 /// For tests: with GTPROTO_DUMP naming a file, the focused terminal writes
 /// what it just drew there on every paint - the text of each visible row,
 /// the scroll position, the selection, and the cell geometry in physical
@@ -609,8 +638,15 @@ impl Render for TermView {
         let entity = cx.entity();
         let focus = self.focus.clone();
         let marked = self.marked.clone();
+        // Only built while a screen reader (or other assistive technology)
+        // is connected: walking the grid every frame for nobody is waste.
+        let spoken = window.is_a11y_active().then(|| screen_text(&self.term.lock()));
 
         div()
+            .id("terminal")
+            .role(Role::Terminal)
+            .aria_label("Terminal")
+            .when_some(spoken, |d, text| d.aria_value(text))
             .size_full()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
@@ -813,5 +849,38 @@ fn paint_grid(
         } else {
             window.paint_quad(outline(b, cursor_color, BorderStyle::default()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alacritty_terminal::event::VoidListener;
+
+    fn term_with(bytes: &[u8], cols: usize, rows: usize) -> Term<VoidListener> {
+        let mut t = Term::new(Config { scrolling_history: 100, ..Config::default() }, &TermSize::new(cols, rows), VoidListener);
+        let mut p: Processor = Processor::new();
+        p.advance(&mut t, bytes);
+        t
+    }
+
+    #[test]
+    fn wide_characters_read_as_themselves() {
+        let t = term_with("a\u{4e2d}\u{6587}b \u{1f600}!".as_bytes(), 20, 3);
+        assert_eq!(screen_text(&t), "a\u{4e2d}\u{6587}b \u{1f600}!");
+    }
+
+    #[test]
+    fn trailing_blanks_and_empty_rows_dropped() {
+        let t = term_with(b"one   \r\ntwo\r\n", 10, 5);
+        assert_eq!(screen_text(&t), "one\ntwo");
+    }
+
+    #[test]
+    fn reads_what_is_scrolled_into_view() {
+        let mut t = term_with(b"l1\r\nl2\r\nl3\r\nl4\r\nl5", 10, 2);
+        assert_eq!(screen_text(&t), "l4\nl5");
+        t.scroll_display(Scroll::Delta(2));
+        assert_eq!(screen_text(&t), "l2\nl3");
     }
 }
