@@ -23,7 +23,11 @@ param(
   # going to type into their work; this only says you know that.
   [switch]$Force,
   [string]$Only = "",
-  [string]$Exe = ""
+  [string]$Exe = "",
+  # Scenes left out of a full run, comma-separated. For the release pipeline,
+  # where a scene whose failure is the runner's, not the app's, would
+  # otherwise hold every release; the nightly run still runs them all.
+  [string]$Skip = ""
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
@@ -129,8 +133,12 @@ if (-not $Yes) {
 # five theories, and scenes are independent by nature anyway.
 $scenes = @("pwsh", "paste", "cmd", "switch", "restore", "restore-none", "restore-zero", "restore-again", "copy", "hover", "clipboard", "cliphist", "tui", "multiwindow", "twowindows", "preview", "movetab", "lastfocused", "vim", "copilot", "copilot-mcp", "ctrlc", "altscreen", "tui-bg", "tui-dom", "tui-fast", "reboot", "decrqm", "closeall", "newwindow", "replayquery", "ghost", "pasteonce", "pastecontent", "selectionlives", "selectright", "selectmax", "pasteboth", "tabkeys", "maxtop", "tray", "tuicopy", "notify", "copyselect", "opensearch", "rendererdeath", "webglring")
 if (-not $Only) {
+  $skipped = @($Skip -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+  $unknown = @($skipped | Where-Object { $scenes -notcontains $_ })
+  if ($unknown.Count) { throw "-Skip names no such scene: $($unknown -join ', ')" }
+  if ($skipped.Count) { Write-Host "skipping: $($skipped -join ', ')" -ForegroundColor Yellow }
   $badScenes = @()
-  foreach ($s in $scenes) {
+  foreach ($s in @($scenes | Where-Object { $skipped -notcontains $_ })) {
     Write-Host ""
     Write-Host "── scene: $s ──" -ForegroundColor Cyan
     # -Force on the child: the idle check already ran here, and by now the
