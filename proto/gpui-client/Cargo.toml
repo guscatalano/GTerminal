@@ -10,7 +10,9 @@ description = "Throwaway: a GPUI window attached to the GTerminal daemon, to mea
 [workspace]
 
 [dependencies]
-gpui = "0.2.2"
+gpui = "0.3.0"
+# Since 0.3 the platform backend (Windows: DirectX 11) is its own crate.
+gpui_platform = "0.3.0"
 # The version gpui-terminal was built on; its key encoding and palette are
 # vendored in src/vendor and written against this API.
 alacritty_terminal = "0.25.1"

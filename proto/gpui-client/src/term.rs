@@ -26,7 +26,7 @@ use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor};
 use gpui::{
     canvas, div, fill, outline, prelude::*, px, BorderStyle, Bounds, ClipboardItem, Context,
     EventEmitter, FocusHandle, Font, FontFeatures, FontStyle, FontWeight, Hsla, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollWheelEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent,
     SharedString, Task, TextRun, UnderlineStyle, Window,
 };
 use parking_lot::Mutex;
@@ -318,7 +318,7 @@ impl TermView {
     }
 
     fn on_mouse_down(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
-        w.focus(&self.focus);
+        w.focus(&self.focus, cx);
         let Some((point, side, col, row)) = self.point_at(e.position) else { return };
         if self.reporting(e.modifiers.shift) {
             self.report(0, col, row, true, cx);
@@ -374,7 +374,7 @@ impl TermView {
         }
     }
 
-    fn on_scroll(&mut self, e: &ScrollWheelEvent, _w: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, e: &ScrollEvent, _w: &mut Window, cx: &mut Context<Self>) {
         let Some(g) = self.geometry.get() else { return };
         self.scroll_acc += e.delta.pixel_delta(g.cell_h).y / g.cell_h;
         let lines = self.scroll_acc.trunc() as i32;
@@ -508,7 +508,7 @@ impl Render for TermView {
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .on_scroll(cx.listener(Self::on_scroll))
             .child(
                 canvas(
                     // Size the grid to the space it was given, and tell the
@@ -680,7 +680,7 @@ fn paint_grid(
             let force = if r.cells == 2 && r.text.chars().count() == 1 { cell_w * 2.0 } else { cell_w };
             let shaped = window.text_system().shape_line(r.text.into(), font_size, &[run], Some(force));
             let at = origin + Point::new(cell_w * r.col as f32, cell_h * row as f32);
-            let _ = shaped.paint(at, cell_h, window, cx);
+            let _ = shaped.paint(at, cell_h, gpui::TextAlign::Left, None, window, cx);
         }
     }
 

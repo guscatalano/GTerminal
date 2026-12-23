@@ -3,8 +3,9 @@
 #
 #   pwsh proto/gpui-client/check.ps1 -App <gterminal.exe for the daemon> [-Proto <exe>]
 #
-# Isolated (own LOCALAPPDATA); stops only what it started. Typing goes
-# through SendKeys, so the window takes the foreground for a few seconds.
+# Isolated (own LOCALAPPDATA); stops only what it started. Keys and clicks
+# are posted to the prototype's own window and never touch the foreground,
+# so nothing can be typed anywhere else.
 # The clipboard is used for copy/paste and put back afterwards.
 param(
   [Parameter(Mandatory)] [string] $App,
@@ -12,11 +13,8 @@ param(
   [string] $Scratch = (Join-Path $env:TEMP "gterm-check-$PID")
 )
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Windows.Forms
 Add-Type -Namespace Chk -Name W -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
-[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
 [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int hh, uint f);
 [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
 [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
@@ -30,7 +28,42 @@ public static IntPtr Find(int pid) {
     if (p == pid && IsWindowVisible(h)) { found = h; return false; } return true; }, IntPtr.Zero);
   return found;
 }
-'@
+[DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+[DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool attach);
+[DllImport("user32.dll")] static extern bool GetKeyboardState(byte[] s);
+[DllImport("user32.dll")] static extern bool SetKeyboardState(byte[] s);
+[DllImport("user32.dll")] static extern uint MapVirtualKey(uint c, uint t);
+[DllImport("user32.dll")] static extern short VkKeyScan(char c);
+// A key, with modifiers, posted to the window - never typed into whatever
+// has focus. gpui reads modifiers from its thread's keyboard state, so that
+// state says they are held while the key's messages are posted, and is put
+// back after. Only the window's own thread is touched.
+public static void Chord(IntPtr h, uint vk, uint[] mods) {
+  uint pid; uint target = GetWindowThreadProcessId(h, out pid); uint me = GetCurrentThreadId();
+  AttachThreadInput(me, target, true);
+  try {
+    var saved = new byte[256]; GetKeyboardState(saved);
+    var st = (byte[])saved.Clone(); foreach (var m in mods) st[m] = 0x80; SetKeyboardState(st);
+    foreach (var m in mods) PostMessage(h, 0x0100, new IntPtr(m), new IntPtr(1 | (MapVirtualKey(m, 0) << 16)));
+    uint scan = MapVirtualKey(vk, 0);
+    PostMessage(h, 0x0100, new IntPtr(vk), new IntPtr(1 | (scan << 16)));
+    PostMessage(h, 0x0101, new IntPtr(vk), new IntPtr(unchecked((int)(1 | (scan << 16) | 0xC0000000u))));
+    System.Threading.Thread.Sleep(20);
+    foreach (var m in mods) PostMessage(h, 0x0101, new IntPtr(m), new IntPtr(unchecked((int)(1 | (MapVirtualKey(m, 0) << 16) | 0xC0000000u))));
+    SetKeyboardState(saved);
+  } finally { AttachThreadInput(me, target, false); }
+}
+// Text as key presses: gpui takes text only from a key down its own
+// TranslateMessage turns into characters (bare WM_CHAR is ignored).
+public static void Text(IntPtr h, string s) {
+  foreach (char c in s) {
+    short k = VkKeyScan(c); if (k == -1) continue;
+    var mods = new System.Collections.Generic.List<uint>();
+    if ((k & 0x100) != 0) mods.Add(0x10); if ((k & 0x200) != 0) mods.Add(0x11); if ((k & 0x400) != 0) mods.Add(0x12);
+    Chord(h, (uint)(k & 0xff), mods.ToArray());
+  }
+}
+'@ -ReferencedAssemblies System.Threading.Thread, System.Collections
 
 $App = (Resolve-Path $App).Path; $Proto = (Resolve-Path $Proto).Path
 New-Item -ItemType Directory -Force $Scratch | Out-Null
@@ -68,24 +101,9 @@ function Wait-Screen([scriptblock] $ok, [int] $ms = 8000) {
 }
 function Text($s) { ($s.lines -join "`n") }
 
-# Literal text then Enter. SendKeys reads + ^ % ~ ( ) { } [ ] as commands.
-function Type-Line([string] $text) { Keys (([regex]::Replace($text, '[+^%~(){}\[\]]', '{$0}')) + '{ENTER}') }
-# SendKeys types into whatever has focus. Windows can refuse to hand focus
-# over, and then the keys land in the person's own window - this script once
-# typed "cls" into the chat it was launched from. So: never type unless the
-# prototype is the foreground window at that moment, and stop the run if it
-# is not.
-function Keys([string] $k) {
-  for ($i = 0; $i -lt 10; $i++) {
-    [void][Chk.W]::SetForegroundWindow($script:hwnd)
-    Start-Sleep -Milliseconds 100
-    if ([Chk.W]::GetForegroundWindow() -eq $script:hwnd) {
-      [System.Windows.Forms.SendKeys]::SendWait($k)
-      return
-    }
-  }
-  throw "the prototype window would not take focus; not typing '$k' anywhere else"
-}
+# Literal text then Enter, posted to the window.
+function Type-Line([string] $text) { [Chk.W]::Text($script:hwnd, $text); Press 0x0D }
+function Press([uint32] $vk, [uint32[]] $mods = @()) { [Chk.W]::Chord($script:hwnd, $vk, $mods) }
 function LParam([int] $x, [int] $y) { [IntPtr](($y -shl 16) -bor ($x -band 0xFFFF)) }
 function CellXY($s, [int] $col, [int] $row) {
   @([int]($s.origin_x + ($col + 0.5) * $s.cell_w), [int]($s.origin_y + ($row + 0.5) * $s.cell_h))
@@ -161,7 +179,7 @@ try {
   $s = Wait-Screen { param($s) $s.selection -eq $want } 3000
   if ($s.selection -eq $want) { Pass "drag selected '$want'" } else { Fail "selection is '$($s.selection)', wanted '$want'" }
   Set-Clipboard -Value "nothing-yet"
-  Keys "^+c"
+  Press 0x43 @(0x11, 0x10)   # Ctrl+Shift+C
   Start-Sleep -Milliseconds 400
   $clip = (Get-Clipboard -Raw)
   if ($clip -eq $want) { Pass "Ctrl+Shift+C copied it" } else { Fail "clipboard has '$clip', wanted '$want'" }
@@ -173,15 +191,15 @@ try {
 
   # 7. Paste: Ctrl+V types the clipboard.
   Set-Clipboard -Value "echo pasted-ok"
-  Keys "^v"
-  Keys "{ENTER}"
+  Press 0x56 @(0x11)         # Ctrl+V
+  Press 0x0D
   $s = Wait-Screen { param($s) @($s.lines | Where-Object { $_ -eq 'pasted-ok' }).Count -ge 1 }
   if (@($s.lines | Where-Object { $_ -eq 'pasted-ok' }).Count -ge 1) { Pass "Ctrl+V pasted and ran" } else { Fail "no 'pasted-ok'`n$(Text $s)" }
 
   # 8. Ctrl+C with nothing selected is ^C, not copy.
   Type-Line "ping -n 30 127.0.0.1"
   Start-Sleep -Seconds 2
-  Keys "^c"
+  Press 0x43 @(0x11)         # Ctrl+C
   $s = Wait-Screen { param($s) (Text $s) -match '\^C|Control-C' } 5000
   if ((Text $s) -match '\^C|Control-C') { Pass "Ctrl+C with no selection interrupted the program" } else { Fail "ping not interrupted`n$(Text $s)" }
 } finally {

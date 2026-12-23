@@ -285,7 +285,7 @@ impl Render for Workspace {
         if self.refocus {
             self.refocus = false;
             if let Some(t) = self.tabs.get(self.active) {
-                t.view.read(cx).focus_handle().focus(window);
+                t.view.read(cx).focus_handle().clone().focus(window, cx);
             }
         }
         let theme = self.theme.clone();
@@ -349,7 +349,7 @@ fn main() -> Result<()> {
     let ids = startup_sessions()?;
     trace(&format!("sessions {ids:?}"));
 
-    gpui::Application::new().run(move |cx: &mut App| {
+    gpui_platform::application().run(move |cx: &mut App| {
         cx.spawn(async move |cx| {
             cx.open_window(
                 WindowOptions {
@@ -359,7 +359,7 @@ fn main() -> Result<()> {
                     }),
                     ..Default::default()
                 },
-                |_window: &mut Window, cx| {
+                move |_window: &mut Window, cx| {
                     cx.new(|cx| {
                         let theme = Rc::new(theme::from_config(&state_dir()));
                         trace(&format!("theme {}", theme.name));
@@ -373,7 +373,8 @@ fn main() -> Result<()> {
                         ws
                     })
                 },
-            )?;
+            )
+            .await?;
             Ok::<_, anyhow::Error>(())
         })
         .detach();
