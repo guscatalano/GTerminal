@@ -70,21 +70,42 @@ ConPTY feeding `type` through the pty, not by either client.
 the daemon, scrollback, drag selection, copy, back-to-bottom, paste,
 Ctrl+C) passes against this build.
 
+## Keypress to screen
+
+`latency.ps1`: a key posted to the window (PostMessage, so it can only go
+to that window), then the screen read back as the compositor shows it
+until the character is there; erased, and again. 200 samples each, cmd,
+120 Hz display. The read-back runs once a display frame, so figures are
+good to a frame (8.3 ms) and no finer. Client CPU is the whole process
+tree over the sampling.
+
+| | WebView2 | Proto |
+|---|---|---|
+| idle: median / p95 / max | 17.4 / 18.2 / 26.7 ms | 16.8 / 18.4 / 19.7 ms |
+| idle: client CPU while typing | 20 % of a core | 7 % |
+| another tab printing: median / p95 / max | 18.1 / 19.1 / 25.8 ms | 17.0 / 18.0 / 18.5 ms |
+| another tab printing: client CPU | **308 %** | 29 % |
+
+Latency is a tie: both show the character two frames after the key, busy
+or not. The difference is what it costs. With a tab printing out of sight
+(a counting loop, the shape of a build log) the WebView2 window uses three
+cores to stay as quick as the prototype does on under a third of one; on a
+machine without cores to spare that is where the latency would go.
 ## What this does not measure
 
-- The prototype is one session in one window. No tabs, sidebar, themes,
-  search, selection, links or restore - the WebView2 window carries all of
-  those, plus its timers (stats, live info), which is part of its idle CPU.
-  A full GPUI client would cost more than this one; how much more is the
-  open question.
-- Keystroke-to-screen latency was not measured.
+- The prototype has tabs and its own terminal view (selection, copy and
+  paste, scrollback, mouse reporting), but no sidebar, themes, search,
+  links or restore - the WebView2 window carries all of those, plus its
+  timers (stats, live info), which is part of its idle CPU. A full GPUI
+  client would cost more than this one; how much more is the open question.
+- Latency on a slower machine, or with the cores busy: on this one both
+  had cores to spare.
 - Wall time under a burst is partly ConPTY's (`type` through the pty), the
   same for both; the CPU column is the client's own.
 
 ## Known prototype gaps
 
-- gpui-terminal 0.1.0 drops alacritty's replies to the shell (`PtyWrite`),
-  so the adapter answers the startup cursor query (`ESC[6n`) itself with a
-  fixed position. Anything else that queries the terminal gets no answer.
-- Selection and mouse reporting are TODOs in gpui-terminal.
-- gpui 0.2.2 (what gpui-terminal is on); 0.3.0 is out.
+- Output is parsed on the UI thread. Measured, it costs nothing visible
+  (typing stays at two frames with another tab printing), so it stays
+  there until something shows it should not.
+- gpui 0.2.2; 0.3.0 is out.
