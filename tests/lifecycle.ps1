@@ -1553,7 +1553,14 @@ if ($cmdSeen.Contains('\u001b]133;B')) { Pass "and where typing starts" } else {
 # /K takes its command line as it is, so it printed the extra one, and every
 # cmd prompt read `C:\Users\you>\`. (Seen here as JSON: ESC is \u001b and a
 # backslash is \\.)
-if ($cmdSeen.Contains('\u001b]133;B\u001b\\') -and -not $cmdSeen.Contains('\u001b]133;B\u001b\\\\')) {
+#
+# Checked on the decoded stream, not the JSON lines: the stray backslash
+# can arrive as the first byte of the next data event, and a first version
+# that searched the raw lines passed against the broken build.
+$cmdText = -join @(($cmdSeen -split "`n") | ForEach-Object {
+  try { ($_ | ConvertFrom-Json -ErrorAction Stop).data } catch { }
+})
+if ($cmdText.Contains("`e]133;B`e\") -and -not $cmdText.Contains("`e]133;B`e\\")) {
   Pass "and the prompt ends at its terminator, with no stray backslash after it"
 } else { Fail "cmd-prompt" "the B mark is not followed by just ESC \ - cmd printed a stray backslash after its prompt" }
 if ($cmdSeen.Contains('\u001b]9;9;')) { Pass "and still reports its folder" } else { Fail "cmd-marks" "cmd stopped reporting its cwd" }
