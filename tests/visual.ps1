@@ -1185,9 +1185,20 @@ function Start-AppSeeded {
   [pscustomobject]@{ App = $app; Hwnd = $hwnd; Pids = $pids }
 }
 
+# On CI, a timestamped line written straight through, so the last thing a
+# runner that dies said is in its log rather than in a buffer.
+function Crumb([string]$m) {
+  if ($env:GITHUB_ACTIONS) { [Console]::Out.WriteLine("  [crumb $((Get-Date).ToString('HH:mm:ss.fff'))] $m"); [Console]::Out.Flush() }
+}
+
 function Stop-App {
   param($ctx)
-  foreach ($id in $ctx.Pids) { Stop-Process -Id ([int]$id) -Force -ErrorAction SilentlyContinue }
+  foreach ($id in $ctx.Pids) {
+    # What a pid is by the time it is killed, not what it was: a pid
+    # outlives its process and gets reused.
+    if ($env:GITHUB_ACTIONS) { $p = Get-Process -Id ([int]$id) -ErrorAction SilentlyContinue; Crumb "stop-app: pid $id is $(if ($p) { $p.ProcessName } else { 'gone' })" }
+    Stop-Process -Id ([int]$id) -Force -ErrorAction SilentlyContinue
+  }
   Start-Sleep -Seconds 1
   # A survivor here keeps its global hotkey registered, and the next
   # scene's registration then fails silently — which shows up much later
@@ -1244,8 +1255,19 @@ $baseCfg = '"grace_minutes":5,"prediction":"off","summon_hotkey":"Control+Alt+F9
 # and require the window to say so in ui.log and come back holding the
 # same session, not a fresh shell and not an empty window.
 if (-not $Only -or $Only -eq "rendererdeath") {
+  # Most full CI runs since 16 Dec end in this scene with "the runner has
+  # received a shutdown signal". A heartbeat says when the runner went down,
+  # and the crumbs say which step it was on.
+  $beat = $null
+  if ($env:GITHUB_ACTIONS) {
+    # Its own process on this console, so each beat reaches the log live.
+    $beat = Start-Process pwsh -NoNewWindow -PassThru -ArgumentList @("-NoProfile", "-Command", "foreach (`$i in 1..300) { [Console]::Out.WriteLine('  [beat ' + (Get-Date).ToString('HH:mm:ss.fff') + ']'); [Console]::Out.Flush(); Start-Sleep -Seconds 2 }")
+  }
+  Crumb "rendererdeath: starting the app"
   $ctx = Start-App "{$baseCfg,`"default_shell`":`"pwsh`",`"ui_log`":`"full`"}"
+  Crumb "rendererdeath: app up, pid $($ctx.App.Id); waiting for the prompt"
   $null = Wait-Prompt 1
+  Crumb "rendererdeath: prompt up"
   $before = @(Daemon-Sessions | Where-Object { $_.attached })
   $all = Get-CimInstance Win32_Process
   $browser = @($all | Where-Object { $_.Name -eq 'msedgewebview2.exe' -and $_.ParentProcessId -eq $ctx.App.Id })
@@ -1256,8 +1278,13 @@ if (-not $Only -or $Only -eq "rendererdeath") {
   elseif (-not $renderers.Count) { Fail "rendererdeath" "found no renderer under the window's WebView2 - nothing below was tested" }
   else {
     Write-Host ("  killing renderer(s) {0}; attached before: {1}" -f ($renderers.ProcessId -join ","), ($before.id -join ",")) -ForegroundColor DarkGray
-    foreach ($r in $renderers) { Stop-Process -Id $r.ProcessId -Force -ErrorAction SilentlyContinue }
+    foreach ($r in $renderers) {
+      if ($env:GITHUB_ACTIONS) { $p = Get-Process -Id $r.ProcessId -ErrorAction SilentlyContinue; Crumb "rendererdeath: killing pid $($r.ProcessId), now $(if ($p) { $p.ProcessName } else { 'gone' })" }
+      Stop-Process -Id $r.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    Crumb "rendererdeath: killed; waiting for error.webview"
     $logged = Wait-Until { @(Ui-Events "error.webview").Count -gt 0 } 20 "an error.webview line"
+    Crumb "rendererdeath: error.webview logged=$logged; waiting for the reload"
     $ev = @(Ui-Events "error.webview") | Select-Object -First 1
     if ($logged -and $ev.reloaded) { Pass "rendererdeath: the dead renderer is logged and the page reloaded (kind=$($ev.kind) reason=$($ev.reason) exit=$($ev.exitCode))" }
     else { Dump-UiLog 15; Fail "rendererdeath" "a killed renderer left no error.webview line with reloaded=true" }
@@ -1276,7 +1303,10 @@ if (-not $Only -or $Only -eq "rendererdeath") {
       Fail "rendererdeath" "after the reload the window did not reattach its session(s)"
     }
   }
+  Crumb "rendererdeath: stopping the app"
   Stop-App $ctx
+  Crumb "rendererdeath: done"
+  if ($beat) { Stop-Process -Id $beat.Id -Force -ErrorAction SilentlyContinue }
 }
 
 # ══ scene: more tabs than WebGL contexts ═══════════════════════════════
