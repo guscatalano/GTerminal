@@ -119,6 +119,30 @@ passing the brightness test.
 
 Seen along the way, in the WebView2 window and not copied: italic and
 underlined text get a solid black box behind them over the art.
+## Phase 0: the Windows risks, and the foundation
+
+Each of these could have stopped the move; none does.
+
+| Risk | Finding | Checked by |
+|---|---|---|
+| gpui 0.3.0 | Upgraded; five API changes. Needs Rust 1.100+, which CI's stable already is; the shipping app builds cleanly on 1.100.1 too. | build, all checks, latency unchanged (16.5 ms) |
+| IME, dead keys, AltGr, emoji panel | Were all dropped: gpui hands translated text only to a registered text input handler. The view now has one; IME composition is drawn at the cursor and sent only when committed. | check 9 (`café 中文 😀` as WM_CHAR); not yet tried with a real IME |
+| Screen readers | gpui 0.3 brings AccessKit. The terminal is a Terminal element whose value is the text on screen; tabs are a tab list. Built only while a screen reader is connected. | check 10 (UI Automation, as Narrator/NVDA read it); 3 unit tests |
+| High contrast | Not followed by the prototype. The shipping app doesn't follow it for the terminal either (it has its own High Contrast theme), but WebView2 recolours its chrome for free. Phase 2: read SPI_GETHIGHCONTRAST, use system colours for the chrome, default to the High Contrast theme. | reading; not switched on here |
+| Moving between monitors of different scale | gpui rescales on WM_DPICHANGED and the grid is measured in logical pixels, so it should keep its size. | reading only: this machine has one monitor |
+
+Crate layout. Only `lib.rs` (the Tauri glue) and five command wrappers in
+`stats.rs` touch Tauri; the daemon (`mux.rs`), update, remote, weather,
+now-playing and usage are plain Rust already. So: a Cargo workspace at the
+repo root with `crates/gterminal-core` (those modules), `src-tauri` (the
+Tauri shell, on core) and `crates/gterminal-ui` (this client, on core). Two
+executables in one package; `gterminal.exe` keeps the daemon and reads the
+engine setting before starting Tauri, handing over to `gterminal-ui.exe`
+when it says New. After deprecation the names swap.
+
+Test harness. check.ps1 now drives the window only with posted messages
+and reads it through the screen dump and UI Automation: it never touches
+the foreground, so it cannot type into anything else.
 ## What this does not measure
 
 - The prototype has tabs and its own terminal view (selection, copy and
