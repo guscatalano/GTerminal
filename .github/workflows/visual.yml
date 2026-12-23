@@ -93,7 +93,22 @@ jobs:
           $base = @('run', 'test:visual', '--', '-Yes', '-Force', '-Exe', 'src-tauri/target/debug/gterminal.exe')
           $a = if ($scene) { $base + @('-Only', $scene) } else { $base }
           # inputs.skip only exists when the release pipeline calls this.
-          $skip = '${{ inputs.skip }}'
+          # DIAGNOSTIC (ci/visual-runner-death only): memory every 5s, live in
+          # the log so it survives the VM going down. Commit charge and the
+          # three biggest private-memory processes: the per-scene snapshots
+          # showed the page file growing 13 GB between two of them.
+          $memScript = @'
+          while ($true) {
+            $os = Get-CimInstance Win32_OperatingSystem
+            $m = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory
+            $top = Get-Process | Sort-Object PrivateMemorySize64 -Descending | Select-Object -First 3 | ForEach-Object { '{0}({1}) {2:N0}MB' -f $_.ProcessName, $_.Id, ($_.PrivateMemorySize64 / 1MB) }
+            [Console]::Out.WriteLine(('  [mem {0}] commit {1:N1}/{2:N1}GB avail {3:N1}GB procs {4} top: {5}' -f (Get-Date).ToString('HH:mm:ss'), ($m.CommittedBytes / 1GB), ($m.CommitLimit / 1GB), ($os.FreePhysicalMemory / 1MB), (Get-Process).Count, ($top -join ', ')))
+            [Console]::Out.Flush()
+            Start-Sleep -Seconds 5
+          }
+          '@
+          Start-Process pwsh -NoNewWindow -ArgumentList @('-NoProfile', '-Command', $memScript) | Out-Null
+          $skip = 'restore-again'
           if ($skip -and -not $scene) { $a += @('-Skip', $skip) }
           $failedFile = Join-Path $env:TEMP 'gt-visual-failed.txt'
           Remove-Item $failedFile -Force -ErrorAction SilentlyContinue
