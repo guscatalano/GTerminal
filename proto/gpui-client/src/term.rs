@@ -25,6 +25,7 @@ use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor};
 use gpui::{
     canvas, div, fill, outline, prelude::*, px, BorderStyle, Bounds, ClipboardItem, Context,
+    ElementInputHandler, EntityInputHandler, UTF16Selection,
     EventEmitter, FocusHandle, Font, FontFeatures, FontStyle, FontWeight, Hsla, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent,
     SharedString, Task, TextRun, UnderlineStyle, Window,
@@ -99,6 +100,9 @@ pub struct TermView {
     geometry: Rc<StdCell<Option<Geometry>>>,
     selecting: bool,
     scroll_acc: f32,
+    /// Text an input method is still composing (IME), drawn at the cursor
+    /// and not yet sent: the shell gets it only once it is committed.
+    marked: Option<String>,
     _reader: Task<()>,
 }
 
@@ -174,6 +178,7 @@ impl TermView {
             geometry: Rc::new(StdCell::new(None)),
             selecting: false,
             scroll_acc: 0.0,
+            marked: None,
             _reader: reader,
         }
     }
@@ -243,6 +248,16 @@ impl TermView {
                 return;
             }
             _ => {}
+        }
+        // Plain characters come in as text (EntityInputHandler below), the
+        // way Windows delivers them after translation - which is what makes
+        // dead keys, AltGr, the emoji panel and IMEs work. Sending them from
+        // here as well would type everything twice. Ctrl and Alt combinations,
+        // and keys with no character (Enter, arrows, F-keys), stay here.
+        let altgr = m.control && m.alt;
+        let plain_char = k.key_char.as_deref().is_some_and(|c| !c.is_empty() && !c.chars().any(char::is_control));
+        if plain_char && (altgr || (!m.control && !m.alt && !m.platform)) {
+            return;
         }
         if let Some(bytes) = keystroke_to_bytes(k, self.mode()) {
             self.type_text(&String::from_utf8_lossy(&bytes), cx);
@@ -429,6 +444,92 @@ impl TermView {
 
 const PAD: f32 = 6.0;
 
+/// Where the cursor cell is on screen, for an IME's candidate window.
+fn cursor_cell(term: &Term<Listener>, origin: Point<Pixels>, cell_w: Pixels, cell_h: Pixels) -> Bounds<Pixels> {
+    let c = term.grid().cursor.point;
+    let row = c.line.0 + term.grid().display_offset() as i32;
+    Bounds::new(origin + Point::new(cell_w * c.column.0 as f32, cell_h * row.max(0) as f32), gpui::size(cell_w, cell_h))
+}
+
+/// An IME's text still being composed, drawn over the cursor and underlined,
+/// on an opaque patch so the cells under it do not show through.
+fn paint_marked(
+    text: &str,
+    term: &Term<Listener>,
+    bounds: Bounds<Pixels>,
+    palette: &ColorPalette,
+    font: &Font,
+    font_size: Pixels,
+    cell_w: Pixels,
+    cell_h: Pixels,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    let origin = bounds.origin + Point::new(px(PAD), px(PAD));
+    let at = cursor_cell(term, origin, cell_w, cell_h).origin;
+    let fg = palette.foreground();
+    let run = TextRun {
+        len: text.len(),
+        font: font.clone(),
+        color: fg,
+        background_color: None,
+        underline: Some(UnderlineStyle { thickness: px(1.0), color: Some(fg), wavy: false }),
+        strikethrough: None,
+    };
+    let shaped = window.text_system().shape_line(text.to_string().into(), font_size, &[run], None);
+    window.paint_quad(fill(Bounds::new(at, gpui::size(shaped.width.max(cell_w), cell_h)), palette.background()));
+    let _ = shaped.paint(at, cell_h, gpui::TextAlign::Left, None, window, cx);
+}
+
+/// Text from the system's text input: typed characters after translation,
+/// dead keys, AltGr, the emoji panel, and IME composition. A terminal has
+/// no editable text of its own to report, so the ranges are all about the
+/// one thing in progress - what an IME is composing.
+impl EntityInputHandler for TermView {
+    fn text_for_range(&mut self, _r: std::ops::Range<usize>, _adj: &mut Option<std::ops::Range<usize>>, _w: &mut Window, _cx: &mut Context<Self>) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(&mut self, _ignore: bool, _w: &mut Window, _cx: &mut Context<Self>) -> Option<UTF16Selection> {
+        let at = self.marked.as_ref().map_or(0, |m| m.encode_utf16().count());
+        Some(UTF16Selection { range: at..at, reversed: false })
+    }
+
+    fn marked_text_range(&self, _w: &mut Window, _cx: &mut Context<Self>) -> Option<std::ops::Range<usize>> {
+        self.marked.as_ref().map(|m| 0..m.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
+        self.marked = None;
+        cx.notify();
+    }
+
+    /// Committed text: to the shell, as typing.
+    fn replace_text_in_range(&mut self, _r: Option<std::ops::Range<usize>>, text: &str, _w: &mut Window, cx: &mut Context<Self>) {
+        self.marked = None;
+        if !text.is_empty() {
+            self.type_text(text, cx);
+        }
+        cx.notify();
+    }
+
+    /// Still composing: shown, not sent.
+    fn replace_and_mark_text_in_range(&mut self, _r: Option<std::ops::Range<usize>>, text: &str, _sel: Option<std::ops::Range<usize>>, _w: &mut Window, cx: &mut Context<Self>) {
+        self.marked = (!text.is_empty()).then(|| text.to_string());
+        cx.notify();
+    }
+
+    fn bounds_for_range(&mut self, _r: std::ops::Range<usize>, element_bounds: Bounds<Pixels>, _w: &mut Window, _cx: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        let g = self.geometry.get()?;
+        let _ = element_bounds;
+        Some(cursor_cell(&self.term.lock(), g.origin, g.cell_w, g.cell_h))
+    }
+
+    fn character_index_for_point(&mut self, _p: Point<Pixels>, _w: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
+        None
+    }
+}
+
 /// For tests: with GTPROTO_DUMP naming a file, the focused terminal writes
 /// what it just drew there on every paint - the text of each visible row,
 /// the scroll position, the selection, and the cell geometry in physical
@@ -448,12 +549,18 @@ fn dump_screen(
     let lines: Vec<String> = runs
         .iter()
         .map(|row| {
+            // Padded by cells, not characters: a wide character (CJK, emoji)
+            // is one character in two cells, and counting characters put a
+            // space after each one.
             let mut s = String::new();
+            let mut cells = 0;
             for r in row {
-                while s.chars().count() < r.col {
+                while cells < r.col {
                     s.push(' ');
+                    cells += 1;
                 }
                 s.push_str(&r.text);
+                cells += r.cells;
             }
             s.trim_end().to_string()
         })
@@ -499,6 +606,9 @@ impl Render for TermView {
         let font_size = self.font_size;
         let geometry = self.geometry.clone();
         let focused = self.focus.is_focused(window);
+        let entity = cx.entity();
+        let focus = self.focus.clone();
+        let marked = self.marked.clone();
 
         div()
             .size_full()
@@ -534,7 +644,13 @@ impl Render for TermView {
                         term
                     },
                     move |bounds, term, window, cx| {
+                        // Text input (typed characters, IME, emoji panel) goes to
+                        // this view while it has focus.
+                        window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
                         paint_grid(bounds, &term.lock(), &palette, transparent, &font, font_size, cell_w, cell_h, focused, window, cx);
+                        if let Some(m) = marked.as_deref() {
+                            paint_marked(m, &term.lock(), bounds, &palette, &font, font_size, cell_w, cell_h, window, cx);
+                        }
                     },
                 )
                 .size_full(),

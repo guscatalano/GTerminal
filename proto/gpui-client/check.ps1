@@ -14,7 +14,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -Namespace Chk -Name W -MemberDefinition @'
-[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+// PostMessageW: the default (ANSI) PostMessage pushes WM_CHAR through the
+// ANSI code page, which cut every character above U+00FF to its low byte.
+[DllImport("user32.dll", EntryPoint = "PostMessageW")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
 [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int hh, uint f);
 [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
 [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
@@ -53,6 +55,10 @@ public static void Chord(IntPtr h, uint vk, uint[] mods) {
     SetKeyboardState(saved);
   } finally { AttachThreadInput(me, target, false); }
 }
+// Characters as text input delivers them - the emoji panel, an IME's
+// committed text, a dead key's result: WM_CHAR, one per UTF-16 unit, so
+// an emoji arrives as its surrogate pair.
+public static void Chars(IntPtr h, string s) { foreach (char c in s) PostMessage(h, 0x0102, new IntPtr(c), new IntPtr(1)); }
 // Text as key presses: gpui takes text only from a key down its own
 // TranslateMessage turns into characters (bare WM_CHAR is ignored).
 public static void Text(IntPtr h, string s) {
@@ -202,6 +208,20 @@ try {
   Press 0x43 @(0x11)         # Ctrl+C
   $s = Wait-Screen { param($s) (Text $s) -match '\^C|Control-C' } 5000
   if ((Text $s) -match '\^C|Control-C') { Pass "Ctrl+C with no selection interrupted the program" } else { Fail "ping not interrupted`n$(Text $s)" }
+
+  # 9. Text that does not come from a plain key press - the emoji panel, an
+  # IME's committed text, a dead key's result - reaches the shell. Before the
+  # view registered a text input handler, gpui dropped all of it.
+  Type-Line "cls"
+  Start-Sleep -Milliseconds 500
+  [Chk.W]::Text($script:hwnd, "echo ")
+  $intl = "caf" + [char]0xE9 + " " + [char]0x4E2D + [char]0x6587 + " " + [char]::ConvertFromUtf32(0x1F600)
+  [Chk.W]::Chars($script:hwnd, $intl)
+  Press 0x0D
+  $s = Wait-Screen { param($s) @($s.lines | Where-Object { $_ -eq $intl }).Count -ge 1 }
+  if (@($s.lines | Where-Object { $_ -eq $intl }).Count -ge 1) { Pass "text input reached the shell: $intl" }
+  else { Fail "non-ASCII text input did not arrive
+$(Text $s)" }
 } finally {
   foreach ($id in $started) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
   if ($null -ne $savedClip) { Set-Clipboard -Value $savedClip }
