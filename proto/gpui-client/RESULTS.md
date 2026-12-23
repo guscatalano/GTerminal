@@ -91,10 +91,38 @@ or not. The difference is what it costs. With a tab printing out of sight
 (a counting loop, the shape of a build log) the WebView2 window uses three
 cores to stay as quick as the prototype does on under a third of one; on a
 machine without cores to spare that is where the latency would go.
+## A full art theme (Catppuccin Mocha)
+
+Both clients on the app's Catppuccin theme, read from the same config.json:
+the picture behind the whole window under its veil, see-through cells,
+the theme's palette, font, line height and bar cursor. Side by side on the
+same output they match; the prototype needed xterm's 4.5:1 minimum text
+contrast ported (src/contrast.rs) to get there - without it, light text sat
+on the theme's light background colours. The same sitting, plain then
+themed, `bench.ps1 -Runs 3 [-Theme catppuccin]`, one tab:
+
+| | WebView2 plain | WebView2 theme | Proto plain | Proto theme |
+|---|---|---|---|---|
+| start (text painted) | 818 ms | 827 ms | 351 ms | 360 ms |
+| idle private | 291 MB | 327 MB | 63 MB | 95 MB |
+| idle CPU | 10 % | 8.8 % | 0.9 % | 1.9 % |
+| burst CPU | 56.1 s | 56.7 s | 5.9 s | 5.6 s |
+| burst wall | 15.0 s | 16.1 s | 10.4 s | 10.4 s |
+| burst peak working set | 727 MB | 736 MB | 72 MB | 90 MB |
+| private after burst | 539 MB | 556 MB | 81 MB | 113 MB |
+
+The theme costs both about the same in memory - +36 MB WebView2, +32 MB
+the prototype, roughly the decoded picture - and neither anything
+measurable in CPU, idle or under the burst. Start-up screenshots checked:
+"started" is the seeded text over the art in both, not the art alone
+passing the brightness test.
+
+Seen along the way, in the WebView2 window and not copied: italic and
+underlined text get a solid black box behind them over the art.
 ## What this does not measure
 
 - The prototype has tabs and its own terminal view (selection, copy and
-  paste, scrollback, mouse reporting), but no sidebar, themes, search,
+  paste, scrollback, mouse reporting), and one art theme, but no sidebar, theme picker, search,
   links or restore - the WebView2 window carries all of those, plus its
   timers (stats, live info), which is part of its idle CPU. A full GPUI
   client would cost more than this one; how much more is the open question.
