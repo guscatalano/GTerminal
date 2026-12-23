@@ -26,7 +26,9 @@ param(
   [int] $BurstLines = 200000,
   # Sessions in the daemon, all of which both clients adopt as tabs.
   [int] $Tabs = 1,
-  [switch] $NoBurst
+  [switch] $NoBurst,
+  # A theme key from the app's config ("catppuccin"); both clients read it.
+  [string] $Theme = ""
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -126,7 +128,8 @@ function Send-Daemon([string] $json) {
 function Start-Daemon {
   Remove-Item $state -Recurse -Force -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Force $state | Out-Null
-  Set-Content (Join-Path $state "config.json") '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0}'
+  $themeCfg = if ($Theme) { ",`"theme`":`"$Theme`"" } else { "" }
+  Set-Content (Join-Path $state "config.json") "{`"default_shell`":`"cmd`",`"restore_prompt`":false,`"grace_minutes`":0$themeCfg}"
   $d = Start-Process -FilePath $App -ArgumentList "--daemon" -WindowStyle Hidden -PassThru
   foreach ($i in 1..50) { Start-Sleep -Milliseconds 100; if (Test-Path (Join-Path $state "daemon.port")) { break } }
   Start-Sleep -Milliseconds 300

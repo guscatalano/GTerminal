@@ -90,6 +90,8 @@ pub struct TermView {
     ui_rx: flume::Receiver<AlacEvent>,
     focus: FocusHandle,
     palette: ColorPalette,
+    /// Leave the default background unpainted, for art behind the window.
+    transparent: bool,
     font: Font,
     font_size: Pixels,
     line_mult: f32,
@@ -107,6 +109,10 @@ pub struct Style {
     pub font_size: Pixels,
     pub line_height: f32,
     pub palette: ColorPalette,
+    pub cursor: CursorShape,
+    /// Leave cells with the default background unpainted, so whatever is
+    /// behind the view (a theme's art) shows through them.
+    pub transparent: bool,
     pub cols: usize,
     pub rows: usize,
 }
@@ -122,7 +128,11 @@ impl TermView {
     ) -> Self {
         let (ui_tx, ui_rx) = flume::unbounded();
         let listener = Listener { daemon: daemon.clone(), ui: ui_tx };
-        let config = Config { scrolling_history: 10_000, ..Config::default() };
+        let config = Config {
+            scrolling_history: 10_000,
+            default_cursor_style: alacritty_terminal::vte::ansi::CursorStyle { shape: style.cursor, blinking: false },
+            ..Config::default()
+        };
         let term = Term::new(config, &TermSize::new(style.cols, style.rows), listener);
 
         let reader = cx.spawn(async move |this, cx| {
@@ -150,6 +160,7 @@ impl TermView {
             ui_rx,
             focus: cx.focus_handle(),
             palette: style.palette,
+            transparent: style.transparent,
             font: Font {
                 family: style.font_family,
                 features: FontFeatures::default(),
@@ -483,6 +494,7 @@ impl Render for TermView {
         let term = self.term.clone();
         let daemon = self.daemon.clone();
         let palette = self.palette.clone();
+        let transparent = self.transparent;
         let font = self.font.clone();
         let font_size = self.font_size;
         let geometry = self.geometry.clone();
@@ -522,7 +534,7 @@ impl Render for TermView {
                         term
                     },
                     move |bounds, term, window, cx| {
-                        paint_grid(bounds, &term.lock(), &palette, &font, font_size, cell_w, cell_h, focused, window, cx);
+                        paint_grid(bounds, &term.lock(), &palette, transparent, &font, font_size, cell_w, cell_h, focused, window, cx);
                     },
                 )
                 .size_full(),
@@ -535,6 +547,7 @@ fn paint_grid(
     bounds: Bounds<Pixels>,
     term: &Term<Listener>,
     palette: &ColorPalette,
+    transparent: bool,
     font: &Font,
     font_size: Pixels,
     cell_w: Pixels,
@@ -549,7 +562,9 @@ fn paint_grid(
     let default_fg = palette.resolve(Color::Named(NamedColor::Foreground), colors);
     let cursor_color = palette.resolve(Color::Named(NamedColor::Cursor), colors);
     let sel_bg = Hsla { a: 0.35, ..default_fg };
-    window.paint_quad(fill(bounds, default_bg));
+    if !transparent {
+        window.paint_quad(fill(bounds, default_bg));
+    }
 
     let origin = bounds.origin + Point::new(px(PAD), px(PAD));
     let offset = content.display_offset as i32;
@@ -578,6 +593,13 @@ fn paint_grid(
         let mut bg = palette.resolve(cell.bg, colors);
         if cell.flags.contains(Flags::INVERSE) {
             std::mem::swap(&mut fg, &mut bg);
+        }
+        // Readable against what is actually behind it, as the app's xterm
+        // makes it (minimumContrastRatio 4.5). The cursor cell is left as it
+        // is: it is the inverse of the theme by design.
+        let is_cursor_cell = show_cursor && focused && cursor.shape == CursorShape::Block && indexed.point == cursor.point;
+        if !is_cursor_cell {
+            fg = crate::contrast::for_paint(fg, bg);
         }
         if cell.flags.contains(Flags::DIM) {
             fg.a *= 0.66;

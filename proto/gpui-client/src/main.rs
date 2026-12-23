@@ -22,13 +22,15 @@
 //! benchmark that points LOCALAPPDATA somewhere else isolates both alike.
 #![windows_subsystem = "windows"]
 
+mod contrast;
 mod term;
+mod theme;
 mod vendor;
 
 use anyhow::{anyhow, Context as _, Result};
 use gpui::{
-    div, prelude::*, px, rgb, App, Context, Entity, KeyDownEvent, SharedString, Subscription,
-    Window, WindowOptions,
+    div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, App, Context, Entity, Hsla, KeyDownEvent,
+    ObjectFit, SharedString, Subscription, Window, WindowOptions,
 };
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -36,7 +38,8 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use term::{TermEvent, TermView};
-use vendor::colors::ColorPalette;
+use std::rc::Rc;
+use theme::Theme;
 use std::time::Instant;
 
 const COLS: u16 = 120;
@@ -156,19 +159,24 @@ fn attach(id: u32) -> Result<(Arc<Mutex<TcpStream>>, flume::Receiver<Vec<u8>>)> 
 
 // ── the window ──────────────────────────────────────────────────────────
 
-fn term_style() -> term::Style {
+fn term_style(theme: &Theme) -> term::Style {
     term::Style {
-        font_family: "Cascadia Mono".into(),
+        font_family: theme.font_family.clone(),
         font_size: px(14.0),
-        line_height: 1.2,
-        palette: ColorPalette::builder()
-            .background(0x0c, 0x0c, 0x0c)
-            .foreground(0xcc, 0xcc, 0xcc)
-            .cursor(0xcc, 0xcc, 0xcc)
-            .build(),
+        line_height: theme.line_height,
+        palette: theme.palette.clone(),
+        cursor: theme.cursor,
+        transparent: theme.art.is_some(),
         cols: COLS as usize,
         rows: ROWS as usize,
     }
+}
+
+/// A theme colour at an opacity.
+fn alpha(c: u32, a: f32) -> Hsla {
+    let mut h: Hsla = rgb(c).into();
+    h.a = a;
+    h
 }
 
 struct Tab {
@@ -184,12 +192,13 @@ struct Workspace {
     /// Focus moves in render, where there is a window to move it in: tab
     /// changes come from callbacks that do not have one.
     refocus: bool,
+    theme: Rc<Theme>,
 }
 
 impl Workspace {
     fn open_tab(&mut self, id: u32, cx: &mut Context<Self>) -> Result<()> {
         let (conn, output) = attach(id)?;
-        let view = cx.new(|cx| TermView::new(conn, output, term_style(), cx));
+        let view = cx.new(|cx| TermView::new(conn, output, term_style(&self.theme), cx));
         let events = cx.subscribe(&view, move |ws, _view, ev: &TermEvent, cx| match ev {
             TermEvent::Title(t) => {
                 if let Some(tab) = ws.tabs.iter_mut().find(|tab| tab.id == id) {
@@ -279,11 +288,21 @@ impl Render for Workspace {
                 t.view.read(cx).focus_handle().focus(window);
             }
         }
+        let theme = self.theme.clone();
+        let art = theme.art.is_some();
+        // Over art the strip is the app's chrome wash: the theme background
+        // at 80%, so its small text stays legible over any picture. The
+        // active tab is see-through like the terminal it belongs to.
+        let (strip_bg, tab_bg, active_bg) = if art {
+            (alpha(theme.bg, 0.8), alpha(theme.bg, 0.0), alpha(theme.bg, 0.0))
+        } else {
+            (rgb(0x1b1b1b).into(), rgb(0x1b1b1b).into(), alpha(theme.bg, 1.0))
+        };
         let strip = div()
             .flex()
             .flex_row()
             .h(px(30.0))
-            .bg(rgb(0x1b1b1b))
+            .bg(strip_bg)
             .text_size(px(12.0))
             .children(self.tabs.iter().enumerate().map(|(i, t)| {
                 let active = i == self.active;
@@ -295,22 +314,33 @@ impl Render for Workspace {
                     .h_full()
                     .max_w(px(220.0))
                     .overflow_hidden()
-                    .bg(rgb(if active { 0x0c0c0c } else { 0x1b1b1b }))
-                    .text_color(rgb(if active { 0xffffff } else { 0x8a8a8a }))
+                    .bg(if active { active_bg } else { tab_bg })
+                    .text_color(if active { alpha(theme.fg, 1.0) } else { alpha(theme.fg, 0.55) })
                     .border_r_1()
-                    .border_color(rgb(0x2a2a2a))
+                    .border_color(alpha(theme.fg, 0.12))
                     .child(t.title.clone())
                     .on_click(cx.listener(move |ws, _e, _w, cx| ws.activate(i, cx)))
             }));
         let body = div().flex_1().min_h_0().children(self.tabs.get(self.active).map(|t| t.view.clone()));
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(0x0c0c0c))
-            .capture_key_down(cx.listener(Self::on_key))
-            .child(strip)
-            .child(body)
+        // The art theme, as the app paints it on the whole window: the
+        // picture, cover-fitted, under a veil of the theme background - two
+        // layers behind everything, which the terminal's unpainted cells and
+        // the see-through active tab let show.
+        let mut root = div().size_full().relative().flex().flex_col();
+        match &theme.art {
+            Some(a) => {
+                root = root
+                    .bg(rgb(theme.bg))
+                    .child(img(a.image.clone()).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Cover))
+                    .child(div().absolute().top_0().left_0().size_full().bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(alpha(theme.bg, a.veil_top), 0.0),
+                        linear_color_stop(alpha(theme.bg, a.veil_bottom), 1.0),
+                    )));
+            }
+            None => root = root.bg(rgb(theme.bg)),
+        }
+        root.capture_key_down(cx.listener(Self::on_key)).child(strip).child(body)
     }
 }
 
@@ -331,7 +361,9 @@ fn main() -> Result<()> {
                 },
                 |_window: &mut Window, cx| {
                     cx.new(|cx| {
-                        let mut ws = Workspace { tabs: Vec::new(), active: 0, refocus: true };
+                        let theme = Rc::new(theme::from_config(&state_dir()));
+                        trace(&format!("theme {}", theme.name));
+                        let mut ws = Workspace { tabs: Vec::new(), active: 0, refocus: true, theme };
                         for id in &ids {
                             if let Err(e) = ws.open_tab(*id, cx) {
                                 trace(&format!("attach {id} failed: {e}"));
