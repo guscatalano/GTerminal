@@ -48,6 +48,7 @@ import {
 import type { SessionState } from "./restore";
 import { webglEvictions, WEBGL_MAX_LIVE } from "./webglbudget";
 import { nextExpiryRefresh } from "./expiry";
+import { gearTarget, whenPresent } from "./settingsjump";
 import { SHORTCUTS } from "./shortcuts";
 import { daemonAction, shellsAtRisk, daemonNotice } from "./daemon";
 import { normalizeCloseMode, CLOSE_CHOICES } from "./closebehavior";
@@ -7026,12 +7027,18 @@ function openSettings(jumpTo?: string) {
   settingsSearch.select();
   if (!jumpTo) return;
   // After the focus, not before: focusing the search box scrolls the
-  // page back to the top, which would undo this.
-  const at = document.getElementById(sectionAnchor(jumpTo));
-  if (!at) return;
-  at.scrollIntoView({ block: "start" });
-  at.classList.add("settings-section-found");
-  window.setTimeout(() => at.classList.remove("settings-section-found"), 1400);
+  // page back to the top, which would undo this. And waited for: some
+  // sections (Updates) are added after an async call, so the heading may
+  // not exist yet the moment the page opens.
+  whenPresent(
+    () => (settingsOpen() ? document.getElementById(sectionAnchor(jumpTo)) : null),
+    (at) => {
+      at.scrollIntoView({ block: "start" });
+      at.classList.add("settings-section-found");
+      window.setTimeout(() => at.classList.remove("settings-section-found"), 1400);
+    },
+    (fn, ms) => void window.setTimeout(fn, ms)
+  );
 }
 
 function closeSettings() {
@@ -9631,7 +9638,7 @@ async function announceUpdate() {
   const btn = document.getElementById("settingsbtn");
   if (!btn) return;
   btn.classList.add("has-update");
-  btn.title = `Version ${found.version} is available — Settings → Updates`;
+  btn.title = `Version ${found.version} is available — click to see it, or to clear this dot`;
   // Kept on the button so the "clear the reminder" control in Settings can
   // silence this exact version without a second network check.
   btn.dataset.updateVersion = found.version;
@@ -12276,7 +12283,7 @@ async function main() {
     closeMenus();
     closeHistory();
     if (settingsOpen()) closeSettings();
-    else openSettings();
+    else openSettings(gearTarget(settingsBtn.classList.contains("has-update")));
   });
   document.getElementById("shortcutsbtn")?.addEventListener("click", (e) => {
     e.stopPropagation();

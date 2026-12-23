@@ -20,6 +20,12 @@ on:
         default: ''
   # Called by the release pipeline, which will not publish without it.
   workflow_call:
+    inputs:
+      skip:
+        description: 'Scenes to leave out, comma-separated (the release pipeline uses this).'
+        required: false
+        type: string
+        default: ''
   schedule:
     - cron: "0 7 * * *"
 
@@ -86,6 +92,9 @@ jobs:
           $scene = '${{ github.event.inputs.scene }}'
           $base = @('run', 'test:visual', '--', '-Yes', '-Force', '-Exe', 'src-tauri/target/debug/gterminal.exe')
           $a = if ($scene) { $base + @('-Only', $scene) } else { $base }
+          # inputs.skip only exists when the release pipeline calls this.
+          $skip = '${{ inputs.skip }}'
+          if ($skip -and -not $scene) { $a += @('-Skip', $skip) }
           $failedFile = Join-Path $env:TEMP 'gt-visual-failed.txt'
           Remove-Item $failedFile -Force -ErrorAction SilentlyContinue
           Write-Host "npm $($a -join ' ')"

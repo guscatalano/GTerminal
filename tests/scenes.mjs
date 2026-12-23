@@ -56,6 +56,38 @@ for (const name of listed) {
   );
 }
 
+// A scene left out of releases is left out on purpose, by name, and only
+// there. The release pipeline skips rendererdeath (see store-publish.yml),
+// which only works if every link holds: the pipeline names it, the shared
+// workflow forwards it to visual.ps1, and visual.ps1 drops it from the
+// full run. A skip that silently stopped applying would block releases
+// again; one that spread to the nightly would stop the scene being watched.
+{
+  const wf = (name) => readFileSync(join(here, "..", ".github", "workflows", name), "utf8");
+  const publish = wf("store-publish.yml");
+  const visualYml = wf("visual.yml");
+  const skips = [...publish.matchAll(/^\s*skip:\s*(\S+)\s*$/gm)].map((m) => m[1]);
+  check(
+    "the release pipeline skips only scenes that exist",
+    skips.length > 0 && skips.every((s) => s.split(",").every((n) => listed.has(n.trim()))),
+    `store-publish.yml skips ${JSON.stringify(skips)}; known scenes: ${listed.size}`
+  );
+  check(
+    "the shared visual workflow forwards the skip to visual.ps1",
+    /\$skip = '\$\{\{ inputs\.skip \}\}'/.test(visualYml) && /\$a \+= @\('-Skip', \$skip\)/.test(visualYml),
+    "visual.yml must pass inputs.skip on as -Skip"
+  );
+  check(
+    "and visual.ps1 drops skipped scenes from a full run",
+    /foreach \(\$s in @\(\$scenes \| Where-Object \{ \$skipped -notcontains \$_ \}\)\)/.test(src),
+    "the full-run loop must filter out -Skip"
+  );
+  check(
+    "the nightly run skips nothing",
+    !/skip:/.test(visualYml.split(/^jobs:/m)[1] ?? ""),
+    "visual.yml's own job must not set a skip"
+  );
+}
 if (failed) {
   console.log(`${failed} scene test(s) failed`);
   process.exit(1);

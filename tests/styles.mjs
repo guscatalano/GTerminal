@@ -187,6 +187,28 @@ for (const m of html.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)) {
   );
 }
 
+// A jump to a settings section (the update dot's, among others) lands
+// below the sticky search bar and group tabs, not under them. Section
+// headings cleared only the search bar - 58px, from before the tabs - so
+// the Updates heading was hidden on arrival. Both kinds of heading must
+// clear the same header.
+{
+  const margin = (sel) => {
+    const blocks = [...css.matchAll(new RegExp(sel.replace(/\./g, "\\.") + "\\s*\\{([^}]*)\\}", "g"))];
+    for (const b of blocks) {
+      const m = /scroll-margin-top\s*:\s*(\d+)px/.exec(b[1]);
+      if (m) return Number(m[1]);
+    }
+    return null;
+  };
+  const section = margin(".settings-section-title");
+  const group = margin(".settings-group-title");
+  check(
+    "a jumped-to section heading clears the sticky header",
+    section !== null && group !== null && section >= group,
+    `.settings-section-title scroll-margin-top is ${section}px, .settings-group-title's is ${group}px`
+  );
+}
 if (failed) {
   console.log(`${failed} style test(s) failed`);
   process.exit(1);

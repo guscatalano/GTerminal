@@ -68,6 +68,13 @@ jobs:
   # are the only thing that would have caught it.
   visual:
     uses: ./.github/workflows/visual.yml
+    # rendererdeath is left out of releases for now. Since 16 Dec the runner
+    # has been sent a shutdown signal at the start of that scene in most full
+    # runs - three releases blocked by it - while the scene passes run alone;
+    # the cause is under investigation on ci/visual-runner-death. The nightly
+    # run still runs it, so it is watched, not dropped.
+    with:
+      skip: rendererdeath
 
   package:
     needs: [tests, visual]
