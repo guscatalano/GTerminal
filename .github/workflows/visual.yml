@@ -93,22 +93,30 @@ jobs:
           $base = @('run', 'test:visual', '--', '-Yes', '-Force', '-Exe', 'src-tauri/target/debug/gterminal.exe')
           $a = if ($scene) { $base + @('-Only', $scene) } else { $base }
           # inputs.skip only exists when the release pipeline calls this.
-          # DIAGNOSTIC (ci/visual-runner-death only): memory every 5s, live in
-          # the log so it survives the VM going down. Commit charge and the
-          # three biggest private-memory processes: the per-scene snapshots
-          # showed the page file growing 13 GB between two of them.
-          $memScript = @'
+          # DIAGNOSTIC (ci/visual-runner-death only). The runner dies with
+          # "received a shutdown signal"; memory was ruled out (5.9 of 18.9 GB
+          # at peak). Windows logs who starts a shutdown (System 1074/1076,
+          # Kernel-Power 109, EventLog 6006) before going down, and session
+          # events (Winlogon 7002 logoff, TermService) - printed live, so
+          # the log names the process that asked. Plus a beat every 10s.
+          $watchScript = @'
+          $since = Get-Date
+          $n = 0
           while ($true) {
-            $os = Get-CimInstance Win32_OperatingSystem
-            $m = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory
-            $top = Get-Process | Sort-Object PrivateMemorySize64 -Descending | Select-Object -First 3 | ForEach-Object { '{0}({1}) {2:N0}MB' -f $_.ProcessName, $_.Id, ($_.PrivateMemorySize64 / 1MB) }
-            [Console]::Out.WriteLine(('  [mem {0}] commit {1:N1}/{2:N1}GB avail {3:N1}GB procs {4} top: {5}' -f (Get-Date).ToString('HH:mm:ss'), ($m.CommittedBytes / 1GB), ($m.CommitLimit / 1GB), ($os.FreePhysicalMemory / 1MB), (Get-Process).Count, ($top -join ', ')))
+            $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $since; Id = 1074, 1076, 109, 6006, 6008, 41, 7002, 7001, 4005, 1001 } -ErrorAction SilentlyContinue)
+            foreach ($e in ($ev | Sort-Object TimeCreated)) {
+              $msg = ($e.Message -replace '\s+', ' ')
+              [Console]::Out.WriteLine(('  [SHUTDOWN-WATCH {0}] id {1} {2}: {3}' -f $e.TimeCreated.ToString('HH:mm:ss.fff'), $e.Id, $e.ProviderName, $msg.Substring(0, [Math]::Min(600, $msg.Length))))
+            }
+            if ($ev.Count) { $since = ($ev | Sort-Object TimeCreated | Select-Object -Last 1).TimeCreated.AddMilliseconds(1) }
+            $n++
+            if ($n % 5 -eq 0) { [Console]::Out.WriteLine('  [watch ' + (Get-Date).ToString('HH:mm:ss') + ']') }
             [Console]::Out.Flush()
-            Start-Sleep -Seconds 5
+            Start-Sleep -Seconds 2
           }
           '@
-          Start-Process pwsh -NoNewWindow -ArgumentList @('-NoProfile', '-Command', $memScript) | Out-Null
-          $skip = 'restore-again'
+          Start-Process pwsh -NoNewWindow -ArgumentList @('-NoProfile', '-Command', $watchScript) | Out-Null
+          $skip = '${{ inputs.skip }}'
           if ($skip -and -not $scene) { $a += @('-Skip', $skip) }
           $failedFile = Join-Path $env:TEMP 'gt-visual-failed.txt'
           Remove-Item $failedFile -Force -ErrorAction SilentlyContinue
