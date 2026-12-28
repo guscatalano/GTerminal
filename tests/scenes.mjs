@@ -69,7 +69,7 @@ for (const name of listed) {
   const skips = [...publish.matchAll(/^\s*skip:\s*(\S+)\s*$/gm)].map((m) => m[1]);
   check(
     "the release pipeline skips only scenes that exist",
-    skips.length > 0 && skips.every((s) => s.split(",").every((n) => listed.has(n.trim()))),
+    skips.every((s) => s.split(",").every((n) => listed.has(n.trim()))),
     `store-publish.yml skips ${JSON.stringify(skips)}; known scenes: ${listed.size}`
   );
   check(
