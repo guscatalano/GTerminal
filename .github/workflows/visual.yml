@@ -116,6 +116,47 @@ jobs:
           }
           '@
           Start-Process pwsh -NoNewWindow -ArgumentList @('-NoProfile', '-Command', $watchScript) | Out-Null
+          # DIAGNOSTIC 2. The runner prints "received a shutdown signal" when
+          # its console gets Ctrl+C - and the scenes inject real keystrokes
+          # into whatever has focus. This shares the runner's console and logs
+          # any console control event as it arrives (and survives it), and logs
+          # the foreground window whenever it changes: if the runner's own
+          # console ever has focus, a scene's Ctrl+C would land there.
+          $fgScript = @'
+          Add-Type -TypeDefinition @"
+          using System; using System.Runtime.InteropServices; using System.Text;
+          public static class Fg {
+            public delegate bool H(uint t);
+            static H keep;
+            [DllImport("kernel32.dll")] static extern bool SetConsoleCtrlHandler(H h, bool add);
+            [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+            [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+            public static void Hook() {
+              keep = t => { Console.Out.WriteLine("  [CTRL-EVENT " + DateTime.Now.ToString("HH:mm:ss.fff") + "] console control event " + t + " (0=Ctrl+C 1=Break 2=Close 5=Logoff 6=Shutdown)"); Console.Out.Flush(); return true; };
+              SetConsoleCtrlHandler(keep, true);
+            }
+            public static string Describe() {
+              IntPtr h = GetForegroundWindow(); uint pid; GetWindowThreadProcessId(h, out pid);
+              var t = new StringBuilder(200); GetWindowText(h, t, 200); var c = new StringBuilder(100); GetClassName(h, c, 100);
+              string name = "?"; try { name = System.Diagnostics.Process.GetProcessById((int)pid).ProcessName; } catch {}
+              return name + "(" + pid + ") class=" + c + " title='" + t + "'";
+            }
+          }
+          "@
+          [Fg]::Hook()
+          [Console]::Out.WriteLine('  [fg-watch] console ctrl handler installed in pid ' + $PID); [Console]::Out.Flush()
+          $last = ''
+          while ($true) {
+            $d = [Fg]::Describe()
+            if ($d -ne $last) { [Console]::Out.WriteLine('  [FG ' + (Get-Date).ToString('HH:mm:ss.fff') + '] ' + $d); [Console]::Out.Flush(); $last = $d }
+            Start-Sleep -Milliseconds 250
+          }
+          '@
+          Start-Process pwsh -NoNewWindow -ArgumentList @('-NoProfile', '-Command', $fgScript) | Out-Null
+          # And who owns the runner: its process tree and their windows, once.
+          Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'Runner|run\.cmd|cmd\.exe|conhost|WindowsTerminal|OpenConsole' } | ForEach-Object { '  [runner-procs] {0} pid {1} parent {2} session {3}: {4}' -f $_.Name, $_.ProcessId, $_.ParentProcessId, $_.SessionId, $_.CommandLine } | Write-Host
           $skip = '${{ inputs.skip }}'
           if ($skip -and -not $scene) { $a += @('-Skip', $skip) }
           $failedFile = Join-Path $env:TEMP 'gt-visual-failed.txt'
