@@ -84,6 +84,18 @@ jobs:
 
       # -Force because nobody is at this keyboard: the idle check exists
       # to protect a person, and there is not one here.
+      # A crash must fail the scene it happened in, not every scene after
+      # it. With the crash dialog on, a crashed daemon left "Application
+      # Error" on top of the desktop and every later click landed on it
+      # (26 Dec). Off, the crash is still recorded in the Application log,
+      # and visual.ps1 reads that and fails the scene with the details.
+      - name: No crash dialogs
+        shell: pwsh
+        run: |
+          $k = 'HKCU:\Software\Microsoft\Windows\Windows Error Reporting'
+          New-Item -Path $k -Force | Out-Null
+          Set-ItemProperty -Path $k -Name DontShowUI -Value 1 -Type DWord
+          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Windows' -Name ErrorMode -Value 2 -Type DWord
       - name: Visual scenes
         shell: pwsh
         run: |

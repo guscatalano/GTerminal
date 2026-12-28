@@ -114,6 +114,23 @@ for (const name of listed) {
     "a key-up for a key that is not held goes to whatever has focus"
   );
 }
+// A crash fails the scene it happened in, and only that one: visual.ps1
+// reads the Application log for gterminal crashes since it started, and
+// the workflow turns crash dialogs off so a dialog left on the desktop
+// cannot swallow every later scene's clicks (26 Dec, restore-again).
+{
+  const visualYml = readFileSync(join(here, "..", ".github", "workflows", "visual.yml"), "utf8");
+  check(
+    "visual.ps1 fails a run that crashed a gterminal process",
+    /LogName = 'Application'; Id = 1000; StartTime = \$script:runStart/.test(src) && /\$_\.Message -match 'gterminal'/.test(src),
+    "the crash check is missing from visual.ps1"
+  );
+  check(
+    "and CI turns crash dialogs off before the scenes",
+    /DontShowUI -Value 1/.test(visualYml) && visualYml.indexOf("DontShowUI") < visualYml.indexOf("- name: Visual scenes"),
+    "visual.yml must set DontShowUI before the Visual scenes step"
+  );
+}
 if (failed) {
   console.log(`${failed} scene test(s) failed`);
   process.exit(1);
