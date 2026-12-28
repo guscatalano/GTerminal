@@ -250,17 +250,27 @@ function Release-Pointer {
   if ($down.Count) {
     Write-Host ("  note: mouse button(s) {0} were still down at scene start" -f (($down | ForEach-Object { "0x{0:x2}" -f $_ }) -join " ")) -ForegroundColor DarkYellow
   }
-  # Sent regardless: asking is cheap and the answer is not always honest
-  # across desktops.
-  $U::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)   # LEFTUP
-  $U::mouse_event(0x0010, 0, 0, 0, [UIntPtr]::Zero)   # RIGHTUP
-  $U::mouse_event(0x0040, 0, 0, 0, [UIntPtr]::Zero)   # MIDDLEUP
+  # Only the buttons that are actually down. A button-up is a click to
+  # whatever is under the cursor, and between scenes that is not our
+  # window: on the CI runner it is the Windows Terminal window the runner
+  # itself lives in. opensearch leaves the cursor on its title bar, over
+  # that window's tab strip, where a middle-button-up closes the tab - the
+  # runner's tab. The runner then got a console Close and shut down: "The
+  # runner has received a shutdown signal", at the start of the scene
+  # after opensearch, in about half the runs since 16 Dec. These used to be
+  # sent regardless; that was the bug.
+  $ups = @{ 0x01 = 0x0004; 0x02 = 0x0010; 0x04 = 0x0040 }   # LEFTUP, RIGHTUP, MIDDLEUP
+  foreach ($vk in $down) { $U::mouse_event($ups[$vk], 0, 0, 0, [UIntPtr]::Zero) }
   Start-Sleep -Milliseconds 120
 }
 
 function Release-Modifiers {
+  # Only keys that are down, for the reason in Release-Pointer: a key-up
+  # goes to whatever has focus, which between scenes is not our window.
   foreach ($vk in 0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5) {
-    $U::keybd_event([byte]$vk, 0, 2, [UIntPtr]::Zero)
+    if (($U::GetAsyncKeyState($vk) -band 0x8000) -ne 0) {
+      $U::keybd_event([byte]$vk, 0, 2, [UIntPtr]::Zero)
+    }
   }
   Start-Sleep -Milliseconds 200
 }
