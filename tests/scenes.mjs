@@ -88,6 +88,32 @@ for (const name of listed) {
     "visual.yml's own job must not set a skip"
   );
 }
+// Between scenes the window under the cursor and the one with focus are not
+// ours - on the CI runner they are the Windows Terminal window the runner
+// lives in, and a middle-button-up on its tab strip closes the runner's own
+// tab. Release-Pointer sent every button-up "regardless", and that is what
+// shut runners down at the start of the scene after opensearch (which
+// leaves the cursor on a title bar). The release helpers may only release
+// what is actually held.
+{
+  const body = (name) => {
+    const m = src.match(new RegExp(`function ${name} \\{([\\s\\S]*?)\\n\\}`));
+    return m ? m[1] : "";
+  };
+  const pointer = body("Release-Pointer");
+  const keys = body("Release-Modifiers");
+  check(
+    "Release-Pointer releases only buttons that are down",
+    /foreach \(\$vk in \$down\)/.test(pointer) &&
+      !/^\s*\$U::mouse_event\(0x00(04|10|40),/m.test(pointer),
+    "a bare mouse_event up in Release-Pointer clicks whatever is under the cursor"
+  );
+  check(
+    "Release-Modifiers releases only keys that are down",
+    /GetAsyncKeyState\(\$vk\)/.test(keys) && /if \(\(\$U::GetAsyncKeyState/.test(keys),
+    "a key-up for a key that is not held goes to whatever has focus"
+  );
+}
 if (failed) {
   console.log(`${failed} scene test(s) failed`);
   process.exit(1);
