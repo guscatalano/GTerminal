@@ -103,7 +103,7 @@ jobs:
           $since = Get-Date
           $n = 0
           while ($true) {
-            $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $since; Id = 1074, 1076, 109, 6006, 6008, 41, 7002, 7001, 4005, 1001 } -ErrorAction SilentlyContinue)
+            $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $since; Id = 1074, 1076, 109, 6006, 6008, 41, 7002, 7001, 4005, 1001 } -ErrorAction SilentlyContinue) + @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $since; Id = 1000, 1001, 1002, 1026 } -ErrorAction SilentlyContinue)
             foreach ($e in ($ev | Sort-Object TimeCreated)) {
               $msg = ($e.Message -replace '\s+', ' ')
               [Console]::Out.WriteLine(('  [SHUTDOWN-WATCH {0}] id {1} {2}: {3}' -f $e.TimeCreated.ToString('HH:mm:ss.fff'), $e.Id, $e.ProviderName, $msg.Substring(0, [Math]::Min(600, $msg.Length))))
