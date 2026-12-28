@@ -117,26 +117,48 @@ jobs:
           '@
           Start-Process pwsh -NoNewWindow -ArgumentList @('-NoProfile', '-Command', $watchScript) | Out-Null
           # DIAGNOSTIC 2. The runner prints "received a shutdown signal" when
-          # its console gets Ctrl+C - and the scenes inject real keystrokes
-          # into whatever has focus. This shares the runner's console and logs
-          # any console control event as it arrives (and survives it), and logs
-          # the foreground window whenever it changes: if the runner's own
-          # console ever has focus, a scene's Ctrl+C would land there.
-          $fgScript = @'
+          # Runner.Listener's console gets Ctrl+C - and the Listener lives in a
+          # Windows Terminal window on the desktop, while the scenes inject real
+          # keys into whatever has focus. Two watchers, run from files (a
+          # -Command string with double quotes is mangled by Start-Process):
+          # one attaches to the Listener's console and records any control
+          # event there; the other logs the foreground window on every change
+          # and copies the first one's records into this log as they appear.
+          $ctrlLog = Join-Path $env:RUNNER_TEMP 'listener-ctrl.txt'
+          $listener = Get-CimInstance Win32_Process -Filter "Name='Runner.Listener.exe'" | Select-Object -First 1
+          Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'Runner|cmd\.exe|conhost|WindowsTerminal|OpenConsole' } | ForEach-Object { '  [runner-procs] {0} pid {1} parent {2}: {3}' -f $_.Name, $_.ProcessId, $_.ParentProcessId, $_.CommandLine } | Write-Host
+          Set-Content (Join-Path $env:RUNNER_TEMP 'ctrl-watch.ps1') @'
+          param([int]$Target, [string]$Log)
+          Add-Type -TypeDefinition @"
+          using System; using System.IO; using System.Runtime.InteropServices;
+          public static class Cw {
+            public delegate bool H(uint t);
+            static H keep; static string log;
+            [DllImport("kernel32.dll")] static extern bool FreeConsole();
+            [DllImport("kernel32.dll")] static extern bool AttachConsole(uint pid);
+            [DllImport("kernel32.dll")] static extern bool SetConsoleCtrlHandler(H h, bool add);
+            public static string Go(uint pid, string path) {
+              log = path; FreeConsole();
+              if (!AttachConsole(pid)) return "attach failed " + Marshal.GetLastWin32Error();
+              keep = t => { File.AppendAllText(log, "control event " + t + " on the Listener's console (0=Ctrl+C 1=Break 2=Close 5=Logoff 6=Shutdown) at " + DateTime.Now.ToString("HH:mm:ss.fff") + Environment.NewLine); return true; };
+              SetConsoleCtrlHandler(keep, true);
+              return "attached to " + pid;
+            }
+          }
+          "@
+          $r = [Cw]::Go([uint32]$Target, $Log)
+          [IO.File]::AppendAllText($Log, "ctrl-watch: $r at $((Get-Date).ToString('HH:mm:ss.fff'))`r`n")
+          while ($true) { Start-Sleep -Seconds 5 }
+          '@
+          Set-Content (Join-Path $env:RUNNER_TEMP 'fg-watch.ps1') @'
+          param([string]$Log)
           Add-Type -TypeDefinition @"
           using System; using System.Runtime.InteropServices; using System.Text;
           public static class Fg {
-            public delegate bool H(uint t);
-            static H keep;
-            [DllImport("kernel32.dll")] static extern bool SetConsoleCtrlHandler(H h, bool add);
             [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
             [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
             [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
             [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
-            public static void Hook() {
-              keep = t => { Console.Out.WriteLine("  [CTRL-EVENT " + DateTime.Now.ToString("HH:mm:ss.fff") + "] console control event " + t + " (0=Ctrl+C 1=Break 2=Close 5=Logoff 6=Shutdown)"); Console.Out.Flush(); return true; };
-              SetConsoleCtrlHandler(keep, true);
-            }
             public static string Describe() {
               IntPtr h = GetForegroundWindow(); uint pid; GetWindowThreadProcessId(h, out pid);
               var t = new StringBuilder(200); GetWindowText(h, t, 200); var c = new StringBuilder(100); GetClassName(h, c, 100);
@@ -145,18 +167,18 @@ jobs:
             }
           }
           "@
-          [Fg]::Hook()
-          [Console]::Out.WriteLine('  [fg-watch] console ctrl handler installed in pid ' + $PID); [Console]::Out.Flush()
-          $last = ''
+          [Console]::Out.WriteLine('  [fg-watch] running'); [Console]::Out.Flush()
+          $last = ''; $seen = 0
           while ($true) {
             $d = [Fg]::Describe()
-            if ($d -ne $last) { [Console]::Out.WriteLine('  [FG ' + (Get-Date).ToString('HH:mm:ss.fff') + '] ' + $d); [Console]::Out.Flush(); $last = $d }
+            if ($d -ne $last) { [Console]::Out.WriteLine('  [FG ' + (Get-Date).ToString('HH:mm:ss.fff') + '] ' + $d); $last = $d }
+            if (Test-Path $Log) { $lines = @(Get-Content $Log); if ($lines.Count -gt $seen) { foreach ($x in $lines[$seen..($lines.Count - 1)]) { if ($x) { [Console]::Out.WriteLine('  [LISTENER-CTRL] ' + $x) } } }; $seen = $lines.Count }
+            [Console]::Out.Flush()
             Start-Sleep -Milliseconds 250
           }
           '@
-          Start-Process pwsh -NoNewWindow -ArgumentList @('-NoProfile', '-Command', $fgScript) | Out-Null
-          # And who owns the runner: its process tree and their windows, once.
-          Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'Runner|run\.cmd|cmd\.exe|conhost|WindowsTerminal|OpenConsole' } | ForEach-Object { '  [runner-procs] {0} pid {1} parent {2} session {3}: {4}' -f $_.Name, $_.ProcessId, $_.ParentProcessId, $_.SessionId, $_.CommandLine } | Write-Host
+          Start-Process pwsh -WindowStyle Hidden -ArgumentList @('-NoProfile', '-File', (Join-Path $env:RUNNER_TEMP 'ctrl-watch.ps1'), '-Target', $listener.ProcessId, '-Log', $ctrlLog) | Out-Null
+          Start-Process pwsh -NoNewWindow -ArgumentList @('-NoProfile', '-File', (Join-Path $env:RUNNER_TEMP 'fg-watch.ps1'), '-Log', $ctrlLog) | Out-Null
           $skip = '${{ inputs.skip }}'
           if ($skip -and -not $scene) { $a += @('-Skip', $skip) }
           $failedFile = Join-Path $env:TEMP 'gt-visual-failed.txt'
