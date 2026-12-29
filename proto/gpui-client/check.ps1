@@ -902,6 +902,66 @@ $(Text $s)" }
   elseif ($out.clip -ne $long) { Fail "menu: Copy output gave '$($out.clip)'" }
   else { Pass "menu: the right button's menu copies a wrapped line whole, and a command's output" }
 
+  # 28. Windows by name, and the tab's own menu. Ctrl+Shift+N opens
+  # Window 2; right-clicking a tab in Window 1 offers "Move to Window 2",
+  # which hands the tab over, sessions and all; "Rename tab" edits the
+  # name in place, and the name is kept.
+  $w1 = $script:hwnd
+  $mark = (Get-Content $trace).Count
+  Press 0x4E @(0x11, 0x10)    # Ctrl+Shift+N
+  $second = & $waitSince 'window number 2' 8000
+  Start-Sleep -Milliseconds 800
+  $tabRect = {
+    param($h, $i)
+    $cond = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ControlTypeProperty), ([System.Windows.Automation.ControlType]::TabItem)
+    $all = @($A::FromHandle($h).FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond))
+    if ($all.Count -le $i) { return $null }
+    $r = $all[$i].Current.BoundingRectangle
+    $o = New-Object Chk.W+POINT; [void][Chk.W]::ClientToScreen($h, [ref]$o)
+    @{ x = [int]($r.X + $r.Width / 2 - $o.X); y = [int]($r.Y + $r.Height / 2 - $o.Y); name = $all[$i].Current.Name; count = $all.Count }
+  }
+  $tabMenu = {
+    param($h, $i, $pat)
+    $t = & $tabRect $h $i
+    if (-not $t) { return '' }
+    $script:mark = (Get-Content $trace).Count
+    [void][Chk.W]::PostMessage($h, 0x204, [IntPtr]2, (LParam $t.x $t.y)); Start-Sleep -Milliseconds 40
+    [void][Chk.W]::PostMessage($h, 0x205, [IntPtr]0, (LParam $t.x $t.y))
+    $menu = & $waitSince 'tabmenu: \['
+    $items = if ($menu -match 'tabmenu: \[(.*)\]$') { @([regex]::Matches($Matches[1], '"([^"]*)"') | ForEach-Object { $_.Groups[1].Value }) } else { @() }
+    $at = -1; for ($k = 0; $k -lt $items.Count; $k++) { if ($items[$k] -match $pat) { $at = $k; break } }
+    if ($at -lt 0) { [Chk.W]::Chord($h, 0x1B, @()); return $menu }
+    for ($k = 0; $k -lt $at; $k++) { [Chk.W]::Chord($h, 0x28, @()); Start-Sleep -Milliseconds 40 }
+    [Chk.W]::Chord($h, 0x0D, @())
+    $menu
+  }
+  $before = & $tabRect $w1 0
+  $menu1 = & $tabMenu $w1 0 '^Move to Window 2$'
+  $moved = & $waitSince 'tabs: moved \d+ to Window 2'
+  $took = & $waitSince 'tabs: took \d+ from Window 1'
+  $movedId = if ($moved -match 'moved (\d+) ') { [int]$Matches[1] } else { -1 }
+  Start-Sleep -Milliseconds 600
+  $owner = & $sessionOf $movedId
+  $after = & $tabRect $w1 0
+  $menu2 = & $tabMenu $w1 0 '^Rename tab$'
+  Start-Sleep -Milliseconds 200
+  foreach ($k in 1..60) { [Chk.W]::Chord($w1, 0x08, @()) }
+  [Chk.W]::Text($w1, 'gt28-name')
+  [Chk.W]::Chord($w1, 0x0D, @())
+  $renamed = & $waitSince 'rename: tab \d+ "gt28-name"'
+  Start-Sleep -Milliseconds 300
+  $shown = (& $tabRect $w1 0).name
+  $saved = [string]((Get-Content (Join-Path $state 'gpui-ui.json') -Raw | ConvertFrom-Json).names | ConvertTo-Json -Compress)
+  if (-not $second) { Fail "windows: Ctrl+Shift+N did not open Window 2" }
+  elseif ($menu1 -notmatch 'Move to Window 2') { Fail "windows: the tab menu does not offer Window 2: $menu1" }
+  elseif ($menu1 -match 'Move to Window 1') { Fail "windows: the tab menu offers the window it is in: $menu1" }
+  elseif (-not $moved -or -not $took) { Fail "windows: the tab was not handed over ('$moved' / '$took')" }
+  elseif (-not $owner -or -not $owner.attached -or -not $owner.alive) { Fail "windows: the moved session should be alive and attached in Window 2: $($owner | ConvertTo-Json -Compress)" }
+  elseif ($after.count -ne $before.count - 1) { Fail "windows: Window 1 should have one tab fewer ($($before.count) then $($after.count))" }
+  elseif (-not $renamed -or $shown -ne 'gt28-name') { Fail "rename: the tab reads '$shown' ('$renamed', menu $menu2)" }
+  elseif ($saved -notmatch 'gt28-name') { Fail "rename: the name was not kept: $saved" }
+  else { Pass "windows: Window 2 is offered and takes the tab with its session; a tab renamed in place keeps its name" }
+
   # 27. The summon hotkey and the tray. A window with a hotkey set (one
   # nobody uses) registers it and puts up a tray icon that names it.
   # Closing the last window hides it to the tray, keeping its sessions; the

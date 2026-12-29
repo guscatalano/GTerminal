@@ -135,7 +135,30 @@ pub fn set_parked(path: &Path, ids: &[u32], parked: bool) {
 /// What each session's shell last called it, for the restore menu and the
 /// pills of sessions no window has open.
 pub fn load_titles(path: &Path) -> HashMap<u32, String> {
-    read_state(path)["titles"].as_object().map(|o| o.iter().filter_map(|(k, v)| Some((k.parse().ok()?, v.as_str()?.to_string()))).collect()).unwrap_or_default()
+    load_strings(path, "titles")
+}
+
+fn load_strings(path: &Path, key: &str) -> HashMap<u32, String> {
+    read_state(path)[key].as_object().map(|o| o.iter().filter_map(|(k, v)| Some((k.parse().ok()?, v.as_str()?.to_string()))).collect()).unwrap_or_default()
+}
+
+/// Names the user gave tabs (Rename tab), by the tab's session, as the
+/// app's gterm-names. They win over any automatic title.
+pub fn load_names(path: &Path) -> HashMap<u32, String> {
+    load_strings(path, "names")
+}
+
+/// One name set, or cleared with an empty one.
+pub fn set_name(path: &Path, id: u32, name: &str) {
+    let mut all = load_names(path);
+    if name.trim().is_empty() {
+        all.remove(&id);
+    } else {
+        all.insert(id, name.trim().to_string());
+    }
+    let mut v = read_state(path);
+    v["names"] = json!(all.iter().map(|(k, t)| (k.to_string(), json!(t))).collect::<serde_json::Map<_, _>>());
+    write_state(path, &v);
 }
 
 /// These titles over the saved ones; only sessions the daemon still has
@@ -313,6 +336,11 @@ mod tests {
         assert_eq!(load_order(&p), [2, 1]);
         assert_eq!(load_parked(&p), [6]);
         assert_eq!(load_titles(&p), HashMap::from([(1, "a".to_string())]), "a session the daemon no longer has drops out");
+        set_name(&p, 2, "  build  ");
+        set_name(&p, 6, "x");
+        set_name(&p, 6, " ");
+        assert_eq!(load_names(&p), HashMap::from([(2, "build".to_string())]), "trimmed, and an empty name clears it");
+        assert_eq!(load_order(&p), [2, 1], "and nothing else moved");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

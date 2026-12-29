@@ -226,6 +226,27 @@ struct Info {
     cwd: String,
     running: Vec<String>,
     shell: String,
+    pid: Option<u64>,
+}
+
+// Every window, numbered as opened (the app's windowName: "Window 1" is
+// the first), for "Move to Window N". gpui runs windows on one thread.
+thread_local! {
+    static WINDOW_LIST: std::cell::RefCell<Vec<(usize, gpui::WindowHandle<Workspace>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+static NEXT_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+pub fn window_name(n: usize) -> String {
+    format!("Window {n}")
+}
+
+/// The windows a tab here could move to, in their order, never this one
+/// (the app's moveTargets).
+fn move_targets(open: &[usize], here: usize) -> Vec<usize> {
+    let mut v: Vec<usize> = open.iter().copied().filter(|n| *n != here).collect();
+    v.sort();
+    v.dedup();
+    v
 }
 
 /// How often the daemon is asked what each session is running.
@@ -261,6 +282,12 @@ struct Workspace {
     titles_saved: Instant,
     /// The terminal's right-click menu.
     menu: Option<Menu>,
+    /// This window's number: "Window 2".
+    number: usize,
+    /// Names given to tabs, by tab id.
+    names: HashMap<u32, String>,
+    /// A tab being renamed, and the text so far.
+    renaming: Option<(u32, String)>,
 }
 
 struct Menu {
@@ -280,6 +307,11 @@ enum MenuAction {
     Zoom,
     OwnTab,
     ClosePane,
+    Rename(u32),
+    MoveTo(u32, usize),
+    Unsplit(u32),
+    Park(u32),
+    CloseTab(u32),
 }
 
 /// The app's terminal menu, in its order: Copy then Paste on top (hands,
@@ -380,7 +412,87 @@ impl Workspace {
 
     /// A tab's name is its focused pane's.
     fn title_of(&self, t: &Tab) -> SharedString {
+        if let Some(n) = self.names.get(&t.id) {
+            return n.clone().into();
+        }
         self.panes.get(&t.focused).map(|p| p.title.clone()).unwrap_or_else(|| format!("session {}", t.id).into())
+    }
+
+    /// The other windows still open, by number.
+    fn other_windows(&self, cx: &App) -> Vec<(usize, gpui::WindowHandle<Workspace>)> {
+        let open: Vec<gpui::WindowId> = cx.windows().iter().map(|w| w.window_id()).collect();
+        let all = WINDOW_LIST.with(|l| l.borrow().iter().filter(|(_, h)| open.contains(&h.window_id())).cloned().collect::<Vec<_>>());
+        let numbers: Vec<usize> = all.iter().map(|(n, _)| *n).collect();
+        move_targets(&numbers, self.number).into_iter().filter_map(|n| all.iter().find(|(m, _)| *m == n).cloned()).collect()
+    }
+
+    /// The tab's own menu, on a right-click on it.
+    fn open_tab_menu(&mut self, i: usize, at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        let Some(t) = self.tabs.get(i) else { return };
+        let (id, focused, panes) = (t.id, t.focused, layout::leaves(&t.layout).len());
+        let mut items = vec![("Rename tab".to_string(), MenuAction::Rename(id))];
+        if let Some(pid) = self.panes.get(&focused).and_then(|p| p.info.as_ref()).and_then(|i| i.pid) {
+            items.push((format!("Shell PID {pid} — copy"), MenuAction::Copy(pid.to_string())));
+        }
+        for (n, _) in self.other_windows(cx) {
+            items.push((format!("Move to {}", window_name(n)), MenuAction::MoveTo(id, n)));
+        }
+        if panes > 1 {
+            items.push(("Arrange panes… (Ctrl+Shift+A)".into(), MenuAction::Arrange));
+            items.push((format!("Unsplit — {panes} separate tabs"), MenuAction::Unsplit(id)));
+        }
+        items.push(("Park as a pill (Ctrl+Shift+H)".into(), MenuAction::Park(id)));
+        items.push(("Close tab (Ctrl+Shift+W)".into(), MenuAction::CloseTab(id)));
+        trace(&format!("tabmenu: {:?}", items.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>()));
+        self.activate(i, cx);
+        self.menu = Some(Menu { pane: focused, at, items, sel: 0 });
+        cx.notify();
+    }
+
+    /// Hand a tab to another window: its sessions are let go here and
+    /// taken up there, with their layout.
+    fn move_tab_to(&mut self, id: u32, n: usize, cx: &mut Context<Self>) {
+        let Some(target) = self.other_windows(cx).into_iter().find(|(m, _)| *m == n).map(|(_, h)| h) else { return };
+        let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
+        let t = self.tabs.remove(i);
+        let tree = t.zoomed.unwrap_or(t.layout);
+        for leaf in layout::leaves(&tree) {
+            if let Some(p) = self.panes.remove(&leaf) {
+                p.view.read(cx).detach();
+            }
+        }
+        let from = self.number;
+        trace(&format!("tabs: moved {id} to {}", window_name(n)));
+        cx.defer(move |cx| {
+            let _ = target.update(cx, |ws, _w, cx| match ws.open_tab(tree, cx) {
+                Ok(()) => {
+                    trace(&format!("tabs: took {id} from {}, now {:?}", window_name(from), ws.tabs.iter().map(|t| t.id).collect::<Vec<_>>()));
+                    ws.activate(ws.tabs.len() - 1, cx);
+                }
+                Err(e) => trace(&format!("tabs: taking {id} failed: {e}")),
+            });
+        });
+        if self.tabs.is_empty() {
+            self.closing = true;
+        } else {
+            self.active = self.active.min(self.tabs.len() - 1);
+            self.save_state();
+        }
+        self.refocus = true;
+        cx.notify();
+    }
+
+    fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        let Some((id, text)) = self.renaming.take() else { return };
+        restore::set_name(&restore::order_path(&state_dir()), id, &text);
+        if text.trim().is_empty() {
+            self.names.remove(&id);
+        } else {
+            self.names.insert(id, text.trim().to_string());
+        }
+        trace(&format!("rename: tab {id} {:?}", text.trim()));
+        self.refocus = true;
+        cx.notify();
     }
 
     fn attach_pane(&mut self, id: u32, cx: &mut Context<Self>) -> Result<()> {
@@ -457,6 +569,7 @@ impl Workspace {
                 cwd: v["cwd"].as_str().unwrap_or_default().to_string(),
                 running: v["running"].as_array().into_iter().flatten().filter_map(|r| r.as_str().map(str::to_string)).collect(),
                 shell: v["shell"].as_str().unwrap_or_default().to_string(),
+                pid: v["pid"].as_u64(),
             };
             if p.info.as_ref() != Some(&info) {
                 p.info = Some(info);
@@ -796,6 +909,31 @@ impl Workspace {
             MenuAction::ClosePane => {
                 let _ = control(Request::Kill { id: m.pane });
             }
+            MenuAction::Rename(id) => {
+                let now = self.tabs.iter().find(|t| t.id == id).map(|t| self.title_of(t).to_string()).unwrap_or_default();
+                self.renaming = Some((id, now));
+            }
+            MenuAction::MoveTo(id, n) => self.move_tab_to(id, n, cx),
+            MenuAction::Unsplit(id) => {
+                let others: Vec<u32> = self.tabs.iter().find(|t| t.id == id).map(|t| layout::leaves(&t.layout).into_iter().filter(|l| *l != id).collect()).unwrap_or_default();
+                for o in others {
+                    self.promote(o, cx);
+                }
+            }
+            MenuAction::Park(id) => {
+                if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+                    self.active = i;
+                    self.park_active(cx);
+                }
+            }
+            // Closing a tab is the daemon's soft kill of each of its panes:
+            // restorable through its grace window.
+            MenuAction::CloseTab(id) => {
+                let leaves = self.tabs.iter().find(|t| t.id == id).map(|t| layout::leaves(&t.layout)).unwrap_or_default();
+                for l in leaves {
+                    let _ = control(Request::Kill { id: l });
+                }
+            }
         }
         self.refocus = true;
         cx.notify();
@@ -873,6 +1011,29 @@ impl Workspace {
             "down" => Some(layout::Towards::Down),
             _ => None,
         };
+        if let Some((_, text)) = self.renaming.as_mut() {
+            match k.key.as_str() {
+                "escape" => {
+                    self.renaming = None;
+                    self.refocus = true;
+                    cx.notify();
+                }
+                "enter" => self.commit_rename(cx),
+                "backspace" => {
+                    text.pop();
+                    cx.notify();
+                }
+                _ if !ctrl && !alt => {
+                    if let Some(ch) = k.key_char.as_deref() {
+                        text.push_str(ch);
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
         if let Some(m) = self.menu.as_mut() {
             let count = m.items.len();
             match k.key.as_str() {
@@ -1384,7 +1545,11 @@ impl Render for Workspace {
             .iter()
             .map(|t| {
                 let title = self.title_of(t);
-                let label = if armed == Some(t.focused) { format!("{title} · Ctrl+Shift+W again to close").into() } else { title.clone() };
+                let label = match &self.renaming {
+                    Some((id, text)) if *id == t.id => format!("{text}▏").into(),
+                    _ if armed == Some(t.focused) => format!("{title} · Ctrl+Shift+W again to close").into(),
+                    _ => title.clone(),
+                };
                 (title, label)
             })
             .collect();
@@ -1421,6 +1586,7 @@ impl Render for Workspace {
                     .when(spot == Some(tabs::Spot { target: Some(i), before: false }), |d| d.border_r_2().border_color(marker))
                     .child(label)
                     .on_click(cx.listener(move |ws, _e, _w, cx| ws.activate(i, cx)))
+                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |ws, e: &gpui::MouseDownEvent, _w, cx| ws.open_tab_menu(i, e.position, cx)))
                     .on_drag(DraggedTab { from: i, title }, |d, _at, _w, cx| cx.new(|_| TabGhost(d.title.clone())))
                     .on_drag_move(cx.listener(move |ws, e: &DragMoveEvent<DraggedTab>, _w, cx| {
                         // Every tab hears every move, with its own bounds: the
@@ -1513,8 +1679,9 @@ impl Render for Workspace {
 /// A window holding these sessions as its tabs: those that were in a split
 /// tab together come back as that tab.
 fn open_workspace(ids: Vec<u32>, cx: &mut App) -> Result<()> {
+    let number = NEXT_WINDOW.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let options = WindowOptions {
-        titlebar: Some(gpui::TitlebarOptions { title: Some("GTerminal GPUI proto".into()), ..Default::default() }),
+        titlebar: Some(gpui::TitlebarOptions { title: Some(format!("GTerminal GPUI proto — {}", window_name(number)).into()), ..Default::default() }),
         ..Default::default()
     };
     let trees = restore::group(&ids, &restore::load_layouts(&restore::order_path(&state_dir())));
@@ -1556,7 +1723,11 @@ fn open_workspace(ids: Vec<u32>, cx: &mut App) -> Result<()> {
                 titles: HashMap::new(),
                 titles_saved: Instant::now(),
                 menu: None,
+                number,
+                names: restore::load_names(&restore::order_path(&state_dir())),
+                renaming: None,
             };
+            trace(&format!("window number {number}"));
             // Parked sessions the daemon still has come back as pills.
             let path = restore::order_path(&state_dir());
             let alive = live_sessions();
@@ -1594,10 +1765,9 @@ fn open_workspace(ids: Vec<u32>, cx: &mut App) -> Result<()> {
         })
     });
     // Dropping the task would cancel the window, so it is awaited.
-    cx.spawn(async move |_| {
-        if let Err(e) = opening.await {
-            trace(&format!("window failed: {e}"));
-        }
+    cx.spawn(async move |_| match opening.await {
+        Ok(handle) => WINDOW_LIST.with(|l| l.borrow_mut().push((number, handle))),
+        Err(e) => trace(&format!("window failed: {e}")),
     })
     .detach();
     Ok(())
