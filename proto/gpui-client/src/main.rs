@@ -34,6 +34,7 @@ mod restore;
 mod shortcuts;
 mod sidebar;
 mod status;
+mod playing;
 mod summon;
 mod tabs;
 mod term;
@@ -199,6 +200,15 @@ fn attach(id: u32) -> Result<(Arc<Mutex<TcpStream>>, flume::Receiver<Vec<u8>>)> 
 
 // ── the window ──────────────────────────────────────────────────────────
 
+/// What is behind the window now - the theme's art, or a cover under Now
+/// Playing - and so the cells' and chrome's opacity over it.
+fn see_through(theme: &Theme, cover: bool) -> (bool, f32, f32) {
+    match &theme.live {
+        Some(l) if cover => (true, l.cell_veil, l.chrome),
+        _ => (theme.art.is_some(), theme.cell_veil, theme.chrome),
+    }
+}
+
 fn term_style(theme: &Theme) -> term::Style {
     term::Style {
         font_family: theme.font_family.clone(),
@@ -329,6 +339,11 @@ struct Workspace {
     status_on: bool,
     stats: status::SystemStats,
     status_open: Option<String>,
+    /// What is playing, once asked (only under the Now Playing theme or
+    /// with its status item on), and its cover under that theme.
+    track: Option<playing::Track>,
+    track_fetched: bool,
+    cover: Option<Arc<gpui::Image>>,
     /// The window's own focus, for when no terminal can have it - the
     /// prompt, before any tab exists - or keys would go nowhere.
     focus: gpui::FocusHandle,
@@ -576,7 +591,9 @@ impl Workspace {
 
     fn attach_pane(&mut self, id: u32, cx: &mut Context<Self>) -> Result<()> {
         let (conn, output) = attach(id)?;
-        let view = cx.new(|cx| TermView::new(conn, output, term_style(&self.theme), cx));
+        let mut style = term_style(&self.theme);
+        style.cell_veil = see_through(&self.theme, self.cover.is_some()).1;
+        let view = cx.new(|cx| TermView::new(conn, output, style, cx));
         let events = cx.subscribe(&view, move |ws, _view, ev: &TermEvent, cx| match ev {
             TermEvent::Title(t) => {
                 if let Some(p) = ws.panes.get_mut(&id) {
@@ -1522,6 +1539,8 @@ impl Workspace {
             ended: self.sessions.iter().filter(|v| v["alive"] == Value::Bool(false)).count(),
             closing: count(sidebar::State::Closing),
             known: self.sessions.len(),
+            playing: if self.track_fetched || self.track.is_some() { playing::status_text(self.track.as_ref(), self.track_fetched) } else { String::new() },
+            track: self.track.clone(),
         }
     }
 
@@ -1555,7 +1574,7 @@ impl Workspace {
             .h(px(22.0))
             .px(px(6.0))
             .gap(px(2.0))
-            .bg(alpha(self.theme.bg, self.theme.chrome))
+            .bg(alpha(self.theme.bg, see_through(&self.theme, self.cover.is_some()).2))
             .border_t_1()
             .border_color(alpha(fg, 0.12))
             .text_size(px(11.5))
@@ -1671,7 +1690,7 @@ impl Workspace {
             .h_full()
             .overflow_y_scroll()
             .py(px(6.0))
-            .bg(alpha(self.theme.bg, self.theme.chrome))
+            .bg(alpha(self.theme.bg, see_through(&self.theme, self.cover.is_some()).2))
             .border_r_1()
             .border_color(alpha(fg, 0.12))
             .text_size(px(12.0))
@@ -1971,12 +1990,12 @@ impl Render for Workspace {
             }
         }
         let theme = self.theme.clone();
-        let art = theme.art.is_some();
+        let (art, _, chrome) = see_through(&theme, self.cover.is_some());
         // Over art the strip is the app's chrome wash: the theme background
         // at 80%, so its small text stays legible over any picture. The
         // active tab is see-through like the terminal it belongs to.
         let (strip_bg, tab_bg, active_bg) = if art {
-            (alpha(theme.bg, theme.chrome), alpha(theme.bg, 0.0), alpha(theme.bg, 0.0))
+            (alpha(theme.bg, chrome), alpha(theme.bg, 0.0), alpha(theme.bg, 0.0))
         } else {
             (rgb(0x1b1b1b).into(), rgb(0x1b1b1b).into(), alpha(theme.bg, 1.0))
         };
@@ -2066,18 +2085,32 @@ impl Render for Workspace {
         // layers behind everything, which the terminal's unpainted cells and
         // the see-through active tab let show.
         let mut root = div().size_full().relative().flex().flex_col();
-        match &theme.art {
-            Some(a) => {
+        let veil = |a: &theme::Art| {
+            div().absolute().top_0().left_0().size_full().bg(linear_gradient(
+                180.0,
+                linear_color_stop(alpha(theme.bg, a.veil_top), 0.0),
+                linear_color_stop(alpha(theme.bg, a.veil_bottom), 1.0),
+            ))
+        };
+        match (&theme.art, &theme.live, &self.cover) {
+            // Now Playing with a cover: Spotify's art around it, the cover
+            // whole in the middle, the dim over both.
+            (_, Some(live), Some(cover)) => {
+                root = root.bg(rgb(theme.bg));
+                if let Some(u) = &live.under {
+                    root = root.child(img(u.image.clone()).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Cover)).child(veil(u));
+                }
+                root = root
+                    .child(img(cover.clone()).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Contain))
+                    .child(div().absolute().top_0().left_0().size_full().bg(alpha(theme.bg, live.dim)));
+            }
+            (Some(a), _, _) => {
                 root = root
                     .bg(rgb(theme.bg))
                     .child(img(a.image.clone()).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Cover))
-                    .child(div().absolute().top_0().left_0().size_full().bg(linear_gradient(
-                        180.0,
-                        linear_color_stop(alpha(theme.bg, a.veil_top), 0.0),
-                        linear_color_stop(alpha(theme.bg, a.veil_bottom), 1.0),
-                    )));
+                    .child(veil(a));
             }
-            None => root = root.bg(rgb(theme.bg)),
+            _ => root = root.bg(rgb(theme.bg)),
         }
         let arrange = self.arranging.then(|| self.arrange_bar(cx));
         let overlay = if self.prompt.is_some() {
@@ -2163,7 +2196,7 @@ fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut 
         });
         cx.new(|cx| {
             let theme = Rc::new(theme::from_config(&state_dir()));
-            trace(&format!("theme {} ({}), font {}, art {}, veil {:.2}, chrome {:.2}", theme.name, theme.label, theme.font_family, if theme.art.is_some() { "yes" } else { "no" }, theme.cell_veil, theme.chrome));
+            trace(&format!("theme {} ({}), font {}, art {}, veil {:.2}, chrome {:.2}{}", theme.name, theme.label, theme.font_family, if theme.art.is_some() { "yes" } else { "no" }, theme.cell_veil, theme.chrome, match &theme.live { Some(l) => format!(", live: dim {:.2}, veil {:.2} under a cover", l.dim, l.cell_veil), None => String::new() }));
             let mut ws = Workspace {
                 tabs: Vec::new(),
                 panes: HashMap::new(),
@@ -2192,6 +2225,9 @@ fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut 
                 status_on: mux::read_config()["status_bar"].as_bool().unwrap_or(true),
                 stats: Default::default(),
                 status_open: None,
+                track: None,
+                track_fetched: false,
+                cover: None,
             };
             trace(&format!("window number {number}"));
             // Parked sessions the daemon still has come back as pills.
@@ -2246,6 +2282,51 @@ fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut 
                     }
                 }
                 cx.background_executor().timer(std::time::Duration::from_millis(every)).await;
+            })
+            .detach();
+            // What is playing, every 4 s while the Now Playing theme or the
+            // status item wants it: the text each time, the cover only when
+            // the song changes (the app's sameTrack), off the UI thread.
+            cx.spawn(async move |this, cx| loop {
+                let wanted = this.update(cx, |ws, _| (ws.theme.live.is_some(), status::item_ids(&mux::read_config()).iter().any(|i| i == "nowplaying")));
+                let Ok((live, item)) = wanted else { break };
+                if live || item {
+                    let now = cx.background_executor().spawn(async { playing::current() }).await;
+                    let known = this.update(cx, |ws, _| (ws.track.clone(), ws.track_fetched, ws.cover.is_some()));
+                    let Ok((before, fetched, had_cover)) = known else { break };
+                    let changed = !fetched || match (&before, &now) {
+                        (Some(a), Some(b)) => !a.same(b),
+                        (None, None) => false,
+                        _ => true,
+                    };
+                    let mut cover = None;
+                    if live && now.is_some() && (changed || !had_cover) {
+                        cover = cx.background_executor().spawn(async { playing::with_art() }).await.and_then(|(_, art)| art);
+                    }
+                    let done = this.update(cx, |ws, cx| {
+                        if changed {
+                            trace(&format!("now playing: {}", playing::status_text(now.as_ref(), true)));
+                        }
+                        ws.track = now.clone();
+                        ws.track_fetched = true;
+                        if live && (changed || cover.is_some()) {
+                            let had = ws.cover.is_some();
+                            ws.cover = if now.is_some() { cover.or(ws.cover.take().filter(|_| !changed)) } else { None };
+                            if had != ws.cover.is_some() {
+                                trace(&format!("now playing: cover {}", if ws.cover.is_some() { "shown" } else { "gone" }));
+                                let veil = see_through(&ws.theme, ws.cover.is_some()).1;
+                                for p in ws.panes.values() {
+                                    p.view.update(cx, |v, cx| v.set_cell_veil(veil, cx));
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                    if done.is_err() {
+                        break;
+                    }
+                }
+                cx.background_executor().timer(std::time::Duration::from_secs(4)).await;
             })
             .detach();
             trace(&format!("window open, tabs {:?}", ws.tabs.iter().map(|t| t.id).collect::<Vec<_>>()));

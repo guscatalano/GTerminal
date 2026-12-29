@@ -89,6 +89,9 @@ pub struct Here {
     pub ended: usize,
     pub closing: usize,
     pub known: usize,
+    /// The now-playing item's text, once the window has asked.
+    pub playing: String,
+    pub track: Option<crate::playing::Track>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -111,7 +114,7 @@ fn r(k: &str, v: impl Into<String>) -> (String, String) {
 
 /// One item as the bar shows it and as its panel details it; None for an
 /// id the prototype does not draw yet (the app's weather, air quality,
-/// Claude Code, now playing, frame rate, remote session, input delay, and
+/// Claude Code, frame rate, remote session, input delay, and
 /// counter and command items), which it skips as the app skips an id it
 /// does not know.
 pub fn item(id: &str, s: &SystemStats, h: &Here) -> Option<Item> {
@@ -219,6 +222,22 @@ pub fn item(id: &str, s: &SystemStats, h: &Here) -> Option<Item> {
             ],
             vec![],
         ),
+        "nowplaying" => {
+            let rows = match &h.track {
+                Some(t) => vec![
+                    r("Title", if t.title.is_empty() { "—".into() } else { t.title.clone() }),
+                    r("Artist", if t.artist.is_empty() { "—".into() } else { t.artist.clone() }),
+                    r("Album", if t.album.is_empty() { "—".into() } else { t.album.clone() }),
+                    r("State", if t.playing { "Playing" } else { "Paused" }),
+                ],
+                None => vec![
+                    r("Status", if h.playing.contains("nothing") { "Nothing is playing" } else { "Reading…" }),
+                    r("Source", "Windows media controls — Spotify, a browser, any player"),
+                    r("Privacy", "Read on this machine only. Nothing is sent anywhere."),
+                ],
+            };
+            it("Now playing", if h.playing.is_empty() { "♪ …".into() } else { h.playing.clone() }, rows, vec![])
+        }
         "shellpid" => {
             let progs: Vec<&String> = h.running.iter().filter(|n| !crate::titles::is_shell(n)).collect();
             it(

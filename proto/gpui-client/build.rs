@@ -1,14 +1,22 @@
-//! The status bar's counters are the app's own code, src-tauri/src/stats.rs,
-//! so both clients read the machine the same way. That file marks its entry
-//! points as Tauri commands; this copies it with those attribute lines
-//! dropped, for status.rs to include, and leaves the app's file as it is.
+//! Some of the app's own code is used here as it is, so both clients read
+//! the machine the same way: the status bar's counters (src-tauri/src/
+//! stats.rs) and what is playing (nowplaying.rs). Those files are written
+//! for the app's crate - Tauri command attributes, `crate::mux` - so this
+//! copies them with those adjusted, for include!, and leaves the app's
+//! files as they are.
 
 use std::path::Path;
 
 fn main() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src-tauri/src/stats.rs");
+    copy("stats.rs");
+    copy("nowplaying.rs");
+}
+
+fn copy(name: &str) {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src-tauri/src").join(name);
     println!("cargo:rerun-if-changed={}", src.display());
-    let text = std::fs::read_to_string(&src).expect("src-tauri/src/stats.rs");
+    let text = std::fs::read_to_string(&src).unwrap_or_else(|e| panic!("src-tauri/src/{name}: {e}"));
+    let text = text.replace("crate::mux::", "gterminal_core::mux::");
     // include! takes items only: the module's own //! doc becomes a plain
     // comment.
     let kept: Vec<String> = text
@@ -19,6 +27,6 @@ fn main() {
             None => l.to_string(),
         })
         .collect();
-    let out = Path::new(&std::env::var("OUT_DIR").unwrap()).join("stats.rs");
+    let out = Path::new(&std::env::var("OUT_DIR").unwrap()).join(name);
     std::fs::write(out, kept.join("\n")).unwrap();
 }

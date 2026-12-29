@@ -49,6 +49,21 @@ pub struct Theme {
     pub cell_veil: f32,
     /// The same for the tab strip and other chrome.
     pub chrome: f32,
+    /// The Now Playing theme: the album art of whatever is playing goes
+    /// behind the window when there is some, and this is how.
+    pub live: Option<Live>,
+}
+
+/// How the Now Playing theme shows a cover, as the app's resolvedBgCss and
+/// applyBackground: the cover fitted whole in the middle (album art is
+/// square, a window is not), the Spotify theme's art filling around it,
+/// and the dim over both - never under 0.6, since the text has to survive
+/// any cover at all.
+pub struct Live {
+    pub under: Option<Art>,
+    pub dim: f32,
+    pub cell_veil: f32,
+    pub chrome: f32,
 }
 
 fn rgb3(c: u32) -> (u8, u8, u8) {
@@ -130,7 +145,16 @@ pub fn build(def: &Def, config: &Value) -> Theme {
         Backdrop::None => None,
     };
     let t = transparency(def, config) as f32;
-    let (cell_veil, chrome) = if art.is_some() { ((100.0 - t) / 100.0, (80.0 + (100.0 - t) * 0.2) / 100.0) } else { (1.0, 1.0) };
+    let see_through = ((100.0 - t) / 100.0, (80.0 + (100.0 - t) * 0.2) / 100.0);
+    let (cell_veil, chrome) = if art.is_some() { see_through } else { (1.0, 1.0) };
+    let live = (def.key == "now-playing" && config["bg_style"].as_str().unwrap_or("theme") == "theme").then(|| {
+        let spotify = themes::builtin().iter().find(|d| d.key == "spotify");
+        let under = spotify.and_then(|s| s.art()).and_then(|a| {
+            load_image(&assets_dir().join(a.url.trim_start_matches('/'))).map(|image| Art { image, veil_top: a.veil_top, veil_bottom: a.veil_bottom })
+        });
+        let dim = (config["bg_dim"].as_f64().unwrap_or(50.0) / 100.0).clamp(0.0, 0.95).max(0.6) as f32;
+        Live { under, dim, cell_veil: see_through.0, chrome: see_through.1 }
+    });
     Theme {
         name: def.key.clone(),
         label: def.label.clone(),
@@ -149,6 +173,7 @@ pub fn build(def: &Def, config: &Value) -> Theme {
         art,
         cell_veil,
         chrome,
+        live,
     }
 }
 
@@ -185,6 +210,20 @@ mod tests {
             _ => panic!("a custom picture"),
         }
         assert!(matches!(backdrop(&def("plain"), &json!({"bg_style": "custom", "bg_image": " "})), Backdrop::None));
+    }
+
+    #[test]
+    fn now_playing_is_live_only_as_its_own_background() {
+        let t = build(&def("now-playing"), &json!({}));
+        let live = t.live.as_ref().expect("the live theme");
+        assert!(t.art.is_none(), "nothing behind it until a cover comes");
+        assert_eq!((t.cell_veil, t.chrome), (1.0, 1.0), "solid while nothing plays");
+        assert!(live.under.is_some(), "Spotify's art fills around the cover");
+        assert_eq!(live.dim, 0.6, "the floor over a default bg_dim of 50");
+        assert!((live.cell_veil - 0.38).abs() < 1e-6, "its own 62% see-through");
+        assert_eq!(build(&def("now-playing"), &json!({"bg_dim": 80})).live.unwrap().dim, 0.8);
+        assert!(build(&def("now-playing"), &json!({"bg_style": "none"})).live.is_none());
+        assert!(build(&def("spotify"), &json!({})).live.is_none());
     }
 
     #[test]

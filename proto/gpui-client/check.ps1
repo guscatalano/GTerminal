@@ -1140,6 +1140,24 @@ $(Text $s)" }
   elseif (-not $off -or -not $barGone -or $saved -ne 'False') { Fail "status bar: Ctrl+Shift+S did not hide it and save that ('$off', gone $barGone, saved '$saved')" }
   else { Pass "status bar: the chosen items with live values, the shell's PID, a detail panel and its button, and Ctrl+Shift+S hides it and saves that" }
 
+  # 33. Now Playing. The live theme comes up with its 0.6 dim floor and its
+  # own 62% see-through for when a cover arrives, asks Windows' media
+  # controls what is playing, and the status item shows the answer rather
+  # than "not asked yet". What plays here is not the check's to choose, so
+  # either answer passes; a cover's look is unit-tested.
+  Set-Content (Join-Path $state "config.json") '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0,"theme":"now-playing","status_items":["nowplaying"]}'
+  & $restart
+  $liveLine = [string](& $waitSince 'theme now-playing \(' 10000)
+  $asked = [string](& $waitSince 'now playing: (♪|⏸) ' 10000)
+  $deadline = (Get-Date).AddSeconds(4)
+  do { Start-Sleep -Milliseconds 300; $npItem = @(& $byName $script:hwnd '^Now playing: ') } until (($npItem.Count -and $npItem[0].Current.Name -notmatch '♪ …$') -or (Get-Date) -gt $deadline)
+  $npName = if ($npItem.Count) { $npItem[0].Current.Name } else { '' }
+  Set-Content (Join-Path $state "config.json") '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0}'
+  if ($liveLine -notmatch 'art no, veil 1\.00, chrome 1\.00, live: dim 0\.60, veil 0\.38 under a cover') { Fail "now playing: the theme came up as '$liveLine'" }
+  elseif (-not $asked) { Fail "now playing: it never asked what is playing" }
+  elseif (-not $npName -or $npName -match '♪ …$') { Fail "now playing: the status item says '$npName'" }
+  else { Pass "now playing: the live theme, solid until a cover comes, asks the media controls, and the status item shows the answer" }
+
   # 27. The summon hotkey and the tray. A window with a hotkey set (one
   # nobody uses) registers it and puts up a tray icon that names it.
   # Closing the last window hides it to the tray, keeping its sessions; the

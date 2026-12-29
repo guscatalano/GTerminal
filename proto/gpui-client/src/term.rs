@@ -862,6 +862,15 @@ impl TermView {
         Some((b.exit, text(output_from), text(b.prompt)))
     }
 
+    /// The theme background's opacity under the text, when what is behind
+    /// the window changes (a cover arriving under Now Playing).
+    pub fn set_cell_veil(&mut self, veil: f32, cx: &mut Context<Self>) {
+        if self.cell_veil != veil {
+            self.cell_veil = veil;
+            cx.notify();
+        }
+    }
+
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         let mut t = self.term.lock();
         let top = t.topmost_line();
