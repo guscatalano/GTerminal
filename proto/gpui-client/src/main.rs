@@ -185,6 +185,10 @@ struct Workspace {
     refocus: bool,
     theme: Rc<Theme>,
     close_keys: keys::CloseTwice,
+    /// F11: full screen, and nothing but the terminal - the tab strip goes.
+    zen: bool,
+    /// Its last tab has gone; the window removes itself at the next frame.
+    closing: bool,
 }
 
 impl Workspace {
@@ -208,7 +212,10 @@ impl Workspace {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
         self.tabs.remove(i);
         if self.tabs.is_empty() {
-            cx.quit();
+            // The window goes with its last tab. The app goes with its last
+            // window, which on_window_closed sees to.
+            self.closing = true;
+            cx.notify();
             return;
         }
         if self.active >= self.tabs.len() || self.active > i {
@@ -252,13 +259,33 @@ impl Workspace {
         }
     }
 
-    fn on_key(&mut self, e: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+    fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let (ctrl, shift) = (k.modifiers.control, k.modifiers.shift);
         let n = self.tabs.len();
         let handled = match k.key.as_str() {
             "t" if ctrl && shift => {
                 self.new_tab(cx);
+                true
+            }
+"n" if ctrl && shift => {
+                // Another window, on a session of its own.
+                match create_session() {
+                    Ok(id) => {
+                        if let Err(e) = open_workspace(vec![id], cx) {
+                            trace(&format!("new window failed: {e}"));
+                        }
+                    }
+                    Err(e) => trace(&format!("new window: no session: {e}")),
+                }
+                true
+            }
+            "f11" if !ctrl && !shift && !k.modifiers.alt => {
+                self.zen = !self.zen;
+                if window.is_fullscreen() != self.zen {
+                    window.toggle_fullscreen();
+                }
+                cx.notify();
                 true
             }
             "w" if ctrl && shift => {
@@ -284,6 +311,9 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.closing {
+            window.remove_window();
+        }
         if self.refocus {
             self.refocus = false;
             if let Some(t) = self.tabs.get(self.active) {
@@ -359,8 +389,46 @@ impl Render for Workspace {
             }
             None => root = root.bg(rgb(theme.bg)),
         }
-        root.capture_key_down(cx.listener(Self::on_key)).child(strip).child(body)
+        root.capture_key_down(cx.listener(Self::on_key)).when(!self.zen, |r| r.child(strip)).child(body)
     }
+}
+
+/// A window holding these sessions as its tabs.
+fn open_workspace(ids: Vec<u32>, cx: &mut App) -> Result<()> {
+    let options = WindowOptions {
+        titlebar: Some(gpui::TitlebarOptions { title: Some("GTerminal GPUI proto".into()), ..Default::default() }),
+        ..Default::default()
+    };
+    let opening = cx.open_window(options, move |_window: &mut Window, cx| {
+        cx.new(|cx| {
+            let theme = Rc::new(theme::from_config(&state_dir()));
+            trace(&format!("theme {}", theme.name));
+            let mut ws = Workspace {
+                tabs: Vec::new(),
+                active: 0,
+                refocus: true,
+                theme,
+                close_keys: Default::default(),
+                zen: false,
+                closing: false,
+            };
+            for id in &ids {
+                if let Err(e) = ws.open_tab(*id, cx) {
+                    trace(&format!("attach {id} failed: {e}"));
+                }
+            }
+            trace(&format!("window open, {} tabs", ws.tabs.len()));
+            ws
+        })
+    });
+    // Dropping the task would cancel the window, so it is awaited.
+    cx.spawn(async move |_| {
+        if let Err(e) = opening.await {
+            trace(&format!("window failed: {e}"));
+        }
+    })
+    .detach();
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -369,34 +437,17 @@ fn main() -> Result<()> {
     trace(&format!("sessions {ids:?}"));
 
     gpui_platform::application().run(move |cx: &mut App| {
-        cx.spawn(async move |cx| {
-            cx.open_window(
-                WindowOptions {
-                    titlebar: Some(gpui::TitlebarOptions {
-                        title: Some("GTerminal GPUI proto".into()),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                move |_window: &mut Window, cx| {
-                    cx.new(|cx| {
-                        let theme = Rc::new(theme::from_config(&state_dir()));
-                        trace(&format!("theme {}", theme.name));
-                        let mut ws = Workspace { tabs: Vec::new(), active: 0, refocus: true, theme, close_keys: Default::default() };
-                        for id in &ids {
-                            if let Err(e) = ws.open_tab(*id, cx) {
-                                trace(&format!("attach {id} failed: {e}"));
-                            }
-                        }
-                        trace(&format!("window open, {} tabs", ws.tabs.len()));
-                        ws
-                    })
-                },
-            )
-            .await?;
-            Ok::<_, anyhow::Error>(())
+        // Closing a window detaches its sessions; the app ends with its last
+        // window, not its first.
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
         })
         .detach();
-    });
-    Ok(())
+        if let Err(e) = open_workspace(ids, cx) {
+            trace(&format!("window failed: {e}"));
+            cx.quit();
+        }
+    });    Ok(())
 }

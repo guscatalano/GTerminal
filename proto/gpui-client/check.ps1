@@ -24,6 +24,24 @@ public struct POINT { public int X, Y; }
 delegate bool EnumProc(IntPtr h, IntPtr l);
 [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
 [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+public static IntPtr[] FindAll(int pid) {
+  var all = new System.Collections.Generic.List<IntPtr>();
+  EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p);
+    if (p == pid && IsWindowVisible(h)) all.Add(h); return true; }, IntPtr.Zero);
+  return all.ToArray();
+}
+[StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+[StructLayout(LayoutKind.Sequential)] struct MONITORINFO { public int cb; public RECT mon, work; public uint flags; }
+[DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+[DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h, uint f);
+[DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr m, ref MONITORINFO i);
+// Full screen: the window is exactly its monitor, taskbar included.
+public static bool CoversMonitor(IntPtr h) {
+  RECT r; if (!GetWindowRect(h, out r)) return false;
+  var i = new MONITORINFO(); i.cb = Marshal.SizeOf(i);
+  if (!GetMonitorInfo(MonitorFromWindow(h, 2), ref i)) return false;
+  return r.L <= i.mon.L && r.T <= i.mon.T && r.R >= i.mon.R && r.B >= i.mon.B;
+}
 public static IntPtr Find(int pid) {
   IntPtr found = IntPtr.Zero;
   EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p);
@@ -311,7 +329,46 @@ $(Text $s)" }
     elseif ($names.Count -ne 1) { Fail "two presses did not close the tab: $($names -join ', ')" }
     else { Pass "Ctrl+Shift+W: one press marks the tab and wears off, two close it" }
   }
-} finally {
+  # 13. F11 is full screen with nothing but the terminal: the tab strip goes,
+  # and comes back with the window's size on the second press. Kept short -
+  # it covers the monitor while it lasts.
+  Press 0x7A                  # F11
+  $t = [Diagnostics.Stopwatch]::StartNew()
+  do { Start-Sleep -Milliseconds 100; $full = [Chk.W]::CoversMonitor($script:hwnd) } until ($full -or $t.ElapsedMilliseconds -gt 3000)
+  $stripGone = (Tab-Names).Count -eq 0
+  Press 0x7A
+  $t = [Diagnostics.Stopwatch]::StartNew()
+  do { Start-Sleep -Milliseconds 100; $back = -not [Chk.W]::CoversMonitor($script:hwnd) } until ($back -or $t.ElapsedMilliseconds -gt 3000)
+  $names = Wait-Tabs { param($n) $n.Count -ge 1 }
+  if (-not $full) { Fail "F11 did not make the window full screen" }
+  elseif (-not $stripGone) { Fail "F11 left the tab strip showing" }
+  elseif (-not $back -or $names.Count -lt 1) { Fail "a second F11 did not restore the window and its tabs" }
+  else { Pass "F11: full screen without the tab strip, and back" }
+
+  # 14. Ctrl+Shift+N opens another window on a session of its own; closing
+  # it leaves this one running.
+  Press 0x4E @(0x11, 0x10)    # Ctrl+Shift+N
+  $t = [Diagnostics.Stopwatch]::StartNew()
+  do { Start-Sleep -Milliseconds 100; $wins = [Chk.W]::FindAll($p.Id) } until ($wins.Count -ge 2 -or $t.ElapsedMilliseconds -gt 8000)
+  if ($wins.Count -lt 2) { Fail "Ctrl+Shift+N opened no second window" }
+  else {
+    $second = $wins | Where-Object { $_ -ne $script:hwnd } | Select-Object -First 1
+    $secondTabs = 0
+    $cond = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ControlTypeProperty), ([System.Windows.Automation.ControlType]::TabItem)
+    foreach ($i in 1..30) { try { $secondTabs = @($A::FromHandle($second).FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)).Count } catch {}; if ($secondTabs -ge 1) { break }; Start-Sleep -Milliseconds 200 }
+    [void][Chk.W]::PostMessage($second, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)   # WM_CLOSE
+    $t = [Diagnostics.Stopwatch]::StartNew()
+    do { Start-Sleep -Milliseconds 100; $wins = [Chk.W]::FindAll($p.Id) } until ($wins.Count -le 1 -or $t.ElapsedMilliseconds -gt 5000)
+    $alive = -not $p.HasExited -and $wins.Count -eq 1 -and $wins[0] -eq $script:hwnd
+    if ($secondTabs -lt 1) { Fail "the second window has no tab" }
+    elseif (-not $alive) { Fail "closing the second window took the first with it (exited: $($p.HasExited), windows: $($wins.Count))" }
+    else {
+      Type-Line "echo still-here"
+      $s = Wait-Screen { param($s) @($s.lines | Where-Object { $_ -eq 'still-here' }).Count -ge 1 }
+      if (@($s.lines | Where-Object { $_ -eq 'still-here' }).Count -ge 1) { Pass "Ctrl+Shift+N: a second window with its own tab; closing it left this one working" }
+      else { Fail "after the second window closed, this one stopped answering" }
+    }
+  }} finally {
   foreach ($id in $started) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
   if ($null -ne $savedClip) { Set-Clipboard -Value $savedClip }
 }
