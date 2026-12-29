@@ -35,6 +35,7 @@ mod shortcuts;
 mod sidebar;
 mod status;
 mod playing;
+mod settings;
 mod summon;
 mod tabs;
 mod term;
@@ -58,6 +59,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use term::{MenuAsk, TermEvent, TermView};
 use std::rc::Rc;
 use theme::Theme;
+use alacritty_terminal::vte::ansi::CursorShape;
 use std::time::Instant;
 
 const COLS: u16 = 120;
@@ -210,12 +212,21 @@ fn see_through(theme: &Theme, cover: bool) -> (bool, f32, f32) {
 }
 
 fn term_style(theme: &Theme) -> term::Style {
+    let config = mux::read_config();
+    // The app's Font, Font size, Line height and Cursor style settings,
+    // over the theme's own.
+    let family = config["font_family"].as_str().filter(|f| !f.is_empty()).map(|f| f.split(',').next().unwrap_or(f).trim().trim_matches(['"', '\'']).to_string());
     term::Style {
-        font_family: theme.font_family.clone(),
-        font_size: px(14.0),
-        line_height: theme.line_height,
+        font_family: family.map(SharedString::from).unwrap_or_else(|| theme.font_family.clone()),
+        font_size: px(config["font_size"].as_f64().filter(|s| *s > 0.0).unwrap_or(14.0) as f32),
+        line_height: config["line_height"].as_f64().filter(|h| *h > 0.0).map(|h| h as f32).unwrap_or(theme.line_height),
         palette: theme.palette.clone(),
-        cursor: theme.cursor,
+        cursor: match config["cursor_style"].as_str() {
+            Some("bar") => CursorShape::Beam,
+            Some("block") => CursorShape::Block,
+            Some("underline") => CursorShape::Underline,
+            _ => theme.cursor,
+        },
         cell_veil: theme.cell_veil,
         // The app's setting, read where the app keeps it.
         ctrl_v_paste: mux::read_config()["ctrl_v_paste"].as_bool().unwrap_or(true),
@@ -258,6 +269,199 @@ struct Tab {
     focused: u32,
     /// Ctrl+Shift+M: the layout under a pane blown up to fill the tab.
     zoomed: Option<layout::Node>,
+}
+
+/// One settings row: its title and the app's description of it, and its
+/// control - pills for a short choice, a list that opens for a long one,
+/// a stepper for a number, a field for text.
+#[allow(clippy::too_many_arguments)]
+fn self_row(
+    row: &'static settings::Row,
+    config: &Value,
+    theme_default: &str,
+    themes: &[(String, String)],
+    editing: Option<&(&'static str, String)>,
+    choosing: Option<&'static str>,
+    fg: u32,
+    bg: u32,
+    accent: u32,
+    cx: &mut Context<Workspace>,
+) -> gpui::AnyElement {
+    let current = settings::value(row, config, theme_default);
+    let pill = |id: String, label: String, on: bool| {
+        div()
+            .id(SharedString::from(id))
+            .role(Role::Button)
+            .px(px(9.0))
+            .py(px(3.0))
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(if on { alpha(accent, 0.9) } else { alpha(fg, 0.15) })
+            .bg(if on { alpha(accent, 0.25) } else { alpha(fg, 0.04) })
+            .cursor_pointer()
+            .child(label)
+    };
+    let options: Vec<(String, String)> = match row.kind {
+        settings::Kind::Choice(opts, _) => opts.iter().map(|(v, l)| (v.to_string(), l.to_string())).collect(),
+        settings::Kind::Theme => themes.to_vec(),
+        _ => Vec::new(),
+    };
+    let control: gpui::AnyElement = match row.kind {
+        settings::Kind::Choice(..) | settings::Kind::Theme if options.len() <= 4 => div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(4.0))
+            .children(options.into_iter().map(|(v, l)| {
+                let on = v == current;
+                pill(format!("set-{}-{v}", row.key), l.clone(), on)
+                    .aria_label(SharedString::from(format!("{}: {l}{}", row.title, if on { " (chosen)" } else { "" })))
+                    .on_click(cx.listener(move |ws, _e, _w, cx| ws.set_setting(row, &v, cx)))
+            }))
+            .into_any_element(),
+        settings::Kind::Choice(..) | settings::Kind::Theme => {
+            let label = options.iter().find(|(v, _)| *v == current).map(|(_, l)| l.clone()).unwrap_or(current.clone());
+            let open = choosing == Some(row.key);
+            div()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(4.0))
+                .child(
+                    pill(format!("set-{}-open", row.key), format!("{label}  ▾"), open)
+                        .aria_label(SharedString::from(format!("{}: {label}", row.title)))
+                        .on_click(cx.listener(move |ws, _e, _w, cx| {
+                            if let Some(p) = ws.settings.as_mut() {
+                                p.choosing = if p.choosing == Some(row.key) { None } else { Some(row.key) };
+                            }
+                            cx.notify();
+                        })),
+                )
+                .when(open, |d| {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("set-{}-list", row.key)))
+                            .role(Role::List)
+                            .aria_label(SharedString::from(format!("{} choices", row.title)))
+                            .max_w(px(560.0))
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap(px(4.0))
+                            .p(px(6.0))
+                            .rounded(px(5.0))
+                            .bg(rgb(bg))
+                            .border_1()
+                            .border_color(alpha(fg, 0.2))
+                            .children(options.into_iter().map(|(v, l)| {
+                                let on = v == current;
+                                pill(format!("set-{}-{v}", row.key), l.clone(), on)
+                                    .aria_label(SharedString::from(format!("{}: {l}{}", row.title, if on { " (chosen)" } else { "" })))
+                                    .on_click(cx.listener(move |ws, _e, _w, cx| {
+                                        if let Some(p) = ws.settings.as_mut() {
+                                            p.choosing = None;
+                                        }
+                                        ws.set_setting(row, &v, cx);
+                                    }))
+                            })),
+                    )
+                })
+                .into_any_element()
+        }
+        settings::Kind::Number { min, max, .. } => {
+            let n: i64 = current.parse().unwrap_or(min);
+            let step = match row.key {
+                "status_interval_ms" => 250,
+                "notify_after_seconds" => 5,
+                _ => 1,
+            };
+            let typing = editing.filter(|(k, _)| *k == row.key).map(|(_, t)| t.clone());
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    pill(format!("set-{}-less", row.key), "−".into(), false)
+                        .aria_label(SharedString::from(format!("{}: less", row.title)))
+                        .on_click(cx.listener(move |ws, _e, _w, cx| ws.set_setting(row, &(n - step).max(min).to_string(), cx))),
+                )
+                .child(
+                    pill(format!("set-{}-value", row.key), typing.as_ref().map(|t| format!("{t}▏")).unwrap_or(n.to_string()), typing.is_some())
+                        .min_w(px(56.0))
+                        .aria_label(SharedString::from(format!("{}: {}", row.title, typing.clone().unwrap_or(n.to_string()))))
+                        .on_click(cx.listener(move |ws, _e, _w, cx| {
+                            if let Some(p) = ws.settings.as_mut() {
+                                p.editing = Some((row.key, String::new()));
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    pill(format!("set-{}-more", row.key), "+".into(), false)
+                        .aria_label(SharedString::from(format!("{}: more", row.title)))
+                        .on_click(cx.listener(move |ws, _e, _w, cx| ws.set_setting(row, &(n + step).min(max).to_string(), cx))),
+                )
+                .into_any_element()
+        }
+        settings::Kind::Text { placeholder } => {
+            let typing = editing.filter(|(k, _)| *k == row.key).map(|(_, t)| t.clone());
+            let shown = match &typing {
+                Some(t) => format!("{t}▏"),
+                None if current.is_empty() => placeholder.to_string(),
+                None => current.clone(),
+            };
+            let start = current.clone();
+            pill(format!("set-{}-text", row.key), shown, typing.is_some())
+                .min_w(px(260.0))
+                .text_color(if current.is_empty() && typing.is_none() { alpha(fg, 0.4) } else { rgb(fg).into() })
+                .aria_label(SharedString::from(format!("{}: {}", row.title, typing.clone().unwrap_or(current.clone()))))
+                .on_click(cx.listener(move |ws, _e, _w, cx| {
+                    if let Some(p) = ws.settings.as_mut() {
+                        p.editing = Some((row.key, start.clone()));
+                    }
+                    cx.notify();
+                }))
+                .into_any_element()
+        }
+    };
+    let desc = settings::description(row.title);
+    div()
+        .id(SharedString::from(format!("set-row-{}", row.key)))
+        .role(Role::Group)
+        .aria_label(SharedString::from(row.title))
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(16.0))
+        .py(px(8.0))
+        .border_b_1()
+        .border_color(alpha(fg, 0.06))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(div().child(row.title))
+                .when(!desc.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(alpha(fg, 0.55)).child(desc))),
+        )
+        .child(control)
+        .into_any_element()
+}
+
+/// The settings page: what the search box holds, the field being typed
+/// into, the list open under a long choice, and the page's scroll, which
+/// the group tabs move.
+struct SettingsPage {
+    query: String,
+    editing: Option<(&'static str, String)>,
+    choosing: Option<&'static str>,
+    scroll: gpui::ScrollHandle,
+    /// The child of the scrolled list that each group's heading is.
+    group_at: Vec<(&'static str, usize)>,
 }
 
 /// From the daemon's `list`, polled, as the app's lastInfo.
@@ -344,6 +548,8 @@ struct Workspace {
     track: Option<playing::Track>,
     track_fetched: bool,
     cover: Option<Arc<gpui::Image>>,
+    /// The settings page, while it is open.
+    settings: Option<SettingsPage>,
     /// The window's own focus, for when no terminal can have it - the
     /// prompt, before any tab exists - or keys would go nowhere.
     focus: gpui::FocusHandle,
@@ -1139,6 +1345,11 @@ impl Workspace {
             cx.stop_propagation();
             return;
         }
+        if self.settings.is_some() {
+            self.settings_key(k, ctrl, alt, cx);
+            cx.stop_propagation();
+            return;
+        }
         if let Some((_, text)) = self.renaming.as_mut() {
             match k.key.as_str() {
                 "escape" => {
@@ -1516,6 +1727,249 @@ impl Workspace {
             return t.clone();
         }
         if v.is_null() { format!("session {id}") } else { restore::session_label(v) }
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.focus.clone().focus(window, cx);
+        self.settings = Some(SettingsPage { query: String::new(), editing: None, choosing: None, scroll: gpui::ScrollHandle::new(), group_at: Vec::new() });
+        trace("settings: open");
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings = None;
+        self.refocus = true;
+        trace("settings: closed");
+        cx.notify();
+    }
+
+    /// A setting changed: written where both clients read it, then applied
+    /// to this window at once - its theme, its panes, its bars.
+    fn set_setting(&mut self, row: &'static settings::Row, choice: &str, cx: &mut Context<Self>) {
+        let config = settings::set(row, &mux::read_config(), choice);
+        if let Err(e) = mux::write_config(&config) {
+            trace(&format!("settings: could not save: {e}"));
+            return;
+        }
+        trace(&format!("settings: {} = {}", row.key, config.get(row.key).map(|v| v.to_string()).unwrap_or_else(|| "(default)".into())));
+        self.apply_config(cx);
+    }
+
+    fn apply_config(&mut self, cx: &mut Context<Self>) {
+        let config = mux::read_config();
+        let theme = Rc::new(theme::from_config(&state_dir()));
+        if theme.name != self.theme.name || theme.art.is_some() != self.theme.art.is_some() || theme.cell_veil != self.theme.cell_veil {
+            trace(&format!("theme {} ({}), font {}, art {}, veil {:.2}, chrome {:.2}", theme.name, theme.label, theme.font_family, if theme.art.is_some() { "yes" } else { "no" }, theme.cell_veil, theme.chrome));
+        }
+        if theme.live.is_none() {
+            self.cover = None;
+        }
+        self.theme = theme;
+        let mut style = term_style(&self.theme);
+        style.cell_veil = see_through(&self.theme, self.cover.is_some()).1;
+        for p in self.panes.values() {
+            let s = style.clone();
+            p.view.update(cx, |v, cx| v.restyle(s, cx));
+        }
+        self.status_on = config["status_bar"].as_bool().unwrap_or(true);
+        let ids: Vec<u32> = self.panes.keys().copied().collect();
+        for id in ids {
+            self.relabel(id, &config, cx);
+        }
+        cx.notify();
+    }
+
+    fn settings_key(&mut self, k: &gpui::Keystroke, ctrl: bool, alt: bool, cx: &mut Context<Self>) {
+        let Some(page) = self.settings.as_mut() else { return };
+        if let Some((key, text)) = page.editing.as_mut() {
+            match k.key.as_str() {
+                "escape" => page.editing = None,
+                "enter" => {
+                    let (key, text) = (*key, text.clone());
+                    page.editing = None;
+                    if let Some(row) = settings::ROWS.iter().find(|r| r.key == key) {
+                        self.set_setting(row, &text, cx);
+                    }
+                }
+                "backspace" => {
+                    text.pop();
+                }
+                _ if !ctrl && !alt => {
+                    if let Some(ch) = k.key_char.as_deref() {
+                        text.push_str(ch);
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+        match k.key.as_str() {
+            "escape" if page.choosing.is_some() => page.choosing = None,
+            "escape" => return self.close_settings(cx),
+            "backspace" => {
+                page.query.pop();
+                trace(&format!("settings: search {:?}", page.query));
+            }
+            _ if !ctrl && !alt => {
+                if let Some(ch) = k.key_char.as_deref() {
+                    page.query.push_str(ch);
+                    trace(&format!("settings: search {:?}", page.query));
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn settings_page(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let fg = self.theme.fg;
+        let bg = self.theme.bg;
+        let accent = self.theme.accent;
+        let config = mux::read_config();
+        let themes: Vec<(String, String)> = themes::custom(&config).into_iter().chain(themes::builtin().iter().cloned()).map(|d| (d.key, d.label)).collect();
+        let theme_default = themes::chosen(&config).transparency.unwrap_or(100).to_string();
+        let Some(page) = self.settings.as_mut() else { return div().into_any_element() };
+        let query = page.query.clone();
+        let editing = page.editing.clone();
+        let choosing = page.choosing;
+        let scroll = page.scroll.clone();
+
+        // The rows the search leaves, in the app's group and section order.
+        let mut children: Vec<gpui::AnyElement> = Vec::new();
+        let mut group_at = Vec::new();
+        let mut shown_titles = Vec::new();
+        for (group, sections) in settings::GROUPS {
+            let mut group_rows: Vec<gpui::AnyElement> = Vec::new();
+            for section in *sections {
+                let rows: Vec<&'static settings::Row> = settings::ROWS
+                    .iter()
+                    .filter(|r| r.section == *section && settings::shown(r, &config) && settings::matches(r, &query, &settings::labels(r, &themes)))
+                    .collect();
+                if rows.is_empty() {
+                    continue;
+                }
+                if section != group {
+                    group_rows.push(div().pt(px(14.0)).pb(px(4.0)).text_size(px(13.0)).text_color(alpha(fg, 0.75)).child(*section).into_any_element());
+                }
+                for row in rows {
+                    shown_titles.push(row.title);
+                    group_rows.push(self_row(row, &config, &theme_default, &themes, editing.as_ref(), choosing, fg, bg, accent, cx));
+                }
+            }
+            if group_rows.is_empty() {
+                continue;
+            }
+            group_at.push((*group, children.len()));
+            children.push(
+                div()
+                    .id(SharedString::from(format!("settings-group-{group}")))
+                    .role(Role::Heading)
+                    .aria_label(SharedString::from(*group))
+                    .pt(px(18.0))
+                    .pb(px(6.0))
+                    .text_size(px(17.0))
+                    .text_color(rgb(fg))
+                    .child(*group)
+                    .into_any_element(),
+            );
+            children.extend(group_rows);
+        }
+        if let Some(page) = self.settings.as_mut() {
+            page.group_at = group_at.clone();
+        }
+        static LAST: Mutex<String> = Mutex::new(String::new());
+        let summary = format!("{query:?} shows {shown_titles:?}");
+        if let Ok(mut last) = LAST.lock() {
+            if *last != summary {
+                trace(&format!("settings: search {summary}"));
+                *last = summary;
+            }
+        }
+        let empty = shown_titles.is_empty();
+
+        let tabs = div().flex().flex_row().gap(px(4.0)).children(settings::GROUPS.iter().map(|(g, _)| {
+            let g = *g;
+            let present = group_at.iter().any(|(x, _)| *x == g);
+            div()
+                .id(SharedString::from(format!("settings-tab-{g}")))
+                .role(Role::Tab)
+                .aria_label(SharedString::from(g))
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(4.0))
+                .text_color(alpha(fg, if present { 0.9 } else { 0.35 }))
+                .bg(alpha(fg, 0.06))
+                .cursor_pointer()
+                .child(g)
+                .on_click(cx.listener(move |ws, _e, _w, cx| {
+                    if let Some(p) = ws.settings.as_ref() {
+                        if let Some((_, ix)) = p.group_at.iter().find(|(x, _)| *x == g) {
+                            p.scroll.scroll_to_top_of_item(*ix);
+                            trace(&format!("settings: jump {g}"));
+                        }
+                    }
+                    cx.notify();
+                }))
+        }));
+        let search = div()
+            .id("settings-search")
+            .role(Role::SearchInput)
+            .aria_label(SharedString::from(format!("Search settings: {query}")))
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(5.0))
+            .border_1()
+            .border_color(alpha(accent, 0.6))
+            .bg(alpha(fg, 0.04))
+            .text_color(if query.is_empty() { alpha(fg, 0.4) } else { rgb(fg).into() })
+            .child(if query.is_empty() { "Search settings — type to filter".to_string() } else { format!("{query}▏") });
+        div()
+            .id("settings-page")
+            .role(Role::Dialog)
+            .aria_label("Settings")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(alpha(bg, 0.97))
+            .text_color(rgb(fg))
+            .text_size(px(13.0))
+            .px(px(28.0))
+            .py(px(16.0))
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(div().flex_1().text_size(px(20.0)).child("Settings"))
+                    .child(
+                        div()
+                            .id("settings-close")
+                            .role(Role::Button)
+                            .aria_label("Close (Esc)")
+                            .px(px(8.0))
+                            .cursor_pointer()
+                            .child("×")
+                            .on_click(cx.listener(|ws, _e, _w, cx| ws.close_settings(cx))),
+                    ),
+            )
+            .child(search)
+            .child(tabs)
+            .child(
+                div()
+                    .id("settings-list")
+                    .role(Role::List)
+                    .aria_label("Settings list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .children(children)
+                    .when(empty, |d| d.child(div().pt(px(20.0)).text_color(alpha(fg, 0.5)).child("Nothing here matches."))),
+            )
+            .into_any_element()
     }
 
     /// What the window itself puts in the status bar.
@@ -1985,7 +2439,7 @@ impl Render for Workspace {
         if self.refocus {
             self.refocus = false;
             match self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)) {
-                Some(p) if self.prompt.is_none() => p.view.read(cx).focus_handle().clone().focus(window, cx),
+                Some(p) if self.prompt.is_none() && self.settings.is_none() => p.view.read(cx).focus_handle().clone().focus(window, cx),
                 _ => self.focus.clone().focus(window, cx),
             }
         }
@@ -2071,7 +2525,8 @@ impl Render for Workspace {
                     }))
             }));
         let content = self.tabs.get(self.active).map(|t| (t.id, t.focused, t.layout.clone()));
-        let side = (self.sidebar_on && !self.zen).then(|| self.sidebar(cx));
+        let side = (self.sidebar_on && !self.zen && self.settings.is_none()).then(|| self.sidebar(cx));
+        let page = self.settings.is_some().then(|| self.settings_page(cx));
         let (status_bar, status_panel) = match (self.status_on && !self.zen).then(|| self.status_bar(cx)) {
             Some((b, p)) => (Some(b), p),
             None => (None, None),
@@ -2143,9 +2598,29 @@ impl Render for Workspace {
                 .child(title)
                 .on_click(cx.listener(move |ws, _e, _w, cx| ws.unpark(i, cx)))
         }));
+        // The gear: the settings page, as the app's title-bar button.
+        let strip = strip.child(
+            div()
+                .id("settings-gear")
+                .role(Role::Button)
+                .aria_label("Settings")
+                .flex()
+                .items_center()
+                .px(px(10.0))
+                .text_color(alpha(theme.fg, 0.7))
+                .cursor_pointer()
+                .child("⚙")
+                .on_click(cx.listener(|ws, _e, window, cx| {
+                    if ws.settings.is_some() {
+                        ws.close_settings(cx);
+                    } else {
+                        ws.open_settings(window, cx);
+                    }
+                })),
+        );
         // Only while no terminal can have the keys: tracked always, a click
         // on the tab strip would take them from the terminal.
-        let own_focus = self.prompt.is_some() || self.tabs.is_empty();
+        let own_focus = self.prompt.is_some() || self.tabs.is_empty() || self.settings.is_some();
         root.when(own_focus, |r| r.track_focus(&self.focus))
             .capture_key_down(cx.listener(Self::on_key))
             .on_modifiers_changed(cx.listener(|ws, e: &ModifiersChangedEvent, _w, cx| {
@@ -2161,7 +2636,10 @@ impl Render for Workspace {
             }))
             .when(!self.zen, |r| r.child(strip))
             .children(arrange)
-            .child(div().flex_1().min_h_0().flex().flex_row().children(side).child(body))
+            .child(match page {
+                Some(page) => div().flex_1().min_h_0().flex().flex_row().child(page),
+                None => div().flex_1().min_h_0().flex().flex_row().children(side).child(body),
+            })
             .children(status_bar)
             .children(status_panel)
             .children(overlay)
@@ -2225,6 +2703,7 @@ fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut 
                 status_on: mux::read_config()["status_bar"].as_bool().unwrap_or(true),
                 stats: Default::default(),
                 status_open: None,
+                settings: None,
                 track: None,
                 track_fetched: false,
                 cover: None,

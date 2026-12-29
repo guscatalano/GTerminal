@@ -172,6 +172,7 @@ pub struct TermView {
 
 impl EventEmitter<TermEvent> for TermView {}
 
+#[derive(Clone)]
 pub struct Style {
     pub font_family: SharedString,
     pub font_size: Pixels,
@@ -860,6 +861,36 @@ impl TermView {
             return None;
         }
         Some((b.exit, text(output_from), text(b.prompt)))
+    }
+
+    /// A changed setting or theme, applied to a pane that is already open:
+    /// colours, font, cursor and the behaviour switches. The cell size is
+    /// measured again at the next paint, and the pane resized to fit.
+    pub fn restyle(&mut self, style: Style, cx: &mut Context<Self>) {
+        let font_changed = self.font.family != style.font_family || self.font_size != style.font_size || self.line_mult != style.line_height;
+        self.palette = style.palette;
+        self.cell_veil = style.cell_veil;
+        self.ctrl_v_paste = style.ctrl_v_paste;
+        self.ctrl_f_find = style.ctrl_f_find;
+        self.right_click_paste = style.right_click_paste;
+        self.clickable_links = style.clickable_links;
+        self.file_links = style.file_links;
+        self.editor_command = style.editor_command;
+        self.notify = style.notify;
+        self.visual_bell = style.visual_bell;
+        self.font.family = style.font_family;
+        self.font_size = style.font_size;
+        self.line_mult = style.line_height;
+        if font_changed {
+            self.cell = None;
+        }
+        self.term.lock().set_options(Config {
+            scrolling_history: HISTORY + SLACK,
+            default_cursor_style: alacritty_terminal::vte::ansi::CursorStyle { shape: style.cursor, blinking: false },
+            ..Config::default()
+        });
+        crate::trace(&format!("term: restyled, font {} {}px x{}", self.font.family, f32::from(self.font_size), self.line_mult));
+        cx.notify();
     }
 
     /// The theme background's opacity under the text, when what is behind

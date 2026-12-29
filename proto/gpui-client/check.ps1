@@ -1158,6 +1158,54 @@ $(Text $s)" }
   elseif (-not $npName -or $npName -match '♪ …$') { Fail "now playing: the status item says '$npName'" }
   else { Pass "now playing: the live theme, solid until a cover comes, asks the media controls, and the status item shows the answer" }
 
+  # 34. The settings page. The gear opens it; typing searches it; a number
+  # row's + writes config.json and restyles the open panes at once; the
+  # theme list switches the theme; a group tab brings its group to the
+  # top (Terminal: the last group cannot scroll that far); Esc
+  # closes it.
+  & $restart
+  $mark = (Get-Content $trace).Count
+  $deadline = (Get-Date).AddSeconds(5)
+  do { Start-Sleep -Milliseconds 200; $gear = @(& $byName $script:hwnd '^Settings$') } until ($gear.Count -or (Get-Date) -gt $deadline)
+  if ($gear.Count) { & $clickEl $gear[0] }
+  $opened = & $waitSince 'settings: open'
+  [Chk.W]::Text($script:hwnd, 'font size')
+  $found = [string](& $waitSince 'settings: search "font size" shows \["Font size"\]')
+  $more = @(& $byName $script:hwnd '^Font size: more$')
+  if ($more.Count) { & $clickEl $more[0] }
+  $restyled = [string](& $waitSince 'term: restyled, font .+ 15px')
+  $size = [string]((Get-Content (Join-Path $state "config.json") -Raw | ConvertFrom-Json).font_size)
+  foreach ($k in 1..12) { [Chk.W]::Chord($script:hwnd, 0x08, @()) }
+  [Chk.W]::Text($script:hwnd, 'theme')
+  $null = & $waitSince 'settings: search "theme" shows \[[^\]]*"Theme"'
+  $themeBtn = @(& $byName $script:hwnd '^Theme: ')
+  if ($themeBtn.Count) { & $clickEl $themeBtn[0] }
+  $deadline = (Get-Date).AddSeconds(3)
+  do { Start-Sleep -Milliseconds 200; $dracula = @(& $byName $script:hwnd '^Theme: Dracula$') } until ($dracula.Count -or (Get-Date) -gt $deadline)
+  if ($dracula.Count) { & $clickEl $dracula[0] }
+  $themed = [string](& $waitSince 'theme dracula \(Dracula\)')
+  foreach ($k in 1..8) { [Chk.W]::Chord($script:hwnd, 0x08, @()) }
+  Start-Sleep -Milliseconds 300
+  $winTab = @(& $byName $script:hwnd '^Terminal$' | Where-Object { $_.Current.ControlType.ProgrammaticName -match 'TabItem' })
+  if ($winTab.Count) { & $clickEl $winTab[0] }
+  $jumped = & $waitSince 'settings: jump Terminal'
+  Start-Sleep -Milliseconds 500
+  $list = @(& $byName $script:hwnd '^Settings list$')
+  $closeRow = @(& $byName $script:hwnd '^Ctrl\+F finds$')
+  $inView = $list.Count -and $closeRow.Count -and ($closeRow[0].Current.BoundingRectangle.Top -lt $list[0].Current.BoundingRectangle.Top + 160) -and ($closeRow[0].Current.BoundingRectangle.Top -ge $list[0].Current.BoundingRectangle.Top - 2)
+  $where = "list top $(if ($list.Count) { $list[0].Current.BoundingRectangle.Top } else { 'none' }), row top $(if ($closeRow.Count) { $closeRow[0].Current.BoundingRectangle.Top } else { 'none' }), heading top $(@(& $byName $script:hwnd '^Terminal$' | ForEach-Object { $_.Current.ControlType.ProgrammaticName + ':' + $_.Current.BoundingRectangle.Top }) -join ',')"
+  [Chk.W]::Chord($script:hwnd, 0x1B, @())
+  $closed = & $waitSince 'settings: closed'
+  $saved = Get-Content (Join-Path $state "config.json") -Raw | ConvertFrom-Json
+  Set-Content (Join-Path $state "config.json") '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0}'
+  if (-not $opened) { Fail "settings: the gear did not open the page (found $($gear.Count)); buttons: $(@(& $byName $script:hwnd '.' | Where-Object { $_.Current.ControlType.ProgrammaticName -match 'Button|Tab' } | ForEach-Object { '[' + $_.Current.Name + ' @' + [int]$_.Current.BoundingRectangle.X + ']' }) -join ' ')" }
+  elseif (-not $found) { Fail "settings: searching 'font size' did not leave just its row: $(& $lastTrace 'settings: search')" }
+  elseif (-not $restyled -or $size -ne '15') { Fail "settings: + on Font size gave '$size' and restyled '$restyled'" }
+  elseif (-not $themed -or $saved.theme -ne 'dracula') { Fail "settings: the theme list did not switch to Dracula ('$themed', saved '$($saved.theme)', list $($dracula.Count))" }
+  elseif (-not $jumped -or -not $inView) { Fail "settings: the Terminal tab did not bring its group to the top ('$jumped', in view $inView; $where)" }
+  elseif (-not $closed) { Fail "settings: Esc did not close it" }
+  else { Pass "settings: the gear, search, a number applied to open panes at once, the theme list, a group jump, and Esc" }
+
   # 27. The summon hotkey and the tray. A window with a hotkey set (one
   # nobody uses) registers it and puts up a tray icon that names it.
   # Closing the last window hides it to the tray, keeping its sessions; the
