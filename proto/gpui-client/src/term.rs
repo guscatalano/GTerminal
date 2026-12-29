@@ -383,6 +383,11 @@ impl TermView {
         cx.notify();
     }
 
+    /// A full-screen program is up: keys the shell's programs want stay theirs.
+    pub fn alternate(&self) -> bool {
+        self.mode().contains(TermMode::ALT_SCREEN)
+    }
+
     fn mode(&self) -> TermMode {
         *self.term.lock().mode()
     }

@@ -31,6 +31,7 @@ mod layout;
 mod links;
 mod notify;
 mod restore;
+mod shortcuts;
 mod tabs;
 mod term;
 mod theme;
@@ -39,7 +40,7 @@ mod vendor;
 use anyhow::{anyhow, Context as _, Result};
 use gterminal_core::mux::{self, Request};
 use gpui::{
-    div, img, linear_color_stop, DragMoveEvent, linear_gradient, prelude::*, px, rgb, App, Context, Entity, Hsla, KeyDownEvent,
+    div, img, linear_color_stop, DragMoveEvent, linear_gradient, prelude::*, px, rgb, App, Context, Entity, Hsla, KeyDownEvent, ModifiersChangedEvent,
     ObjectFit, Role, SharedString, Subscription, Window, WindowOptions,
 };
 use serde_json::Value;
@@ -217,6 +218,12 @@ struct Workspace {
     closing: bool,
     /// While a tab is dragged: where it would land.
     drop_spot: Option<tabs::Spot>,
+    /// Alt alone is held over a split tab: each pane wears its number.
+    numbers: bool,
+    /// Ctrl+Shift+A: the Arrange bar is up, and keys are its.
+    arranging: bool,
+    /// Ctrl+Shift+/ or F1: the shortcut list is up.
+    shortcuts_open: bool,
 }
 
 /// What a tab drag carries.
@@ -381,6 +388,9 @@ impl Workspace {
 
     fn activate(&mut self, i: usize, cx: &mut Context<Self>) {
         if i < self.tabs.len() {
+            if self.active != i {
+                trace(&format!("tabs: active {i} ({})", self.tabs[i].id));
+            }
             self.active = i;
             self.refocus = true;
             cx.notify();
@@ -443,6 +453,56 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The active tab's panes, numbered as the Alt overlay shows them.
+    fn numbered(&self) -> Vec<u32> {
+        self.tabs.get(self.active).map(|t| layout::in_reading_order(&t.layout)).unwrap_or_default()
+    }
+
+    fn focus_pane(&mut self, id: u32, cx: &mut Context<Self>) {
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            t.focused = id;
+            trace(&format!("panes: focused {id}"));
+            self.refocus = true;
+            cx.notify();
+        }
+    }
+
+    /// Ctrl+Shift+Alt+arrow: the focused pane trades places with the one
+    /// that way, and stays focused, as the app's movePaneDir.
+    fn move_towards(&mut self, towards: layout::Towards, cx: &mut Context<Self>) {
+        let Some(t) = self.tabs.get_mut(self.active) else { return };
+        let Some(other) = layout::neighbour(&t.layout, t.focused, towards) else { return };
+        if let Some(moved) = layout::move_within(&t.layout, t.focused, other, layout::Side::Swap) {
+            t.layout = moved;
+            trace(&format!("panes: moved {} {towards:?}, tab {} now {}", t.focused, t.id, serde_json::to_string(&t.layout).unwrap_or_default()));
+            self.save_state();
+            self.refocus = true;
+            cx.notify();
+        }
+    }
+
+    fn apply_preset(&mut self, kind: layout::Preset, cx: &mut Context<Self>) {
+        let ids = self.numbered();
+        let Some(t) = self.tabs.get_mut(self.active) else { return };
+        if let Some(tree) = layout::preset(kind, &ids) {
+            t.zoomed = None;
+            t.layout = tree;
+            trace(&format!("panes: arranged {kind:?}, tab {} now {}", t.id, serde_json::to_string(&t.layout).unwrap_or_default()));
+            self.save_state();
+            cx.notify();
+        }
+    }
+
+    fn close_overlays(&mut self, cx: &mut Context<Self>) {
+        if self.arranging || self.shortcuts_open {
+            trace(&format!("overlay: closed{}", if self.arranging { " arrange" } else { " shortcuts" }));
+        }
+        self.arranging = false;
+        self.shortcuts_open = false;
+        self.refocus = true;
+        cx.notify();
+    }
+
     fn resize_split(&mut self, tab: u32, path: &[bool], ratio: f32, cx: &mut Context<Self>) {
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
             t.layout = layout::set_ratio(&t.layout, path, ratio);
@@ -474,6 +534,27 @@ impl Workspace {
         let (ctrl, shift, alt) = (k.modifiers.control, k.modifiers.shift, k.modifiers.alt);
         let n = self.tabs.len();
         let split_tab = self.tabs.get(self.active).is_some_and(|t| layout::leaves(&t.layout).len() > 1);
+        let arrow = |key: &str| match key {
+            "left" => Some(layout::Towards::Left),
+            "right" => Some(layout::Towards::Right),
+            "up" => Some(layout::Towards::Up),
+            "down" => Some(layout::Towards::Down),
+            _ => None,
+        };
+        // An open overlay has the keyboard: nothing reaches the shell.
+        if self.shortcuts_open || self.arranging {
+            match k.key.as_str() {
+                "escape" | "enter" => self.close_overlays(cx),
+                d if self.arranging && !ctrl && !alt && d.len() == 1 && ("1"..="4").contains(&d) => {
+                    self.apply_preset(layout::PRESETS[d.parse::<usize>().unwrap() - 1].0, cx);
+                }
+                "a" if self.arranging && ctrl && shift => self.close_overlays(cx),
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
+        let alternate = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)).is_some_and(|p| p.view.read(cx).alternate());
         if std::env::var_os("GTPROTO_TRACE_KEYS").is_some() {
             trace(&format!("key {:?} ctrl {ctrl} shift {shift} alt {alt} char {:?}", k.key, k.key_char));
         }
@@ -523,14 +604,36 @@ impl Workspace {
                 self.toggle_zoom(cx);
                 true
             }
-            "left" | "right" | "up" | "down" if alt && !ctrl && !shift && split_tab => {
-                let towards = match k.key.as_str() {
-                    "left" => layout::Towards::Left,
-                    "right" => layout::Towards::Right,
-                    "up" => layout::Towards::Up,
-                    _ => layout::Towards::Down,
-                };
-                self.focus_towards(towards, cx);
+            a if alt && !ctrl && !shift && split_tab && arrow(a).is_some() => {
+                self.focus_towards(arrow(a).unwrap(), cx);
+                true
+            }
+            a if alt && ctrl && shift && split_tab && arrow(a).is_some() => {
+                self.move_towards(arrow(a).unwrap(), cx);
+                true
+            }
+            d if alt && !ctrl && !shift && split_tab && d.len() == 1 && ("1"..="9").contains(&d) => {
+                match self.numbered().get(d.parse::<usize>().unwrap() - 1).copied() {
+                    Some(id) => {
+                        self.focus_pane(id, cx);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            "a" if ctrl && shift && !alt && split_tab => {
+                self.arranging = true;
+                self.numbers = false;
+                trace("overlay: arrange");
+                cx.notify();
+                true
+            }
+            // Ctrl+Shift+/ always; gpui may name it by its character, ?.
+            // F1 too, unless a full-screen program might want it.
+            s if (ctrl && ((s == "/" && shift) || s == "?")) || (s == "f1" && !ctrl && !alt && !shift && !alternate) => {
+                self.shortcuts_open = true;
+                trace("overlay: shortcuts");
+                cx.notify();
                 true
             }
             "tab" if ctrl => {
@@ -538,15 +641,116 @@ impl Workspace {
                 self.activate(next, cx);
                 true
             }
-            d if ctrl && !shift && d.len() == 1 && ("1"..="9").contains(&d) => {
-                self.activate(d.parse::<usize>().unwrap() - 1, cx);
-                true
-            }
+            d if ctrl && !shift && !alt && d.len() == 1 && ("1"..="9").contains(&d) => match tabs::for_number(n, d.parse().unwrap()) {
+                Some(i) => {
+                    self.activate(i, cx);
+                    true
+                }
+                None => false,
+            },
             _ => false,
         };
         if handled {
             cx.stop_propagation();
         }
+    }
+
+    /// The Arrange bar: a button per preset, numbered for the keyboard.
+    fn arrange_bar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let fg = self.theme.fg;
+        let button = |id: SharedString, label: SharedString| {
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(label.clone())
+                .px(px(10.0))
+                .py(px(3.0))
+                .rounded_md()
+                .border_1()
+                .border_color(alpha(fg, 0.25))
+                .cursor_pointer()
+                .child(label)
+        };
+        div()
+            .id("arrange-bar")
+            .role(Role::Toolbar)
+            .aria_label("Arrange panes")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(10.0))
+            .h(px(34.0))
+            .bg(alpha(self.theme.bg, 1.0))
+            .border_b_1()
+            .border_color(alpha(fg, 0.2))
+            .text_color(alpha(fg, 0.9))
+            .text_size(px(12.0))
+            .child("Arrange")
+            .children(layout::PRESETS.iter().enumerate().map(|(i, (kind, glyph, label))| {
+                let kind = *kind;
+                button(format!("preset-{i}").into(), format!("{} {glyph} {label}", i + 1).into()).on_click(cx.listener(move |ws, _e, _w, cx| ws.apply_preset(kind, cx)))
+            }))
+            .child(div().flex_1())
+            .child(button("arrange-done".into(), "Done (Esc)".into()).on_click(cx.listener(|ws, _e, _w, cx| ws.close_overlays(cx))))
+            .into_any_element()
+    }
+
+    /// The app's shortcut table, over the terminal.
+    fn shortcut_list(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let fg = self.theme.fg;
+        let pending: Vec<&str> = shortcuts::PENDING.iter().map(|(k, _)| *k).collect();
+        div()
+            .id("shortcuts-veil")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::hsla(0.0, 0.0, 0.0, 0.45))
+            .child(
+                div()
+                    .id("shortcuts")
+                    .role(Role::Dialog)
+                    .aria_label("Keyboard shortcuts")
+                    .w(px(560.0))
+                    .max_h(gpui::relative(0.85))
+                    .overflow_y_scroll()
+                    .p(px(18.0))
+                    .rounded_lg()
+                    .bg(alpha(self.theme.bg, 1.0))
+                    .border_1()
+                    .border_color(alpha(fg, 0.25))
+                    .text_color(alpha(fg, 0.95))
+                    .text_size(px(12.0))
+                    .on_click(cx.listener(|_ws, _e, _w, cx| cx.stop_propagation()))
+                    .child(div().flex().flex_row().child(div().flex_1().text_size(px(15.0)).child("Keyboard shortcuts")).child(div().text_color(alpha(fg, 0.5)).child("Esc to close")))
+                    .children(shortcuts::groups().iter().map(|g| {
+                        div()
+                            .mt(px(14.0))
+                            .child(div().mb(px(4.0)).text_color(alpha(fg, 0.55)).child(g.title.clone()))
+                            .children(g.items.iter().map(|s| {
+                                let soon = pending.contains(&s.keys.as_str());
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .py(px(3.0))
+                                    .when(soon, |d| d.opacity(0.45))
+                                    .child(div().w(px(170.0)).flex_shrink_0().child(s.keys.clone()))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(s.what.clone())
+                                            .children(s.only.clone().map(|o| div().text_color(alpha(fg, 0.5)).child(o)))
+                                            .when(soon, |d| d.child(div().text_color(alpha(fg, 0.5)).child("not in the prototype yet"))),
+                                    )
+                            }))
+                    })),
+            )
+            .on_click(cx.listener(|ws, _e, _w, cx| ws.close_overlays(cx)))
+            .into_any_element()
     }
 
     /// A tab's panes as elements: splits as flex rows and columns, sized by
@@ -556,13 +760,30 @@ impl Workspace {
         match node {
             layout::Node::Leaf { id } => {
                 let lit = many && *id == focused;
+                let number = if self.numbers { self.numbered().iter().position(|p| p == id).filter(|i| *i < 9) } else { None };
                 div()
+                    .relative()
                     .size_full()
                     .min_w_0()
                     .min_h_0()
                     .border_1()
                     .border_color(if lit { alpha(self.theme.fg, 0.45) } else { alpha(self.theme.fg, 0.0) })
                     .children(self.panes.get(id).map(|p| p.view.clone()))
+                    .children(number.map(|i| {
+                        div()
+                            .absolute()
+                            .top(px(8.0))
+                            .left(px(8.0))
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded_md()
+                            .bg(alpha(self.theme.bg, 0.9))
+                            .border_1()
+                            .border_color(alpha(self.theme.fg, 0.5))
+                            .text_color(alpha(self.theme.fg, 1.0))
+                            .text_size(px(20.0))
+                            .child(format!("{}", i + 1))
+                    }))
                     .into_any_element()
             }
             layout::Node::Split { dir, ratio, a, b } => {
@@ -719,7 +940,24 @@ impl Render for Workspace {
             }
             None => root = root.bg(rgb(theme.bg)),
         }
-        root.capture_key_down(cx.listener(Self::on_key)).when(!self.zen, |r| r.child(strip)).child(body)
+        let arrange = self.arranging.then(|| self.arrange_bar(cx));
+        let overlay = self.shortcuts_open.then(|| self.shortcut_list(cx));
+        root.capture_key_down(cx.listener(Self::on_key))
+            .on_modifiers_changed(cx.listener(|ws, e: &ModifiersChangedEvent, _w, cx| {
+                // Alt alone, over a split tab: number the panes.
+                let m = e.modifiers;
+                let split = ws.tabs.get(ws.active).is_some_and(|t| layout::leaves(&t.layout).len() > 1);
+                let on = m.alt && !m.control && !m.shift && !m.platform && split && !ws.arranging;
+                if ws.numbers != on {
+                    ws.numbers = on;
+                    trace(&format!("panes: numbers {on}"));
+                    cx.notify();
+                }
+            }))
+            .when(!self.zen, |r| r.child(strip))
+            .children(arrange)
+            .child(body)
+            .children(overlay)
     }
 }
 
@@ -745,6 +983,9 @@ fn open_workspace(ids: Vec<u32>, cx: &mut App) -> Result<()> {
                 zen: false,
                 closing: false,
                 drop_spot: None,
+                numbers: false,
+                arranging: false,
+                shortcuts_open: false,
             };
             for tree in trees {
                 if let Err(e) = ws.open_tab(tree, cx) {

@@ -701,6 +701,54 @@ $(Text $s)" }
   elseif (($restoredIds -join ',') -ne ($panes -join ',')) { Fail "panes: the new window restored [$($restoredIds -join ',')], wanted [$($panes -join ',')]: $restored" }
   elseif ($gone -notmatch 'now \[\d+, \d+\]') { Fail "panes: exit in a pane gave '$gone', wanted the tab down to two panes. $atExit" }
   else { Pass "panes: split right in the same folder, Alt+arrows, split below, zoom, back as three panes in a new window, and a pane that exits collapses" }
+
+  # 23. The rest of the app's pane and window keys, on #22's tab of two.
+  # Ctrl+1 then Ctrl+9 lands on the last tab, whatever the count; Alt
+  # numbers the panes and Alt+2 focuses the second; Ctrl+Shift+Alt+Left
+  # swaps it with the first; Ctrl+Shift+A opens Arrange, whose 2 is even
+  # rows and does not reach the shell; Ctrl+Shift+/ shows the shortcut list.
+  $pair = if ($gone -match 'now \[(\d+), (\d+)\]') { @([int]$Matches[1], [int]$Matches[2]) } else { @() }
+  $tabsNow = & $lastTrace 'window open, tabs'
+  $lastTab = if ($tabsNow -match '\[(.*)\]') { [int](@($Matches[1] -split ',\s*')[-1]) } else { -1 }
+  # Each step reads only the trace written after it began: an older line
+  # that matches would make it pass on nothing.
+  $since = { param($pat) [string](Get-Content $trace | Select-Object -Skip $mark | Where-Object { $_ -match $pat } | Select-Object -Last 1) }
+  $waitSince = { param($pat, $ms = 3000) $deadline = (Get-Date).AddMilliseconds($ms); do { Start-Sleep -Milliseconds 100; $l = & $since $pat } until ($l -or (Get-Date) -gt $deadline); $l }
+  Press 0x31 @(0x11); Start-Sleep -Milliseconds 300
+  $mark = (Get-Content $trace).Count
+  Press 0x39 @(0x11)
+  $nine = & $waitSince "tabs: active \d+ \($lastTab\)"
+  $mark = (Get-Content $trace).Count
+  Press 0x32 @(0x12)          # Alt+2
+  $numbered = & $waitSince 'panes: numbers true'
+  $second = if ($pair.Count -eq 2) { & $waitSince "panes: focused $($pair[1])\b" } else { '' }
+  Press 0x25 @(0x11, 0x10, 0x12)  # Ctrl+Shift+Alt+Left
+  $moved = if ($pair.Count -eq 2) { & $waitSince "panes: moved $($pair[1]) Left" } else { '' }
+  $swapped = $moved -match ('"a":\{"kind":"leaf","id":' + $pair[1] + '\}')
+  Press 0x41 @(0x11, 0x10)    # Ctrl+Shift+A
+  $arrange = & $waitSince 'overlay: arrange$'
+  Press 0x32
+  $rows = & $waitSince 'panes: arranged EvenRows.*"dir":"col"'
+  Press 0x1B
+  $closedA = & $waitSince 'overlay: closed arrange'
+  $leaked = & $since 'text "2"'
+  Press 0xBF @(0x11, 0x10)    # Ctrl+Shift+/
+  $list = & $waitSince 'overlay: shortcuts'
+  # The accessibility tree catches up with the frame a moment later.
+  $win = $A::FromHandle($script:hwnd)
+  $deadline = (Get-Date).AddSeconds(3)
+  do { Start-Sleep -Milliseconds 150; $dialog = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition($A::NameProperty, 'Keyboard shortcuts'))) } until ($dialog -or (Get-Date) -gt $deadline)
+  $seen = if (-not $dialog) { @($win.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Select-Object -First 40 | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName -replace 'ControlType\.','')'$($_.Current.Name)'" }) -join ', ' } else { '' }
+  Press 0x1B
+  $closedS = & $waitSince 'overlay: closed shortcuts'
+  if (-not $nine) { Fail "keys: Ctrl+9 did not go to the last tab ($lastTab): $(& $lastTrace 'tabs: active')" }
+  elseif ($pair.Count -ne 2) { Fail "keys: no tab of two panes to work on ('$gone')" }
+  elseif (-not $numbered -or -not $second) { Fail "keys: Alt numbers '$numbered', Alt+2 to $($pair[1]) '$second'" }
+  elseif (-not $swapped) { Fail "keys: Ctrl+Shift+Alt+Left did not move $($pair[1]) to the left: '$moved'" }
+  elseif (-not $arrange -or -not $rows -or -not $closedA) { Fail "keys: Arrange open '$arrange', 2 = even rows '$rows', Esc '$closedA'" }
+  elseif ($leaked) { Fail "keys: the 2 pressed in Arrange reached the shell: $leaked" }
+  elseif (-not $list -or -not $dialog -or -not $closedS) { Fail "keys: shortcut list '$list', dialog found $([bool]$dialog), Esc '$closedS'. UIA saw: $seen" }
+  else { Pass "keys: Ctrl+9 is the last tab, Alt numbers the panes, Ctrl+Shift+Alt moves one, Arrange's keys stay its own, and the shortcut list opens and closes" }
 } finally {
   foreach ($id in $started) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
   if ($null -ne $savedClip) { Set-Clipboard -Value $savedClip }

@@ -23,7 +23,7 @@ pub enum Node {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-// For the Arrange menu and pane dragging, which come next.
+// The four edges are for dragging a pane by its grip, not here yet.
 #[allow(dead_code)]
 pub enum Side {
     Left,
@@ -81,8 +81,6 @@ pub fn split_leaf(tree: &Node, target: u32, new_id: u32, dir: Dir, first: bool) 
 }
 
 /// Every pane the same size along one direction.
-// For the Arrange menu and pane dragging, which come next.
-#[allow(dead_code)]
 pub fn even_chain(ids: &[u32], dir: Dir) -> Node {
     match ids {
         [one] => leaf(*one),
@@ -91,8 +89,6 @@ pub fn even_chain(ids: &[u32], dir: Dir) -> Node {
 }
 
 /// Balanced, alternating direction: roughly square panes.
-// For the Arrange menu and pane dragging, which come next.
-#[allow(dead_code)]
 pub fn tiled(ids: &[u32], dir: Dir) -> Node {
     if ids.len() == 1 {
         return leaf(ids[0]);
@@ -104,8 +100,6 @@ pub fn tiled(ids: &[u32], dir: Dir) -> Node {
 
 /// Move a pane next to another, or exchange the two. None when it cannot
 /// be made, so nothing half-applied is drawn.
-// For the Arrange menu and pane dragging, which come next.
-#[allow(dead_code)]
 pub fn move_within(tree: &Node, src: u32, target: u32, side: Side) -> Option<Node> {
     let here = leaves(tree);
     if src == target || !here.contains(&src) || !here.contains(&target) {
@@ -137,7 +131,6 @@ pub struct Rect {
 
 /// Which part of a pane a point is over: the middle swaps, the outer
 /// bands put it on that side. Fractions, so tall and wide panes agree.
-// For the Arrange menu and pane dragging, which come next.
 #[allow(dead_code)]
 pub fn drop_side_at(r: Rect, x: f32, y: f32) -> Side {
     let fx = (x - r.left) / r.width;
@@ -208,6 +201,42 @@ pub fn neighbour(n: &Node, from: u32, towards: Towards) -> Option<u32> {
         }
     }
     best.map(|(id, _)| id)
+}
+
+/// Panes in reading order - top to bottom, left to right - which the
+/// number overlay and the presets both use, as the app's panesInOrder.
+pub fn in_reading_order(n: &Node) -> Vec<u32> {
+    let mut all = rects(n, Rect { left: 0.0, top: 0.0, width: 1000.0, height: 1000.0 });
+    all.sort_by(|(_, a), (_, b)| a.top.total_cmp(&b.top).then(a.left.total_cmp(&b.left)));
+    all.into_iter().map(|(id, _)| id).collect()
+}
+
+/// The Arrange bar's layouts, as the app's applyPreset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preset {
+    EvenCols,
+    EvenRows,
+    MainStack,
+    Quad,
+}
+
+pub const PRESETS: [(Preset, &str, &str); 4] = [
+    (Preset::EvenCols, "▯▯", "Even columns"),
+    (Preset::EvenRows, "▤", "Even rows"),
+    (Preset::MainStack, "▙", "Main + stack"),
+    (Preset::Quad, "▦", "Tiled"),
+];
+
+pub fn preset(kind: Preset, ids: &[u32]) -> Option<Node> {
+    if ids.len() < 2 {
+        return None;
+    }
+    Some(match kind {
+        Preset::EvenCols => even_chain(ids, Dir::Row),
+        Preset::EvenRows => even_chain(ids, Dir::Col),
+        Preset::MainStack => split(Dir::Row, leaf(ids[0]), even_chain(&ids[1..], Dir::Col), 0.6),
+        Preset::Quad => tiled(ids, Dir::Row),
+    })
 }
 
 /// A split, found by the path to it: false for a, true for b at each step.
@@ -353,6 +382,21 @@ mod tests {
         assert_eq!(neighbour(&t, 3, Towards::Up), Some(2));
         assert_eq!(neighbour(&t, 1, Towards::Left), None, "nothing there");
         assert_eq!(neighbour(&t, 2, Towards::Up), None);
+    }
+
+    #[test]
+    fn reading_order_and_presets() {
+        // 1 left; 2 over 3 right: reading order is 1, 2, then 3.
+        assert_eq!(in_reading_order(&three()), [1, 2, 3]);
+        // 3 above, 1 and 2 below.
+        let t = split(Dir::Col, leaf(3), split(Dir::Row, leaf(1), leaf(2), 0.5), 0.5);
+        assert_eq!(in_reading_order(&t), [3, 1, 2]);
+        let m = preset(Preset::MainStack, &[1, 2, 3]).unwrap();
+        assert_eq!((ratio(&m), dir(&m), leaves(&m)), (0.6, Dir::Row, vec![1, 2, 3]));
+        assert_eq!(dir(b(&m)), Dir::Col);
+        assert_eq!(preset(Preset::EvenRows, &[1, 2]).map(|n| dir(&n)), Some(Dir::Col));
+        assert_eq!(preset(Preset::Quad, &[1, 2, 3, 4]), Some(tiled(&[1, 2, 3, 4], Dir::Row)));
+        assert_eq!(preset(Preset::EvenCols, &[1]), None, "one pane has nothing to arrange");
     }
 
     #[test]

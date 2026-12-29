@@ -33,6 +33,16 @@ pub fn spot_over(index: usize, x: f32, left: f32, right: f32) -> Spot {
     Spot { target: Some(index), before: x < (left + right) / 2.0 }
 }
 
+/// The tab Ctrl+<n> selects: 9 is the last however many there are, as
+/// browsers do (the app's tabForNumber). None leaves the key to the shell.
+pub fn for_number(count: usize, n: usize) -> Option<usize> {
+    match n {
+        9 if count > 0 => Some(count - 1),
+        1..=8 if n <= count => Some(n - 1),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -71,6 +81,17 @@ mod tests {
         let mut v = vec![1, 2];
         assert_eq!(reorder(&mut v, 5, Spot { target: Some(0), before: true }), 5);
         assert_eq!(v, [1, 2]);
+    }
+
+    #[test]
+    fn ctrl_numbers_follow_the_app() {
+        assert_eq!(for_number(3, 1), Some(0));
+        assert_eq!(for_number(3, 3), Some(2));
+        assert_eq!(for_number(3, 9), Some(2), "nine is the last one");
+        assert_eq!(for_number(9, 9), Some(8));
+        assert_eq!(for_number(10, 9), Some(9), "past nine tabs it is still the last");
+        assert_eq!(for_number(2, 5), None, "past the end is nothing");
+        assert_eq!(for_number(0, 1), None);
     }
 
     #[test]
