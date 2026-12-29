@@ -23,6 +23,7 @@
 #![windows_subsystem = "windows"]
 
 mod contrast;
+mod keys;
 mod term;
 mod theme;
 mod vendor;
@@ -155,6 +156,8 @@ fn term_style(theme: &Theme) -> term::Style {
         palette: theme.palette.clone(),
         cursor: theme.cursor,
         transparent: theme.art.is_some(),
+        // The app's setting, read where the app keeps it.
+        ctrl_v_paste: mux::read_config()["ctrl_v_paste"].as_bool().unwrap_or(true),
         cols: COLS as usize,
         rows: ROWS as usize,
     }
@@ -181,6 +184,7 @@ struct Workspace {
     /// changes come from callbacks that do not have one.
     refocus: bool,
     theme: Rc<Theme>,
+    close_keys: keys::CloseTwice,
 }
 
 impl Workspace {
@@ -232,9 +236,19 @@ impl Workspace {
     /// Close = the daemon's soft kill: the tab goes, the shell lives out its
     /// grace window and can be restored. The daemon tells the attached
     /// connection "exit", which ends the stream and drops the tab.
-    fn close_active(&mut self) {
-        if let Some(t) = self.tabs.get(self.active) {
-            let _ = control(Request::Kill { id: t.id });
+    fn close_active(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.tabs.get(self.active).map(|t| t.id) else { return };
+        if self.close_keys.press(id, Instant::now()) {
+            let _ = control(Request::Kill { id });
+        } else {
+            // Show the tab waiting for its second press, and stop showing it
+            // once the window for that has passed.
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(keys::CLOSE_WINDOW).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
         }
     }
 
@@ -248,7 +262,7 @@ impl Workspace {
                 true
             }
             "w" if ctrl && shift => {
-                self.close_active();
+                self.close_active(cx);
                 true
             }
             "tab" if ctrl => {
@@ -287,6 +301,9 @@ impl Render for Workspace {
             (rgb(0x1b1b1b).into(), rgb(0x1b1b1b).into(), alpha(theme.bg, 1.0))
         };
         let count = self.tabs.len();
+        // The tab one Ctrl+Shift+W has armed says so, in words a screen reader
+        // reads too: the second press is what closes it.
+        let armed = self.close_keys.armed(Instant::now());
         let strip = div()
             .id("tabs")
             .role(Role::TabList)
@@ -298,10 +315,15 @@ impl Render for Workspace {
             .text_size(px(12.0))
             .children(self.tabs.iter().enumerate().map(|(i, t)| {
                 let active = i == self.active;
+                let label: SharedString = if armed == Some(t.id) {
+                    format!("{} · Ctrl+Shift+W again to close", t.title).into()
+                } else {
+                    t.title.clone().into()
+                };
                 div()
                     .id(("tab", i))
                     .role(Role::Tab)
-                    .aria_label(t.title.clone())
+                    .aria_label(label.clone())
                     .aria_selected(active)
                     .aria_position_in_set(i + 1)
                     .aria_size_of_set(count)
@@ -315,7 +337,7 @@ impl Render for Workspace {
                     .text_color(if active { alpha(theme.fg, 1.0) } else { alpha(theme.fg, 0.55) })
                     .border_r_1()
                     .border_color(alpha(theme.fg, 0.12))
-                    .child(t.title.clone())
+                    .child(label)
                     .on_click(cx.listener(move |ws, _e, _w, cx| ws.activate(i, cx)))
             }));
         let body = div().flex_1().min_h_0().children(self.tabs.get(self.active).map(|t| t.view.clone()));
@@ -360,7 +382,7 @@ fn main() -> Result<()> {
                     cx.new(|cx| {
                         let theme = Rc::new(theme::from_config(&state_dir()));
                         trace(&format!("theme {}", theme.name));
-                        let mut ws = Workspace { tabs: Vec::new(), active: 0, refocus: true, theme };
+                        let mut ws = Workspace { tabs: Vec::new(), active: 0, refocus: true, theme, close_keys: Default::default() };
                         for id in &ids {
                             if let Err(e) = ws.open_tab(*id, cx) {
                                 trace(&format!("attach {id} failed: {e}"));

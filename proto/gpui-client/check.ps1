@@ -254,6 +254,63 @@ $(Text $s)" }
   elseif ($heard -notmatch [regex]::Escape($intl)) { Fail "the terminal's accessible text lacks what is on screen: '$heard'" }
   elseif ($tabs.Count -lt 1) { Fail "no tab items in the accessibility tree" }
   else { Pass "screen reader: terminal text readable, $($tabs.Count) tab(s): $($tabs -join ', ')" }
+  # 11. Over a full-screen program, plain Ctrl+V is the program's (vim's
+  # visual block, readline's quoted insert) - only Ctrl+Shift+V pastes.
+  # PowerShell stands in for vim: it switches to the alternate screen and
+  # reads a line, so whatever arrives is printed back once it leaves.
+  Set-Clipboard -Value "from-clipboard"
+  Type-Line ('powershell -nop -c "[Console]::Write([char]27+''[?1049h''); $l = [Console]::ReadLine(); [Console]::Write([char]27+''[?1049l''); (''go''+''t['') + $l + '']''"')
+  $s = Wait-Screen { param($s) $s.alternate } 8000
+  if (-not $s.alternate) { Fail "the stand-in full-screen program never switched to the alternate screen" }
+  else {
+    Press 0x56 @(0x11)          # Ctrl+V: the program's, not a paste
+    Start-Sleep -Milliseconds 300
+    Press 0x56 @(0x11, 0x10)    # Ctrl+Shift+V: always a paste
+    Start-Sleep -Milliseconds 300
+    Press 0x0D
+    $s = Wait-Screen { param($s) -not $s.alternate -and ((Text $s) -match 'got\[') } 8000
+    $got = [regex]::Match((Text $s), 'got\[([^\]]*)\]').Groups[1].Value
+    # cmd's console turns the Ctrl+V the program got (^V) into nothing or a
+    # control character; either way the clipboard must arrive exactly once.
+    $times = ([regex]::Matches($got, 'from-clipboard')).Count
+    if ($times -eq 1) { Pass "full-screen program: Ctrl+V left to it, Ctrl+Shift+V pasted once" }
+    else { Fail "full-screen program received '$got' (clipboard $times time(s), wanted once)" }
+  }
+
+  # 12. Closing from the keyboard takes Ctrl+Shift+W twice within 2s; the
+  # first press only marks the tab, and the mark wears off.
+  function Tab-Names {
+    $cond = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ControlTypeProperty), ([System.Windows.Automation.ControlType]::TabItem)
+    # No window is no tabs: closing the last tab closes it, which is a failure
+    # here to report, not a crash of the check.
+    try { @($A::FromHandle($script:hwnd).FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond) | ForEach-Object { $_.Current.Name }) } catch { @() }
+  }
+  function Wait-Tabs([scriptblock] $ok, [int] $ms = 3000) {
+    $t = [Diagnostics.Stopwatch]::StartNew()
+    do { $names = Tab-Names; if (& $ok $names) { return ,$names }; Start-Sleep -Milliseconds 100 } while ($t.ElapsedMilliseconds -lt $ms)
+    return ,$names
+  }
+  Press 0x54 @(0x11, 0x10)    # Ctrl+Shift+T
+  $names = Wait-Tabs { param($n) $n.Count -eq 2 } 8000
+  if ($names.Count -ne 2) { Fail "Ctrl+Shift+T: wanted 2 tabs, have $($names.Count)" }
+  else {
+    Press 0x57 @(0x11, 0x10)  # Ctrl+Shift+W, once
+    $names = Wait-Tabs { param($n) @($n | Where-Object { $_ -match 'again to close' }).Count -eq 1 }
+    $marked = @($names | Where-Object { $_ -match 'again to close' }).Count -eq 1
+    Start-Sleep -Milliseconds 2300
+    $names = Tab-Names
+    $cleared = $names.Count -eq 2 -and @($names | Where-Object { $_ -match 'again to close' }).Count -eq 0
+    Press 0x57 @(0x11, 0x10)  # once more: arms again, does not close
+    Start-Sleep -Milliseconds 400
+    $stillTwo = (Tab-Names).Count -eq 2
+    Press 0x57 @(0x11, 0x10)  # the second press inside the window
+    $names = Wait-Tabs { param($n) $n.Count -eq 1 }
+    if (-not $marked) { Fail "one Ctrl+Shift+W did not mark the tab: $($names -join ', ')" }
+    elseif (-not $cleared) { Fail "the mark did not wear off, or the tab closed: $((Tab-Names) -join ', ')" }
+    elseif (-not $stillTwo) { Fail "a press after the window ran out closed the tab" }
+    elseif ($names.Count -ne 1) { Fail "two presses did not close the tab: $($names -join ', ')" }
+    else { Pass "Ctrl+Shift+W: one press marks the tab and wears off, two close it" }
+  }
 } finally {
   foreach ($id in $started) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
   if ($null -ne $savedClip) { Set-Clipboard -Value $savedClip }

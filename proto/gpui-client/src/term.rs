@@ -13,6 +13,7 @@
 //! row is a handful of shaping calls rather than one per character and the
 //! grid cannot drift. Backgrounds, selection and cursor are quads.
 
+use crate::keys;
 use crate::vendor::colors::ColorPalette;
 use crate::vendor::input::keystroke_to_bytes;
 use alacritty_terminal::event::{Event as AlacEvent, EventListener};
@@ -93,6 +94,7 @@ pub struct TermView {
     palette: ColorPalette,
     /// Leave the default background unpainted, for art behind the window.
     transparent: bool,
+    ctrl_v_paste: bool,
     font: Font,
     font_size: Pixels,
     line_mult: f32,
@@ -117,6 +119,9 @@ pub struct Style {
     /// Leave cells with the default background unpainted, so whatever is
     /// behind the view (a theme's art) shows through them.
     pub transparent: bool,
+    /// The `ctrl_v_paste` setting: plain Ctrl+V pastes (outside full-screen
+    /// programs). Ctrl+Shift+V always does.
+    pub ctrl_v_paste: bool,
     pub cols: usize,
     pub rows: usize,
 }
@@ -165,6 +170,7 @@ impl TermView {
             focus: cx.focus_handle(),
             palette: style.palette,
             transparent: style.transparent,
+            ctrl_v_paste: style.ctrl_v_paste,
             font: Font {
                 family: style.font_family,
                 features: FontFeatures::default(),
@@ -222,32 +228,27 @@ impl TermView {
         let k = &e.keystroke;
         let m = k.modifiers;
         let has_selection = self.term.lock().selection.as_ref().is_some_and(|s| !s.is_empty());
-        match k.key.as_str() {
-            // Windows Terminal's rules: Ctrl+C copies when something is
-            // selected and is ^C otherwise; Ctrl+Shift+C always copies.
-            "c" if m.control && (m.shift || has_selection) => {
-                self.copy(cx);
-                cx.stop_propagation();
-                return;
-            }
-            "v" if m.control => {
-                self.paste(cx);
-                cx.stop_propagation();
-                return;
-            }
-            "pageup" if m.shift => {
-                self.term.lock().scroll_display(Scroll::PageUp);
+        let press = keys::Press { key: k.key.as_str(), ctrl: m.control, shift: m.shift, alt: m.alt, held: e.is_held };
+        let ctx = keys::Context {
+            alternate: self.mode().contains(TermMode::ALT_SCREEN),
+            ctrl_v_paste: self.ctrl_v_paste,
+            selection: has_selection,
+        };
+        let action = keys::route(press, ctx);
+        match action {
+            keys::Action::Copy => self.copy(cx),
+            keys::Action::Paste => self.paste(cx),
+            keys::Action::ScrollUp | keys::Action::ScrollDown => {
+                let dir = if action == keys::Action::ScrollUp { Scroll::PageUp } else { Scroll::PageDown };
+                self.term.lock().scroll_display(dir);
                 cx.notify();
-                cx.stop_propagation();
-                return;
             }
-            "pagedown" if m.shift => {
-                self.term.lock().scroll_display(Scroll::PageDown);
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
-            _ => {}
+            keys::Action::Swallow => {}
+            keys::Action::Pass => {}
+        }
+        if action != keys::Action::Pass {
+            cx.stop_propagation();
+            return;
         }
         // Plain characters come in as text (EntityInputHandler below), the
         // way Windows delivers them after translation - which is what makes
@@ -621,6 +622,7 @@ fn dump_screen(
         "cols": term.columns(),
         "rows": term.screen_lines(),
         "selection": term.selection_to_string(),
+        "alternate": term.mode().contains(TermMode::ALT_SCREEN),
         "origin_x": f32::from(origin.x) * scale,
         "origin_y": f32::from(origin.y) * scale,
         "cell_w": f32::from(cell_w) * scale,
