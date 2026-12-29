@@ -370,7 +370,7 @@ $(Text $s)" }
     }
   }  # 15. Prompt to prompt (Ctrl+Shift+Up/Down) and back through failures
   # (Ctrl+Shift+E), from the shell's command marks - in PowerShell, since
-  # cmd sends none. 13,000 lines between the two failures push the history
+  # cmd's marks carry no exit code, so it has no failures to walk. 13,000 lines between the two failures push the history
   # past what it keeps, so the first failure is trimmed away and every row
   # number has to have survived the trimming for the jumps to land.
   # The dump file is per process; this window takes it over.

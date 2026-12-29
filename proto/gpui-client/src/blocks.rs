@@ -1,6 +1,6 @@
 //! Command blocks: which rows belong to which command, and how it went. Fed
 //! by the OSC 133 marks the daemon's shell hooks emit (PowerShell and bash;
-//! cmd sends none). A port of the app's src/blocks.ts and its cases in
+//! cmd's prompt sends them too, with a bare D: it cannot say the exit code). A port of the app's src/blocks.ts and its cases in
 //! tests/blocks.mjs.
 //!
 //! Rows are absolute: counted from the first line the terminal ever had, so
