@@ -101,6 +101,8 @@ $dump = Join-Path $Scratch "screen.json"
 $env:GTPROTO_DUMP = $dump
 # A clicked link is logged, never opened: no check puts a browser on the desktop.
 $env:GTPROTO_NO_OPEN = "1"
+# Likewise a toast: logged, never shown.
+$env:GTPROTO_NO_TOAST = "1"
 # Each mouse move's finding, logged: #19 reads hover from there (see there).
 $env:GTPROTO_TRACE_MOVES = "1"
 
@@ -536,7 +538,7 @@ $(Text $s)" }
     $moved = @($want[1..($want.Count - 1)]) + $want[0]
     $deadline = (Get-Date).AddSeconds(3)
     do { Start-Sleep -Milliseconds 100; $saved = @((Get-Content $orderFile -Raw | ConvertFrom-Json).order) } until (($saved -join ',') -eq ($moved -join ',') -or (Get-Date) -gt $deadline)
-    $said = Get-Content $trace | Where-Object { $_ -match 'tabs: moved' } | Select-Object -Last 1
+    $said = [string](Get-Content $trace | Where-Object { $_ -match 'tabs: moved' } | Select-Object -Last 1)
     if (($saved -join ',') -ne ($moved -join ',')) { Fail "tab drag: order is [$($saved -join ',')], wanted [$($moved -join ',')]. trace: $said" }
     elseif ($said -notmatch [regex]::Escape("now [$($moved -join ', ')]")) { Fail "tab drag: the window's tabs are not in the saved order: $said" }
     else { Pass "tab drag: the first tab, dropped on the last one's right half, went after it, and the order was saved" }
@@ -558,9 +560,9 @@ $(Text $s)" }
     $on = CellXY $s 12 $row; $off = CellXY $s 1 $row; $end = CellXY $s ($url.Length + 3) $row
     $found = { param($xy) $line = Get-Content $trace | Where-Object { $_ -match "move $($xy[0]),$($xy[1]) link (\S+)" } | Select-Object -Last 1; if ($line -and $line -match 'link (\S+)$') { $Matches[1] } }
     [void][Chk.W]::PostMessage($script:hwnd, 0x200, [IntPtr]0, (LParam $on[0] $on[1]))
-    $deadline = (Get-Date).AddSeconds(2); do { Start-Sleep -Milliseconds 100; $hovered = & $found $on } until ($hovered -or (Get-Date) -gt $deadline)
+    $deadline = (Get-Date).AddSeconds(2); do { Start-Sleep -Milliseconds 100; $hovered = [string](& $found $on) } until ($hovered -or (Get-Date) -gt $deadline)
     [void][Chk.W]::PostMessage($script:hwnd, 0x200, [IntPtr]0, (LParam $off[0] $off[1]))
-    $deadline = (Get-Date).AddSeconds(2); do { Start-Sleep -Milliseconds 100; $beside = & $found $off } until ($beside -or (Get-Date) -gt $deadline)
+    $deadline = (Get-Date).AddSeconds(2); do { Start-Sleep -Milliseconds 100; $beside = [string](& $found $off) } until ($beside -or (Get-Date) -gt $deadline)
     [void][Chk.W]::PostMessage($script:hwnd, 0x201, [IntPtr]1, (LParam $on[0] $on[1]))
     Start-Sleep -Milliseconds 60
     [void][Chk.W]::PostMessage($script:hwnd, 0x202, [IntPtr]0, (LParam $on[0] $on[1]))
@@ -598,19 +600,42 @@ $(Text $s)" }
   else {
     $on = CellXY $s 14 $row; $off = CellXY $s 34 $row
     [void][Chk.W]::PostMessage($script:hwnd, 0x200, [IntPtr]0, (LParam $on[0] $on[1]))
-    $deadline = (Get-Date).AddSeconds(2); do { Start-Sleep -Milliseconds 100; $hovered = & $found $on } until ($hovered -or (Get-Date) -gt $deadline)
+    $deadline = (Get-Date).AddSeconds(2); do { Start-Sleep -Milliseconds 100; $hovered = [string](& $found $on) } until ($hovered -or (Get-Date) -gt $deadline)
     [void][Chk.W]::PostMessage($script:hwnd, 0x200, [IntPtr]0, (LParam $off[0] $off[1]))
-    $deadline = (Get-Date).AddSeconds(2); do { Start-Sleep -Milliseconds 100; $missing = & $found $off } until ($missing -or (Get-Date) -gt $deadline)
+    $deadline = (Get-Date).AddSeconds(2); do { Start-Sleep -Milliseconds 100; $missing = [string](& $found $off) } until ($missing -or (Get-Date) -gt $deadline)
     Start-Sleep -Milliseconds 600
     [void][Chk.W]::PostMessage($script:hwnd, 0x201, [IntPtr]1, (LParam $on[0] $on[1]))
     Start-Sleep -Milliseconds 60
     [void][Chk.W]::PostMessage($script:hwnd, 0x202, [IntPtr]0, (LParam $on[0] $on[1]))
-    $deadline = (Get-Date).AddSeconds(2); do { Start-Sleep -Milliseconds 100; $ran = Get-Content $trace | Where-Object { $_ -match 'file: open' } | Select-Object -Last 1 } until ($ran -or (Get-Date) -gt $deadline)
+    $deadline = (Get-Date).AddSeconds(2); do { Start-Sleep -Milliseconds 100; $ran = [string](Get-Content $trace | Where-Object { $_ -match 'file: open' } | Select-Object -Last 1) } until ($ran -or (Get-Date) -gt $deadline)
     if ($hovered -ne $full) { Fail "file links: hovering src/demo.ts found '$hovered', wanted $full. $(Get-Content $trace | Where-Object { $_ -match 'cwd:' } | Select-Object -Last 1)" }
     elseif ($missing -ne 'none') { Fail "file links: a file that is not there was offered: '$missing'" }
     elseif ($ran -notmatch [regex]::Escape("code [`"-g`", `"$($full.Replace('\','\\')):7:3`"]")) { Fail "file links: the click ran '$ran', wanted code -g $($full):7:3" }
     else { Pass "file links: a path that is there opens at its line in the editor, one that is not is plain text" }
   }
+
+  # 21. Notifications and the bell, in a new tab (a tab reads the settings
+  # when it starts). notify_when_focused is on, so whether this window
+  # happens to be in front does not decide it; the wait is the 5 s floor.
+  # A 6 s command is said, a quick one is not; a BEL flashes, then stops.
+  Set-Content (Join-Path $state "config.json") '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0,"notify_done":true,"notify_after_seconds":5,"notify_when_focused":true,"bell":"visual"}'
+  Press 0x54 @(0x11, 0x10)    # Ctrl+Shift+T
+  $s = Wait-Screen { param($s) (Text $s) -match '[A-Z]:\\[^>]*>\s*$' } 15000
+  Type-Line "ping -n 7 127.0.0.1 >nul"
+  $sent = $null; $deadline = (Get-Date).AddSeconds(15)
+  do { Start-Sleep -Milliseconds 200; $sent = [string](Get-Content $trace | Where-Object { $_ -match 'notify: sent' } | Select-Object -Last 1) } until ($sent -or (Get-Date) -gt $deadline)
+  Type-Line "echo quick"
+  $skip = $null; $deadline = (Get-Date).AddSeconds(5)
+  do { Start-Sleep -Milliseconds 200; $skip = [string](Get-Content $trace | Where-Object { $_ -match 'notify: skip' } | Select-Object -Last 1) } until ($skip -or (Get-Date) -gt $deadline)
+  Type-Line "powershell -NoProfile -Command [char]7"
+  $s = Wait-Screen { param($s) $s.belled -eq $true } 10000; $flashed = $s.belled -eq $true
+  $s = Wait-Screen { param($s) $s.belled -eq $false } 2000; $stopped = $s.belled -eq $false
+  Set-Content (Join-Path $state "config.json") '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0}'
+  if ($sent -notmatch [regex]::Escape('notify: sent Command finished / ping -n 7 127.0.0.1 >nul — 6s')) { Fail "notify: a 6 s command gave '$sent'" }
+  elseif (-not $skip -or $skip -notmatch 'ran \d{1,4}ms') { Fail "notify: a quick command was not skipped: '$skip'" }
+  elseif (-not $flashed) { Fail "bell: a BEL did not flash the terminal. $(Get-Content $trace | Where-Object { $_ -match 'bell' } | Select-Object -Last 1)" }
+  elseif (-not $stopped) { Fail "bell: the flash did not stop" }
+  else { Pass "notify and bell: a long command is said with its time, a quick one is not, a BEL flashes and stops" }
 } finally {
   foreach ($id in $started) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
   if ($null -ne $savedClip) { Set-Clipboard -Value $savedClip }

@@ -28,6 +28,7 @@ mod filelinks;
 mod find;
 mod keys;
 mod links;
+mod notify;
 mod restore;
 mod tabs;
 mod term;
@@ -167,6 +168,8 @@ fn term_style(theme: &Theme) -> term::Style {
         clickable_links: mux::read_config()["clickable_links"].as_bool().unwrap_or(true),
         file_links: mux::read_config()["file_links"].as_bool().unwrap_or(true),
         editor_command: mux::read_config()["editor_command"].as_str().unwrap_or_default().to_string(),
+        notify: notify::Settings::from_config(&mux::read_config()),
+        visual_bell: mux::read_config()["bell"].as_str() == Some("visual"),
         cols: COLS as usize,
         rows: ROWS as usize,
     }

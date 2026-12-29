@@ -16,6 +16,7 @@
 use crate::blocks;
 use crate::find;
 use crate::links;
+use crate::notify;
 use crate::keys;
 use crate::vendor::colors::ColorPalette;
 use crate::vendor::input::keystroke_to_bytes;
@@ -131,6 +132,18 @@ pub struct TermView {
     /// Whether a path is a file, as asked while hovering: the pointer
     /// crossing a row asks again on every move otherwise.
     exists: std::collections::HashMap<String, bool>,
+    /// What has been typed since the last Enter, and the command that
+    /// Enter sent with when: a command's run is timed from its Enter, not
+    /// from the prompt, which would count the minutes spent typing it.
+    typed: String,
+    running: Option<(String, std::time::Instant)>,
+    notify: notify::Settings,
+    /// The `bell` setting is "visual": a BEL flashes the terminal.
+    visual_bell: bool,
+    belled_until: Option<std::time::Instant>,
+    /// The window's handle, from its first paint: a finish asks Windows
+    /// whether it is on screen and in front.
+    hwnd: isize,
     /// The link under the pointer, underlined, and opened by a click.
     hover_link: Option<links::Link>,
     /// Of the last press: only a single click opens a link, so a double
@@ -160,6 +173,9 @@ pub struct Style {
     /// The `file_links` setting, and `editor_command` (empty: VS Code).
     pub file_links: bool,
     pub editor_command: String,
+    /// notify_done and friends, and the `bell` setting.
+    pub notify: notify::Settings,
+    pub visual_bell: bool,
     pub cols: usize,
     pub rows: usize,
 }
@@ -216,6 +232,12 @@ impl TermView {
             editor_command: style.editor_command,
             cwd: String::new(),
             cwd_tail: Vec::new(),
+            typed: String::new(),
+            running: None,
+            notify: style.notify,
+            visual_bell: style.visual_bell,
+            belled_until: None,
+            hwnd: 0,
             exists: Default::default(),
             hover_link: None,
             clicks: 0,
@@ -275,6 +297,12 @@ impl TermView {
                     let row = cursor_row(&t, self.dropped);
                     self.blocks.feed(&mark.payload, row);
                 }
+                if mark.payload.starts_with('D') {
+                    if let Some((command, at)) = self.running.take() {
+                        let exit = mark.payload.strip_prefix("D;").and_then(|c| c.split(';').next()?.parse().ok());
+                        finished(&self.notify, self.hwnd, &command, at.elapsed().as_millis() as u64, exit);
+                    }
+                }
             }
             advance(&mut self.parser, &mut t, &bytes[at..], &mut self.dropped);
             self.blocks.forget_before(self.dropped);
@@ -299,6 +327,22 @@ impl TermView {
         while let Ok(ev) = self.ui_rx.try_recv() {
             match ev {
                 AlacEvent::Title(t) => cx.emit(TermEvent::Title(t)),
+                AlacEvent::Bell if self.visual_bell => {
+                    // A flash, not a sound: restarted by a bell during one.
+                    let until = std::time::Instant::now() + BELL_FLASH;
+                    self.belled_until = Some(until);
+                    crate::trace("bell: flash");
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(BELL_FLASH).await;
+                        let _ = this.update(cx, |v, cx| {
+                            if v.belled_until == Some(until) {
+                                v.belled_until = None;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
                 AlacEvent::ResetTitle => cx.emit(TermEvent::Title(String::new())),
                 _ => {}
             }
@@ -307,6 +351,20 @@ impl TermView {
     }
 
     fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        // Only what a person typed: a key sent as an escape sequence, or a
+        // bracketed paste, is not part of a command line here, as in the app.
+        if !text.starts_with('\x1b') {
+            for ch in text.chars() {
+                match ch {
+                    '\r' | '\n' => self.running = Some((std::mem::take(&mut self.typed), std::time::Instant::now())),
+                    '\x7f' | '\x08' => {
+                        self.typed.pop();
+                    }
+                    c if !c.is_control() => self.typed.push(c),
+                    _ => {}
+                }
+            }
+        }
         {
             let mut t = self.term.lock();
             t.scroll_display(Scroll::Bottom);
@@ -883,6 +941,7 @@ fn dump_screen(
     scale: f32,
     find: Option<serde_json::Value>,
     link: Option<&str>,
+    belled: bool,
 ) {
     static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     let Some(path) = PATH.get_or_init(|| std::env::var_os("GTPROTO_DUMP").map(Into::into)) else { return };
@@ -918,6 +977,7 @@ fn dump_screen(
         "cell_h": f32::from(cell_h) * scale,
         "find": find,
         "link": link,
+        "belled": belled,
     });
     // Whole-file replace, so a reader never sees half of one.
     let tmp = path.with_extension("tmp");
@@ -952,6 +1012,13 @@ impl Render for TermView {
         let entity = cx.entity();
         let focus = self.focus.clone();
         let marked = self.marked.clone();
+        if self.hwnd == 0 {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) {
+                self.hwnd = h.hwnd.get();
+            }
+        }
+        let belled = self.belled_until.is_some();
         let finding = self.find.clone();
         let link = self.hover_link.clone();
         let pointer = link.is_some();
@@ -1002,7 +1069,7 @@ impl Render for TermView {
                         // Text input (typed characters, IME, emoji panel) goes to
                         // this view while it has focus.
                         window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
-                        paint_grid(bounds, &term.lock(), &palette, transparent, &font, font_size, cell_w, cell_h, focused, finding.as_ref(), link.as_ref(), window, cx);
+                        paint_grid(bounds, &term.lock(), &palette, transparent, &font, font_size, cell_w, cell_h, focused, finding.as_ref(), link.as_ref(), belled, window, cx);
                         if let Some(m) = marked.as_deref() {
                             paint_marked(m, &term.lock(), bounds, &palette, &font, font_size, cell_w, cell_h, window, cx);
                         }
@@ -1028,6 +1095,31 @@ fn open_link(url: &str, cx: &mut Context<TermView>) {
     }
     crate::trace(&format!("link: open {url}"));
     cx.open_url(url);
+}
+
+/// How long the visual bell flashes: the app's 400 ms.
+const BELL_FLASH: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// A command came back: say so if it is worth it (notify.rs), asking
+/// Windows whether the window is on screen and the one in front.
+fn finished(settings: &notify::Settings, hwnd: isize, command: &str, ran_ms: u64, exit: Option<i32>) {
+    if !settings.enabled {
+        return;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetForegroundWindow() -> isize;
+        fn IsWindowVisible(h: isize) -> i32;
+    }
+    let (visible, focused) = if hwnd == 0 { (true, true) } else { unsafe { (IsWindowVisible(hwnd) != 0, GetForegroundWindow() == hwnd) } };
+    let f = notify::Finished { ran_ms, exit, visible, focused };
+    if notify::should_notify(settings, &f) {
+        notify::send(&notify::title(&f), &notify::body(command, ran_ms));
+    } else {
+        // Why not, in the log: a toast that does not come is otherwise
+        // indistinguishable from one never considered.
+        crate::trace(&format!("notify: skip, ran {ran_ms}ms, visible {visible}, focused {focused}"));
+    }
 }
 
 /// Open a file at a line in the editor: the program run directly, with no
@@ -1100,6 +1192,7 @@ fn paint_grid(
     focused: bool,
     finding: Option<&find::Find>,
     link: Option<&links::Link>,
+    belled: bool,
     window: &mut Window,
     cx: &mut gpui::App,
 ) {
@@ -1227,7 +1320,7 @@ fn paint_grid(
                 "current": current,
             })
         });
-        dump_screen(&runs, term, origin, cell_w, cell_h, window.scale_factor(), find_dump, link.map(|l| l.url.as_str()));
+        dump_screen(&runs, term, origin, cell_w, cell_h, window.scale_factor(), find_dump, link.map(|l| l.url.as_str()), belled);
     }
 
     for (row, col, width, color) in bgs {
@@ -1247,6 +1340,11 @@ fn paint_grid(
         if current {
             window.paint_quad(outline(b, Hsla::from(rgba(0xff9800ff)), BorderStyle::default()));
         }
+    }
+    // The visual bell: the whole terminal washed in its foreground colour
+    // for a moment, as the app's .belled pane flashes.
+    if belled {
+        window.paint_quad(fill(bounds, Hsla { a: 0.18, ..default_fg }));
     }
     // The hovered link, underlined across every row it covers.
     if let Some(l) = link {
