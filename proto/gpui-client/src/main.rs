@@ -28,6 +28,7 @@ mod theme;
 mod vendor;
 
 use anyhow::{anyhow, Context as _, Result};
+use gterminal_core::mux::{self, Request};
 use gpui::{
     div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, App, Context, Entity, Hsla, KeyDownEvent,
     ObjectFit, Role, SharedString, Subscription, Window, WindowOptions,
@@ -49,7 +50,7 @@ static T0: OnceLock<Instant> = OnceLock::new();
 
 /// Timestamps relative to process start, appended to the file GTPROTO_TRACE
 /// names. A file, because a windows-subsystem exe has no stderr.
-fn trace(what: &str) {
+pub(crate) fn trace(what: &str) {
     if let Some(path) = std::env::var_os("GTPROTO_TRACE") {
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let ms = T0.get().map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
@@ -60,40 +61,26 @@ fn trace(what: &str) {
 
 // ── the daemon ──────────────────────────────────────────────────────────
 
+// The daemon's own client code (src-tauri/core), so this finds the same
+// daemon the app does: the state folder for a Store install (where Windows
+// redirects LOCALAPPDATA) and for the build's channel, the port and token
+// files, the request format. Not client::ensure or client::control: those
+// start a missing daemon by running *this* executable with --daemon, which
+// only the app can do.
 fn state_dir() -> PathBuf {
-    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("GTerminal")
+    mux::state_dir()
 }
 
 fn connect() -> Result<TcpStream> {
-    let dir = state_dir();
-    let port: u16 = std::fs::read_to_string(dir.join("daemon.port"))
-        .context("no daemon.port: start the daemon first")?
-        .trim()
-        .parse()?;
-    let token = std::fs::read_to_string(dir.join("daemon.token")).unwrap_or_default();
-    let mut s = TcpStream::connect(("127.0.0.1", port))?;
-    s.set_nodelay(true).ok();
-    // A line that is only a token is a greeting, not a request.
-    writeln!(s, "{}", json!({ "token": token.trim() }))?;
-    Ok(s)
+    mux::client::connect().context("no daemon running: start the app or `gterminal --daemon` first")
 }
 
 /// One request, one reply, on its own connection.
-fn control(req: Value) -> Result<Value> {
-    let mut s = connect()?;
-    writeln!(s, "{req}")?;
-    let mut line = String::new();
-    BufReader::new(s).read_line(&mut line)?;
-    let v: Value = serde_json::from_str(line.trim())?;
-    if v["ok"] == json!(false) {
-        return Err(anyhow!("daemon: {}", v["error"]));
-    }
-    Ok(v)
+fn control(req: Request) -> Result<Value> {
+    mux::client::request(connect()?, &req).map_err(|e| anyhow!("daemon: {e}"))
 }
-
 fn create_session() -> Result<u32> {
-    let made = control(json!({ "cmd": "create", "cols": COLS, "rows": ROWS }))?;
+    let made = control(Request::Create { cols: COLS, rows: ROWS, shell: None, cwd: None, command: None })?;
     made["id"].as_u64().map(|i| i as u32).ok_or(anyhow!("create gave no id"))
 }
 
@@ -110,7 +97,7 @@ fn startup_sessions() -> Result<Vec<u32>> {
     if !named.is_empty() {
         return Ok(named);
     }
-    let list = control(json!({ "cmd": "list" }))?;
+    let list = control(Request::List)?;
     let mut free: Vec<u32> = list["sessions"]
         .as_array()
         .into_iter()
@@ -130,7 +117,8 @@ fn startup_sessions() -> Result<Vec<u32>> {
 /// closed, or taken by another window).
 fn attach(id: u32) -> Result<(Arc<Mutex<TcpStream>>, flume::Receiver<Vec<u8>>)> {
     let mut conn = connect()?;
-    writeln!(conn, "{}", json!({ "cmd": "attach", "id": id }))?;
+    // The token rides on the first line, as the daemon requires.
+    writeln!(conn, "{}", mux::with_token(&Request::Attach { id }))?;
     let reader_conn = conn.try_clone()?;
     let (tx, rx) = flume::unbounded::<Vec<u8>>();
     std::thread::spawn(move || {
@@ -246,7 +234,7 @@ impl Workspace {
     /// connection "exit", which ends the stream and drops the tab.
     fn close_active(&mut self) {
         if let Some(t) = self.tabs.get(self.active) {
-            let _ = control(json!({ "cmd": "kill", "id": t.id }));
+            let _ = control(Request::Kill { id: t.id });
         }
     }
 

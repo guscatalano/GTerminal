@@ -10,6 +10,8 @@ description = "Throwaway: a GPUI window attached to the GTerminal daemon, to mea
 [workspace]
 
 [dependencies]
+# The daemon's own client code, shared with the app (src-tauri/core).
+gterminal-core = { path = "../../src-tauri/core" }
 gpui = "0.3.0"
 # Since 0.3 the platform backend (Windows: DirectX 11) is its own crate.
 gpui_platform = "0.3.0"

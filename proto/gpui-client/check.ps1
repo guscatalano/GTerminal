@@ -111,8 +111,12 @@ function Text($s) { ($s.lines -join "`n") }
 function Type-Line([string] $text) { [Chk.W]::Text($script:hwnd, $text); Press 0x0D }
 function Press([uint32] $vk, [uint32[]] $mods = @()) { [Chk.W]::Chord($script:hwnd, $vk, $mods) }
 function LParam([int] $x, [int] $y) { [IntPtr](($y -shl 16) -bor ($x -band 0xFFFF)) }
-function CellXY($s, [int] $col, [int] $row) {
-  @([int]($s.origin_x + ($col + 0.5) * $s.cell_w), [int]($s.origin_y + ($row + 0.5) * $s.cell_h))
+# A point inside a cell, `` of the way across it. A selection takes a cell
+# once the pointer is past its middle (as Windows Terminal does), so aiming
+# at the exact middle is a coin toss decided by pixel rounding: it happened
+# to land past it at 200% scaling and short of it at 100%.
+function CellXY($s, [int] $col, [int] $row, [double] $at = 0.5) {
+  @([int]($s.origin_x + ($col + $at) * $s.cell_w), [int]($s.origin_y + ($row + 0.5) * $s.cell_h))
 }
 function Wheel([int] $notches) {
   $s = Screen; $xy = CellXY $s 5 5
@@ -176,7 +180,7 @@ try {
   # 5. Selection by drag, copied with Ctrl+Shift+C.
   $row = [array]::IndexOf([string[]]$s.lines, ($s.lines | Where-Object { $_ -match '^row-\d+$' } | Select-Object -First 1))
   $want = $s.lines[$row]
-  $a = CellXY $s 0 $row; $b = CellXY $s ($want.Length - 1) $row
+  $a = CellXY $s 0 $row 0.25; $b = CellXY $s ($want.Length - 1) $row 0.75
   [void][Chk.W]::PostMessage($script:hwnd, 0x201, [IntPtr]1, (LParam $a[0] $a[1]))
   Start-Sleep -Milliseconds 80
   [void][Chk.W]::PostMessage($script:hwnd, 0x200, [IntPtr]1, (LParam $b[0] $b[1]))

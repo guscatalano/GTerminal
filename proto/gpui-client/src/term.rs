@@ -279,7 +279,28 @@ impl TermView {
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else { return };
+        // Only one program can have the clipboard open at a time, and anything
+        // watching it (a clipboard manager; the app's own clipboard history)
+        // opens it for a moment after every change. A paste that loses that
+        // race reads "no text", and the paste silently did nothing - one in
+        // three checks here. So retry for a moment, as Windows apps do; the
+        // first try is the only one when nothing else holds it.
+        let mut text = None;
+        for attempt in 0..10 {
+            text = cx.read_from_clipboard().and_then(|c| c.text());
+            if text.is_some() {
+                if attempt > 0 {
+                    crate::trace(&format!("paste: clipboard read on attempt {}", attempt + 1));
+                }
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let Some(text) = text else {
+            crate::trace("paste: the clipboard had no text");
+            return;
+        };
+        crate::trace(&format!("paste: {} chars", text.chars().count()));
         // A paste is not typing: line ends become CR, and a shell that asked
         // for bracketed paste gets it, so a multi-line paste is not run line
         // by line as it lands.
