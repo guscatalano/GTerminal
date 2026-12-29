@@ -17,6 +17,7 @@ Add-Type -Namespace Chk -Name W -MemberDefinition @'
 // PostMessageW: the default (ANSI) PostMessage pushes WM_CHAR through the
 // ANSI code page, which cut every character above U+00FF to its low byte.
 [DllImport("user32.dll", EntryPoint = "PostMessageW")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+[DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW")] static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
 [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int hh, uint f);
 [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
 [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
@@ -78,7 +79,14 @@ public static void Chord(IntPtr h, uint vk, uint[] mods) {
     uint ext = extended ? 0x01000000u : 0u;
     PostMessage(h, down, new IntPtr(vk), new IntPtr(unchecked((int)(1 | (scan << 16) | ctx | ext))));
     PostMessage(h, up, new IntPtr(vk), new IntPtr(unchecked((int)(1 | (scan << 16) | ctx | ext | 0xC0000000u))));
-    System.Threading.Thread.Sleep(20);
+    // The modifiers are only held while the keyboard state says so, and the
+    // window reads that state when it gets to the key, not when it was
+    // posted. Right after a start it is busy for longer than a fixed 20 ms,
+    // and a Ctrl+4 arrived as a plain 4 and was typed into the shell. So
+    // wait until it is taking messages again (a sent message is answered
+    // when it next pumps), and give the posted ones a moment after that.
+    IntPtr res; SendMessageTimeout(h, 0, IntPtr.Zero, IntPtr.Zero, 0x0002, 3000, out res);
+    System.Threading.Thread.Sleep(40);
     foreach (var m in mods) PostMessage(h, m == 0x12u ? up : 0x0101u, new IntPtr(m), new IntPtr(unchecked((int)(1 | (MapVirtualKey(m, 0) << 16) | 0xC0000000u))));
     SetKeyboardState(saved);
   } finally { AttachThreadInput(me, target, false); }
