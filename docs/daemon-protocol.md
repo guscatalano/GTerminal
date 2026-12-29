@@ -76,7 +76,21 @@ means "assume nothing".
   running. An observer is fed the pty directly and sees the repaints
   too.
 
-A daemon too old for either answers `{"ok":false,"error":"bad request"}`
+- **`report`** and **`seen`** — what a coding agent in a session says it
+  is doing, and a window saying the person has looked
+  (docs/agent-status.md). `report` carries the session id, the agent's
+  name, a state (`working`, `blocked`, `done`, `idle`, `unknown`, or
+  `none` to clear it), and optionally a conversation id, a message and
+  the reporter's pid. From the pid the daemon finds the agent's process -
+  the reporter's ancestor whose parent is the session's shell - and
+  clears the state when it ends, so an agent killed mid-turn does not
+  stay "working". `seen` turns `done` into `idle` and nothing else. The
+  state appears as `agent` on the session in `list`, and only there: the
+  daemon does not interpret it. Every shell is started with
+  `GTERMINAL_SESSION` set to its session id, which is how a reporter
+  inside it knows where to send.
+
+A daemon too old for any of these answers `{"ok":false,"error":"bad request"}`
 and keeps the connection, which is the behaviour this whole document is
 about. The caller reports that rather than swallowing it.
 
@@ -196,6 +210,20 @@ Daemon, `observe` (`tests/lifecycle.ps1`):
     stopped being scrollback.
 20. Watching a session that does not exist is refused.
 
+Daemon, `report` and `seen` (`tests/lifecycle.ps1`; the rules themselves
+are unit tests in `src-tauri/core/src/agent.rs`):
+
+21. `list` advertises both in its `can` array.
+22. A shell sees its own session id in `GTERMINAL_SESSION`.
+23. A report appears as the session's `agent` in `list`.
+24. Seeing a blocked agent leaves it blocked; a later report without a
+    conversation id keeps the one already known.
+25. `done` becomes `idle` once seen.
+26. `none` clears it.
+27. An unknown state, or a session that does not exist, is refused.
+28. The watched process is the shell's child on the way up from the
+    reporter, not the reporter.
+29. When that process ends, with no report saying so, the state clears.
 Frontend (`tests/daemon.mjs`), against `src/daemon.ts`:
 
 5. A missing `protocol` means stale — that is what an old daemon looks

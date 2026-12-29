@@ -1639,6 +1639,80 @@ if ($replay -like "*SURVIVED-THE-CRASH-1357*") { Pass "and a new window attaches
 else { Fail "crash" "a new window attached but the replay did not carry the old output" }
 $nextWin.Client.Close()
 
+# ── agent status: the session variable, report and seen, and the agent's end ──
+# docs/agent-status.md. Every shell knows its session from GTERMINAL_SESSION;
+# an agent's hooks report through `report`; a window's `seen` turns done
+# into idle; and an agent that ends without a word is not left "working".
+function Wait-For { param([scriptblock]$ok, [int]$ms = 5000)
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  do { if (& $ok) { return $true }; Start-Sleep -Milliseconds 200 } while ($sw.ElapsedMilliseconds -lt $ms)
+  $false
+}
+$agPort = Start-Daemon
+$list0 = Request2 $agPort '{"cmd":"list"}'
+if ((@($list0.can) -contains "report") -and (@($list0.can) -contains "seen")) { Pass "agent: report and seen are advertised" }
+else { Fail "agent-can" "can = $($list0.can -join ',')" }
+$agId = (Request2 $agPort '{"cmd":"create","cols":100,"rows":30,"shell":"cmd"}').id
+$ag = New-Conn $agPort
+$ag.Writer.WriteLine("{""cmd"":""attach"",""id"":$agId}")
+$null = Read-Line2 $ag
+$ag.Writer.WriteLine('{"cmd":"write","data":"\u001b[1;1R"}')
+Start-Sleep -Seconds 2
+$ag.Writer.WriteLine('{"cmd":"write","data":"echo GTS=[%GTERMINAL_SESSION%]\r"}')
+$seenVar = Wait-For { (Request2 $agPort ('{"cmd":"peek","id":' + $agId + '}')).data -like "*GTS=``[$agId``]*" } 8000
+if ($seenVar) { Pass "agent: the shell knows its session (GTERMINAL_SESSION=$agId)" }
+else { Fail "agent-env" "no GTS=[$agId] in the session's output" }
+
+function Agent-Of { param($id) (Get-Sessions $agPort | Where-Object id -eq $id).agent }
+$r = Request2 $agPort ('{"cmd":"report","id":' + $agId + ',"agent":"claude","state":"working","conversation":"conv-1"}')
+$a = Agent-Of $agId
+if ($r.ok -and $a.state -eq "working" -and $a.agent -eq "claude" -and $a.conversation -eq "conv-1") { Pass "agent: a report shows in list" }
+else { Fail "agent-report" "reply $($r | ConvertTo-Json -Compress); list $($a | ConvertTo-Json -Compress)" }
+$null = Request2 $agPort ('{"cmd":"report","id":' + $agId + ',"agent":"claude","state":"blocked","message":"needs permission for Bash"}')
+$null = Request2 $agPort ('{"cmd":"seen","id":' + $agId + '}')
+$a = Agent-Of $agId
+if ($a.state -eq "blocked" -and $a.message -eq "needs permission for Bash" -and $a.conversation -eq "conv-1") { Pass "agent: seeing a blocked agent leaves it blocked, conversation kept" }
+else { Fail "agent-blocked" ($a | ConvertTo-Json -Compress) }
+$null = Request2 $agPort ('{"cmd":"report","id":' + $agId + ',"agent":"claude","state":"done"}')
+$doneState = (Agent-Of $agId).state
+$null = Request2 $agPort ('{"cmd":"seen","id":' + $agId + '}')
+$a = Agent-Of $agId
+if ($doneState -eq "done" -and $a.state -eq "idle") { Pass "agent: done becomes idle once seen" }
+else { Fail "agent-seen" "after done: $doneState; after seen: $($a.state)" }
+$null = Request2 $agPort ('{"cmd":"report","id":' + $agId + ',"agent":"claude","state":"none"}')
+if ($null -eq (Agent-Of $agId)) { Pass "agent: none clears it" } else { Fail "agent-none" "still $((Agent-Of $agId) | ConvertTo-Json -Compress)" }
+$bad = Request2 $agPort ('{"cmd":"report","id":' + $agId + ',"agent":"claude","state":"asleep"}')
+$gone = Request2 $agPort '{"cmd":"report","id":99999,"agent":"claude","state":"working"}'
+if ($bad.ok -eq $false -and $gone.ok -eq $false -and $null -eq (Agent-Of $agId)) { Pass "agent: an unknown state or session is refused" }
+else { Fail "agent-refuse" "bad: $($bad | ConvertTo-Json -Compress); gone: $($gone | ConvertTo-Json -Compress)" }
+
+# The agent's end. A program run at the prompt, with the reporter below it
+# (cmd → ping here, as claude → bash → reporter would be): the report names
+# the reporter, the daemon watches the shell's child, and when that ends
+# the state goes, with nobody reporting it.
+$shellPid = (Get-Sessions $agPort | Where-Object id -eq $agId).pid
+$ag.Writer.WriteLine('{"cmd":"write","data":"cmd /c ping -n 120 127.0.0.1 >nul\r"}')
+$fakeAgent = $null; $reporter = $null
+foreach ($i in 1..50) {
+  Start-Sleep -Milliseconds 200
+  $fakeAgent = Get-CimInstance Win32_Process -Filter "ParentProcessId=$shellPid AND Name='cmd.exe'" | Select-Object -First 1
+  if ($fakeAgent) { $reporter = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($fakeAgent.ProcessId) AND Name='PING.EXE'" | Select-Object -First 1 }
+  if ($reporter) { break }
+}
+if (-not $reporter) { Fail "agent-watch" "the stand-in agent never started under shell $shellPid" }
+else {
+  $r = Request2 $agPort ('{"cmd":"report","id":' + $agId + ',"agent":"claude","state":"working","pid":' + $reporter.ProcessId + '}')
+  if ($r.watching -ne $fakeAgent.ProcessId -or (Agent-Of $agId).state -ne "working") { Fail "agent-watch" "watching $($r.watching), wanted the shell's child $($fakeAgent.ProcessId); state $((Agent-Of $agId).state)" }
+  else {
+    Pass "agent: the watched process is the shell's child, not the reporter"
+    # Ended the way a crash ends it: no SessionEnd, no report.
+    Stop-Process -Id $reporter.ProcessId -Force
+    $cleared = Wait-For { $null -eq (Agent-Of $agId) } 6000
+    if ($cleared) { Pass "agent: the state clears when the agent ends without a word" }
+    else { Fail "agent-watch" "still $((Agent-Of $agId) | ConvertTo-Json -Compress) after the agent ended" }
+  }
+}
+$ag.Client.Close()
 # ════ cleanup ════
 foreach ($d in $script:daemons) {
   if (Get-Process -Id $d -ErrorAction SilentlyContinue) { Stop-DaemonTree $d }

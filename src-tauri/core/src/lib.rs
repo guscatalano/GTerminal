@@ -2,4 +2,5 @@
 //! protocol, its client, the state directory and config - none of which
 //! depends on a window toolkit.
 
+pub mod agent;
 pub mod mux;

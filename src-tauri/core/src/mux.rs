@@ -763,6 +763,25 @@ pub enum Request {
         #[serde(default)]
         when_idle: bool,
     },
+    /// What a coding agent in this session says it is doing
+    /// (docs/agent-status.md). Sent by its hooks, through the reporter
+    /// program; `pid` is the reporter's own, from which the daemon finds
+    /// the agent's process and clears the state when it ends.
+    Report {
+        id: u32,
+        agent: String,
+        state: crate::agent::AgentState,
+        #[serde(default)]
+        conversation: Option<String>,
+        #[serde(default)]
+        message: Option<String>,
+        #[serde(default)]
+        pid: Option<u32>,
+    },
+    /// The person has looked at this session: a finished agent's `done`
+    /// becomes `idle`. Sent by a window, which is the only thing that
+    /// knows what is on screen.
+    Seen { id: u32 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -796,6 +815,10 @@ pub struct SessionInfo {
     /// session, whose process is gone.
     #[serde(default)]
     pub pid: Option<u32>,
+    /// The agent running in it, if one has reported. Absent from older
+    /// daemons, and for a session with no agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<crate::agent::AgentInfo>,
 }
 
 /// The "oops I screwed up" window: killed sessions keep their process
@@ -1710,6 +1733,10 @@ struct Session {
     doomed_until: Option<u64>,
     /// Decides what of this session's output belongs in the ring.
     ring_filter: RingFilter,
+    /// What its agent last reported, and the agent's process, waited on so
+    /// the state clears when the agent ends however it ends.
+    agent: Option<crate::agent::AgentInfo>,
+    agent_watch: Option<crate::agent::ProcessWatch>,
 }
 
 /// A persisted session whose process is gone (reboot, daemon crash, or a
@@ -2436,6 +2463,17 @@ fn spawn_child_monitor(sessions: Sessions) {
                 })
                 .collect()
         };
+        // An agent that ended without saying so - killed, crashed, closed
+        // with its window - is not still working.
+        {
+            let mut state = sessions.lock().unwrap();
+            for s in state.live.values_mut() {
+                if s.agent_watch.as_ref().is_some_and(|w| w.ended()) {
+                    s.agent_watch = None;
+                    s.agent = None;
+                }
+            }
+        }
         for id in ended {
             end_session(&sessions, id);
         }
@@ -2683,6 +2721,7 @@ fn conn_loop(
                                 cols: s.cols,
                                 rows: s.rows,
                                 pid: s.child_pid,
+                                agent: s.agent.clone(),
                             },
                             s.child_pid,
                         )
@@ -2701,6 +2740,7 @@ fn conn_loop(
                                 cols: 0,
                                 rows: 0,
                                 pid: None,
+                                agent: None,
                             },
                             None,
                         )
@@ -2738,7 +2778,8 @@ fn conn_loop(
                         //
                         // Additive: a daemon older than this omits it, and
                         // an absent list means "assume nothing".
-                        "can": ["shutdown", "send", "observe"],
+                        // report/seen: agent status (docs/agent-status.md).
+                        "can": ["shutdown", "send", "observe", "report", "seen"],
                     }),
                 )?;
             }
@@ -2969,6 +3010,58 @@ fn conn_loop(
                         &json!({"ok": false, "error": "no live shell in that session"}),
                     )?;
                 }
+            }
+            Request::Report { id, agent, state, conversation, message, pid } => {
+                // Which process is the agent is worked out before taking the
+                // lock: a process snapshot takes milliseconds, and every
+                // session's output waits on this lock.
+                let shell = sessions.lock().unwrap().live.get(&id).map(|s| s.child_pid);
+                let Some(shell) = shell else {
+                    write_line(&mut out, &json!({"ok": false, "error": "no live shell in that session"}))?;
+                    continue;
+                };
+                let agent_pid = match (pid, shell) {
+                    (Some(p), Some(sh)) => crate::agent::agent_ancestor(&crate::agent::process_table(), p, sh),
+                    _ => None,
+                };
+                let mut state_lock = sessions.lock().unwrap();
+                let reply = match state_lock.live.get_mut(&id) {
+                    Some(s) => {
+                        s.agent = crate::agent::apply_report(
+                            s.agent.as_ref(),
+                            &agent,
+                            state,
+                            conversation.as_deref(),
+                            message.as_deref(),
+                            now_ms(),
+                        );
+                        if s.agent.is_none() {
+                            s.agent_watch = None;
+                        } else if let Some(p) = agent_pid {
+                            if s.agent_watch.as_ref().map(|w| w.pid) != Some(p) {
+                                s.agent_watch = crate::agent::ProcessWatch::open(p);
+                            }
+                        }
+                        json!({"ok": true, "agent": s.agent, "watching": s.agent_watch.as_ref().map(|w| w.pid)})
+                    }
+                    None => json!({"ok": false, "error": "no live shell in that session"}),
+                };
+                drop(state_lock);
+                write_line(&mut out, &reply)?;
+            }
+            Request::Seen { id } => {
+                let mut state_lock = sessions.lock().unwrap();
+                let reply = match state_lock.live.get_mut(&id) {
+                    Some(s) => {
+                        if let Some(a) = s.agent.as_mut() {
+                            crate::agent::apply_seen(a, now_ms());
+                        }
+                        json!({"ok": true, "agent": s.agent})
+                    }
+                    None => json!({"ok": false, "error": "no live shell in that session"}),
+                };
+                drop(state_lock);
+                write_line(&mut out, &reply)?;
             }
             Request::Observe { id } => {
                 // The scrollback first, then everything after it, on one
@@ -3240,6 +3333,38 @@ mod wsl_boot_tests {
         out
     }
 }
+/// WSLENV with `name` added, once. It is a colon-separated list the person
+/// may have set already, and theirs stays as it was.
+fn wslenv_with(existing: &str, name: &str) -> String {
+    let has = existing.split(':').any(|v| v.split('/').next() == Some(name));
+    match (existing.is_empty(), has) {
+        (_, true) => existing.to_string(),
+        (true, false) => name.to_string(),
+        (false, false) => format!("{existing}:{name}"),
+    }
+}
+
+#[cfg(test)]
+mod wslenv_tests {
+    use super::wslenv_with;
+
+    #[test]
+    fn adds_to_nothing() {
+        assert_eq!(wslenv_with("", "GTERMINAL_SESSION"), "GTERMINAL_SESSION");
+    }
+
+    #[test]
+    fn keeps_what_was_there() {
+        assert_eq!(wslenv_with("USERPROFILE/p:FOO", "GTERMINAL_SESSION"), "USERPROFILE/p:FOO:GTERMINAL_SESSION");
+    }
+
+    #[test]
+    fn does_not_add_it_twice() {
+        assert_eq!(wslenv_with("GTERMINAL_SESSION/u:FOO", "GTERMINAL_SESSION"), "GTERMINAL_SESSION/u:FOO");
+        // A longer name that starts the same is somebody else's.
+        assert_eq!(wslenv_with("GTERMINAL_SESSIONX", "GTERMINAL_SESSION"), "GTERMINAL_SESSIONX:GTERMINAL_SESSION");
+    }
+}
 
 fn start_session(
     sessions: &Sessions,
@@ -3305,6 +3430,9 @@ fn start_session(
         cmd.args(["-NoLogo", "-NoExit", "-Command", &ps_init]);
         cmd.cwd(&cwd);
         cmd.env("TERM", "xterm-256color");
+        // Which session this is, for anything run inside it that reports
+        // back - an agent's hooks (docs/agent-status.md).
+        cmd.env("GTERMINAL_SESSION", id.to_string());
         // A terminal emulator must not inherit color suppression from
         // whatever launched it: NO_COLOR flips PowerShell 7.2+ into
         // PlainText output rendering, which strips ANSI from everything.
@@ -3340,6 +3468,9 @@ fn start_session(
         cmd.args(["/K", "prompt", "$E]133;D$E\\$E]133;A$E\\$E]9;9;$P$E\\$P$G$E]133;B$E\\"]);
         cmd.cwd(&cwd);
         cmd.env("TERM", "xterm-256color");
+        // Which session this is, for anything run inside it that reports
+        // back - an agent's hooks (docs/agent-status.md).
+        cmd.env("GTERMINAL_SESSION", id.to_string());
         cmd.env_remove("NO_COLOR");
         cmd
     };
@@ -3355,6 +3486,11 @@ fn start_session(
         cmd.args(["--", "bash", "-c", &boot]);
         cmd.cwd(&cwd);
         cmd.env("TERM", "xterm-256color");
+        // Which session this is, for anything run inside it that reports
+        // back - an agent's hooks (docs/agent-status.md).
+        cmd.env("GTERMINAL_SESSION", id.to_string());
+        // Windows variables stop at the WSL boundary unless WSLENV names them.
+        cmd.env("WSLENV", wslenv_with(&std::env::var("WSLENV").unwrap_or_default(), "GTERMINAL_SESSION"));
         cmd.env_remove("NO_COLOR");
         cmd
     };
@@ -3481,6 +3617,8 @@ fn start_session(
             // what this shell has said since it started.
             undelivered: ring_seed_was_empty,
             ring_filter: RingFilter::default(),
+            agent: None,
+            agent_watch: None,
         },
     );
 
