@@ -875,6 +875,12 @@ struct Meta {
     /// worst possible reading of "we are not sure".
     #[serde(default = "yes")]
     saw_input: bool,
+    /// The agent last reporting in the session and its conversation, so a
+    /// session brought back after a reboot resumes exactly that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conversation: Option<String>,
 }
 
 fn yes() -> bool {
@@ -1748,6 +1754,9 @@ struct ColdSession {
     running: Vec<String>,
     expires: Option<u64>,
     shell: String,
+    /// From the checkpoint: see `Meta::agent`.
+    agent: Option<String>,
+    conversation: Option<String>,
 }
 
 #[derive(Default)]
@@ -2301,6 +2310,8 @@ fn load_cold(state: &mut DaemonState) {
                 running: meta.running,
                 expires: None,
                 shell: meta.shell,
+                agent: meta.agent,
+                conversation: meta.conversation,
             },
         );
     }
@@ -2366,6 +2377,8 @@ fn checkpoint_now(sessions: &Sessions, only_dirty: bool) {
                             running: Vec::new(),
                             shell: s.shell.clone(),
                             saw_input: s.saw_input,
+                            agent: s.agent.as_ref().map(|a| a.agent.clone()),
+                            conversation: s.agent.as_ref().and_then(|a| a.conversation.clone()),
                         },
                         ring_tail(&s.ring).to_vec(),
                         s.child_pid,
@@ -2430,6 +2443,8 @@ fn end_session(sessions: &Sessions, id: u32) {
                 running: Vec::new(),
                 shell: s.shell.clone(),
                 saw_input: s.saw_input,
+                agent: s.agent.as_ref().map(|a| a.agent.clone()),
+                conversation: s.agent.as_ref().and_then(|a| a.conversation.clone()),
             };
             let _ = std::fs::create_dir_all(sessions_dir());
             let _ = std::fs::write(
@@ -2445,6 +2460,8 @@ fn end_session(sessions: &Sessions, id: u32) {
                     running: Vec::new(),
                     expires: Some(now_ms() + grace),
                     shell: s.shell,
+                    agent: s.agent.as_ref().map(|a| a.agent.clone()),
+                    conversation: s.agent.as_ref().and_then(|a| a.conversation.clone()),
                 },
             );
         } else {
@@ -2890,11 +2907,19 @@ fn conn_loop(
                         write_line(&mut out, &json!({"ok": false, "error": e}))?;
                         continue;
                     }
-                    // Claude Code resumes its conversation for the restored
-                    // cwd; pre-type (without executing) so one Enter resumes.
-                    if cold.running.iter().any(|n| n.to_lowercase().contains("claude")) {
+                    // The agent that was running, resumed: pre-typed, not run,
+                    // so one Enter brings it back. Exactly its conversation
+                    // when it reported one - `--continue` picks the newest in
+                    // the folder, which is the wrong one when two agents
+                    // shared it.
+                    let resume = crate::agent::resume_command(
+                        cold.agent.as_deref(),
+                        cold.conversation.as_deref(),
+                        &cold.running,
+                    );
+                    if let Some(cmd) = resume {
                         if let Some(s) = sessions.lock().unwrap().live.get_mut(&id) {
-                            s.pending_input = Some(b"claude --continue".to_vec());
+                            s.pending_input = Some(cmd.into_bytes());
                         }
                     }
                 }
@@ -3062,6 +3087,8 @@ fn conn_loop(
                             }
                         }
                         push_agent(s);
+                        // The conversation id goes into the checkpoint.
+                        s.dirty = true;
                         json!({"ok": true, "agent": s.agent, "watching": s.agent_watch.as_ref().map(|w| w.pid)})
                     }
                     None => json!({"ok": false, "error": "no live shell in that session"}),

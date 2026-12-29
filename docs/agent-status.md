@@ -140,6 +140,8 @@ killed agent with no SessionEnd still clears.
 
 ## Order of work
 
+Done so far (PR #3): 1, 2 and 3 - the daemon side, the reporter with Claude's table, and the window's badge, `seen` and exact resume (`claude --resume <id>`, `codex resume <id>`, `opencode -s <id>`, from the conversation id saved in the session's checkpoint).
+
 1. Daemon: `GTERMINAL_SESSION`, `report`, `seen`, state in `list`, the
    agent-process watch; protocol doc and `can`. Tests in core.
 2. `gterminal-report.exe` with the Claude mapping, tested on recorded

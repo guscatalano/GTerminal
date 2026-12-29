@@ -1772,6 +1772,52 @@ if ($onAttach -match '"ev":"agent"' -and $onAttach -match 'pushed-7731') { Pass 
 else { Fail "agent-push" "attaching did not bring the agent's state" }
 $ag2.Client.Close()
 $ag.Client.Close()
+# Exact resume, across a reboot. A program called claude is running when the
+# daemon dies; the agent had reported its conversation; the session brought
+# back pre-types `claude --resume <that id>`, not `--continue`, which takes
+# the newest conversation in the folder - the wrong one when two agents
+# shared it.
+$fakeDir = Join-Path $env:TEMP "gterminal-fake-claude"; New-Item -ItemType Directory -Force $fakeDir | Out-Null
+$fakeClaude = Join-Path $fakeDir "claude.exe"
+# Ours to stop: an earlier run that failed part-way may have left one running.
+Get-CimInstance Win32_Process -Filter "Name='claude.exe'" | Where-Object { $_.ExecutablePath -eq $fakeClaude } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Copy-Item "$env:SystemRoot\System32\PING.EXE" $fakeClaude -Force
+$rbPort = Start-Daemon
+$rbDaemon = $script:daemons[-1]
+$rbId = (Request2 $rbPort '{"cmd":"create","cols":100,"rows":30,"shell":"cmd"}').id
+$rb = New-Conn $rbPort
+$rb.Writer.WriteLine("{""cmd"":""attach"",""id"":$rbId}")
+$null = Read-Line2 $rb
+$rb.Writer.WriteLine('{"cmd":"write","data":"\u001b[1;1R"}')
+Start-Sleep -Seconds 2
+$rb.Writer.WriteLine((@{ cmd = "write"; data = "`"$fakeDir\claude.exe`" -n 600 127.0.0.1 >nul`r" } | ConvertTo-Json -Compress))
+$null = Wait-For { (Get-Sessions $rbPort | Where-Object id -eq $rbId).running -contains "claude" } 8000
+$null = Request2 $rbPort ('{"cmd":"report","id":' + $rbId + ',"agent":"claude","state":"working","conversation":"conv-reboot-5150"}')
+$metaFile = "$env:LOCALAPPDATA\GTerminal\sessions\$rbId.json"
+$saved = Wait-For { (Test-Path $metaFile) -and ((Get-Content $metaFile -Raw) -match 'conv-reboot-5150') -and ((Get-Content $metaFile -Raw) -match '"running":\[[^\]]*"claude"') } 10000
+$rb.Client.Close()
+if (-not $saved) { Fail "resume" "the checkpoint never recorded the conversation: $(Get-Content $metaFile -Raw -ErrorAction SilentlyContinue)" }
+else {
+  # The daemon first, as a reboot takes it: killing the shells first (as
+  # Stop-DaemonTree does) gives it a moment to checkpoint "nothing running"
+  # over the record of what was, which no reboot does.
+  $orphans = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$rbDaemon" | ForEach-Object { $_.ProcessId })
+  Stop-Process -Id $rbDaemon -Force
+  foreach ($o in $orphans) { taskkill /PID $o /T /F 2>&1 | Out-Null }
+  Start-Sleep -Seconds 1
+  $rbPort = Start-Daemon
+  $rb = New-Conn $rbPort
+  $rb.Writer.WriteLine("{""cmd"":""attach"",""id"":$rbId}")
+  $null = Read-Line2 $rb 5000
+  $rb.Writer.WriteLine('{"cmd":"write","data":"\u001b[1;1R"}')
+  $back = ""
+  $null = Wait-For { $script:back += (Drain2 $rb 500); $script:back -match 'claude --resume conv-reboot-5150' } 15000
+  if ($back -match 'claude --resume conv-reboot-5150') { Pass "agent: after a reboot the session pre-types claude --resume with the exact conversation" }
+  elseif ($back -match 'claude --continue') { Fail "resume" "it pre-typed claude --continue: the conversation id was lost" }
+  else { $tailB = $back.Substring([math]::Max(0, $back.Length - 700)); Fail "resume" "nothing was pre-typed after the restart. checkpoint: $(Get-Content $metaFile -Raw -ErrorAction SilentlyContinue)`n  output: $tailB" }
+  $rb.Client.Close()
+}
+Get-CimInstance Win32_Process -Filter "Name='claude.exe'" | Where-Object { $_.ExecutablePath -eq $fakeClaude } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 # ════ cleanup ════
 foreach ($d in $script:daemons) {
   if (Get-Process -Id $d -ErrorAction SilentlyContinue) { Stop-DaemonTree $d }

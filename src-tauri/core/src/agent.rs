@@ -99,6 +99,31 @@ pub fn apply_seen(info: &mut AgentInfo, now_ms: u64) -> bool {
     false
 }
 
+/// What to pre-type in a session brought back after its shell was lost, so
+/// one Enter resumes the agent that was running: its exact conversation
+/// when one was reported, else Claude's newest in the folder, as before.
+///
+/// Only when the agent was still running at the last checkpoint - a
+/// conversation that had already ended is not something to bring back. And
+/// only an id made of plain characters: this goes into a shell, and an id
+/// is not a place for anything else.
+pub fn resume_command(agent: Option<&str>, conversation: Option<&str>, running: &[String]) -> Option<String> {
+    let was_running = |program: &str| running.iter().any(|n| n.to_lowercase().contains(program));
+    let id = conversation.filter(|c| !c.is_empty() && c.len() <= MAX_CONVERSATION && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'));
+    if let (Some(agent), Some(id)) = (agent, id) {
+        let exact = match agent {
+            "claude" if was_running("claude") => Some(format!("claude --resume {id}")),
+            "codex" if was_running("codex") => Some(format!("codex resume {id}")),
+            "opencode" if was_running("opencode") => Some(format!("opencode -s {id}")),
+            _ => None,
+        };
+        if exact.is_some() {
+            return exact;
+        }
+    }
+    was_running("claude").then(|| "claude --continue".to_string())
+}
+
 /// Which process is the agent, given the process that reported and the
 /// session's shell: the reporter's ancestor whose parent is the shell.
 ///
@@ -288,6 +313,38 @@ mod tests {
         let mut b = apply_report(None, "claude", AgentState::Blocked, None, None, 10).unwrap();
         assert!(!apply_seen(&mut b, 20));
         assert_eq!(b.state, AgentState::Blocked);
+    }
+
+    fn progs(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn resume_is_exact_when_the_conversation_is_known() {
+        let id = "9937cb60-0543-43c7-9e26-491be3bebcd2";
+        assert_eq!(resume_command(Some("claude"), Some(id), &progs(&["claude"])), Some(format!("claude --resume {id}")));
+        assert_eq!(resume_command(Some("codex"), Some("abc"), &progs(&["codex"])), Some("codex resume abc".into()));
+        assert_eq!(resume_command(Some("opencode"), Some("ses_1"), &progs(&["opencode"])), Some("opencode -s ses_1".into()));
+    }
+
+    #[test]
+    fn without_a_conversation_claude_continues_as_before() {
+        assert_eq!(resume_command(None, None, &progs(&["claude"])), Some("claude --continue".into()));
+        assert_eq!(resume_command(Some("claude"), None, &progs(&["Claude.exe"])), Some("claude --continue".into()));
+    }
+
+    #[test]
+    fn nothing_to_resume_when_the_agent_was_not_running() {
+        assert_eq!(resume_command(Some("claude"), Some("abc"), &progs(&["vim"])), None);
+        assert_eq!(resume_command(None, None, &[]), None);
+        assert_eq!(resume_command(Some("codex"), Some("abc"), &[]), None);
+    }
+
+    #[test]
+    fn an_id_that_is_not_plain_is_not_typed() {
+        for bad in ["abc; rm -rf ~", "a b", "$(evil)", "x\u{1b}[2J"] {
+            assert_eq!(resume_command(Some("claude"), Some(bad), &progs(&["claude"])), Some("claude --continue".into()), "{bad}");
+        }
     }
 
     #[test]
