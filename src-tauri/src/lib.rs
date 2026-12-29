@@ -27,6 +27,13 @@ struct PtyExit {
     id: u32,
 }
 
+#[derive(Clone, serde::Serialize)]
+struct PtyAgent {
+    id: u32,
+    /// The daemon's AgentInfo, or null when the agent has gone.
+    agent: Value,
+}
+
 /// Write halves of the attach connections for sessions shown in this window.
 #[derive(Clone, Default)]
 struct PtyManager {
@@ -87,6 +94,12 @@ fn attach_internal(app: &AppHandle, state: &PtyManager, id: u32, owner: Option<&
                             attached.lock().unwrap().remove(&id);
                             let _ = app.emit("pty-exit", PtyExit { id });
                             return;
+                        }
+                        // What the session's agent is doing (docs/agent-status.md),
+                        // pushed by the daemon when it changes.
+                        Some("agent") => {
+                            let agent = v.get("agent").cloned().unwrap_or(Value::Null);
+                            let _ = app.emit("pty-agent", PtyAgent { id, agent });
                         }
                         // Another window took this session. It is alive
                         // and well somewhere else, so this is not an
@@ -719,6 +732,13 @@ fn detach_session(state: State<PtyManager>, id: u32) -> Result<(), String> {
     if let Some(mut stream) = stream {
         let _ = mux::write_line(&mut stream, &serde_json::to_value(Request::Detach).unwrap());
     }
+    Ok(())
+}
+
+/// The person has looked at this session: a finished agent becomes idle.
+#[tauri::command(async)]
+fn agent_seen(id: u32) -> Result<(), String> {
+    mux::client::control(&Request::Seen { id })?;
     Ok(())
 }
 
@@ -1874,6 +1894,7 @@ pub fn run() {
         .manage(PtyManager::default())
         .invoke_handler(tauri::generate_handler![
             list_sessions,
+            agent_seen,
             create_session,
             attach_session,
             peek_session,

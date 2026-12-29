@@ -134,7 +134,7 @@ if (-not $Yes) {
 # launches and thousands of synthetic keystrokes in a single session, a
 # fresh process does not inherit it. Isolation is cheaper than the next
 # five theories, and scenes are independent by nature anyway.
-$scenes = @("pwsh", "paste", "cmd", "switch", "restore", "restore-none", "restore-zero", "restore-again", "copy", "hover", "clipboard", "cliphist", "tui", "multiwindow", "twowindows", "preview", "movetab", "lastfocused", "vim", "copilot", "copilot-mcp", "ctrlc", "altscreen", "tui-bg", "tui-dom", "tui-fast", "reboot", "decrqm", "closeall", "newwindow", "replayquery", "ghost", "pasteonce", "pastecontent", "selectionlives", "selectright", "selectmax", "pasteboth", "tabkeys", "maxtop", "tray", "tuicopy", "notify", "copyselect", "opensearch", "rendererdeath", "webglring")
+$scenes = @("pwsh", "paste", "cmd", "switch", "restore", "restore-none", "restore-zero", "restore-again", "copy", "hover", "clipboard", "cliphist", "tui", "multiwindow", "twowindows", "preview", "movetab", "lastfocused", "vim", "copilot", "copilot-mcp", "ctrlc", "altscreen", "tui-bg", "tui-dom", "tui-fast", "reboot", "decrqm", "closeall", "newwindow", "replayquery", "ghost", "pasteonce", "pastecontent", "selectionlives", "selectright", "selectmax", "pasteboth", "tabkeys", "maxtop", "tray", "tuicopy", "notify", "copyselect", "opensearch", "rendererdeath", "webglring", "agentstatus")
 if (-not $Only) {
   $skipped = @($Skip -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
   $unknown = @($skipped | Where-Object { $scenes -notcontains $_ })
@@ -2229,6 +2229,69 @@ if (-not $Only -or $Only -eq "notify") {
   Stop-App $ctx27
 }
 
+# ══ scene: agent status ════════════════════════════════════════════════
+# docs/agent-status.md. A coding agent's hooks report through the daemon,
+# and the daemon pushes the state to the window holding the session. The
+# reports here are sent to the daemon directly, as gterminal-report would
+# send them; what is under test is the window: that "blocked" shows within
+# a second and says why, that a finish in front of you clears itself, and
+# that one finishing while you are away waits for you to come back.
+if (-not $Only -or $Only -eq "agentstatus") {
+  $ctx48 = Start-App "{$baseCfg,`"default_shell`":`"pwsh`",`"ui_log`":`"full`",`"agent_status`":true}"
+  $h48 = $ctx48.Hwnd
+  function Daemon-Ask { param([string] $json)
+    $pf = Join-Path $scratch "GTerminal\daemon.port"
+    $c = [System.Net.Sockets.TcpClient]::new("127.0.0.1", [int](Get-Content $pf -Raw).Trim())
+    $w = [System.IO.StreamWriter]::new($c.GetStream()); $w.NewLine = "`n"; $w.AutoFlush = $true
+    Greet $w (Join-Path $scratch "GTerminal")
+    $rd = [System.IO.StreamReader]::new($c.GetStream())
+    $w.WriteLine($json); $line = $rd.ReadLine(); $c.Close()
+    $line | ConvertFrom-Json
+  }
+  function Badges { @(Ui-Events "agent.badge") }
+  Record-Scene "agentstatus" 40 $ctx48 {
+    Focus-Pane $h48
+    [void](Wait-Prompt)
+    $script:agSid = (Daemon-Sessions | Where-Object { $_.attached } | Select-Object -First 1).id
+    $before = (Badges).Count
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    [void](Daemon-Ask ('{"cmd":"report","id":' + $agSid + ',"agent":"claude","state":"blocked","message":"needs permission for Bash"}'))
+    [void](Wait-Until { (Badges).Count -gt $before -and (Badges)[-1].label -match 'permission' } 5)
+    $script:agBlockedMs = $sw.ElapsedMilliseconds
+    $script:agBlocked = (Badges)[-1].label
+    Start-Sleep -Seconds 1   # on screen for the recording
+
+    # Finishing while you look: seen at once, so the mark goes by itself.
+    Focus-Pane $h48
+    [void](Daemon-Ask ('{"cmd":"report","id":' + $agSid + ',"agent":"claude","state":"done"}'))
+    [void](Wait-Until { ((Daemon-Sessions | Where-Object id -eq $agSid).agent.state) -eq "idle" } 5)
+    $script:agSeenState = (Daemon-Sessions | Where-Object id -eq $agSid).agent.state
+    $script:agSeenLabel = (Badges)[-1].label
+
+    # Finishing while you are away: it waits.
+    [void]$U::PostMessage($h48, 0x0112, [IntPtr]0xF020, [IntPtr]::Zero)   # SC_MINIMIZE
+    Start-Sleep -Seconds 2
+    [void](Daemon-Ask ('{"cmd":"report","id":' + $agSid + ',"agent":"claude","state":"working"}'))
+    [void](Daemon-Ask ('{"cmd":"report","id":' + $agSid + ',"agent":"claude","state":"done"}'))
+    Start-Sleep -Seconds 2
+    $script:agAwayState = (Daemon-Sessions | Where-Object id -eq $agSid).agent.state
+    $script:agAwayLabel = (Badges)[-1].label
+    [void]$U::PostMessage($h48, 0x0112, [IntPtr]0xF120, [IntPtr]::Zero)   # SC_RESTORE
+    Focus-Pane $h48
+    [void](Wait-Until { ((Daemon-Sessions | Where-Object id -eq $agSid).agent.state) -eq "idle" } 6)
+    $script:agBackState = (Daemon-Sessions | Where-Object id -eq $agSid).agent.state
+  }
+  if ($agBlocked -ne "Claude needs permission for Bash") { Fail "agentstatus" "the tab never said the agent was blocked (last badge: '$agBlocked')" }
+  elseif ($agBlockedMs -gt 1000) { Fail "agentstatus" "blocked took $($agBlockedMs)ms to reach the tab; it has to be within a second" }
+  else { Pass "agent status: blocked shows on the tab in $($agBlockedMs)ms, saying why" }
+  if ($agSeenState -eq "idle" -and $agSeenLabel -eq "") { Pass "and finishing in front of you clears by itself" }
+  else { Fail "agentstatus" "a finish in the tab you were on stayed: daemon says '$agSeenState', badge '$agSeenLabel'" }
+  if ($agAwayState -eq "done" -and $agAwayLabel -eq "Claude finished") { Pass "while away it waits as 'finished'" }
+  else { Fail "agentstatus" "a finish while minimized was not kept: daemon '$agAwayState', badge '$agAwayLabel'" }
+  if ($agBackState -eq "idle") { Pass "and clears once you are back" }
+  else { Fail "agentstatus" "coming back to the window left it '$agBackState'" }
+  Stop-App $ctx48
+}
 # ══ scene: copy on select ══════════════════════════════════════════════
 # The other half of QuickEdit: a drag copies what it selected, and no
 # key is pressed. Two halves are asserted because either alone passes

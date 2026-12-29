@@ -2397,6 +2397,18 @@ fn spawn_flush_thread(sessions: Sessions) {
     });
 }
 
+/// Tell the window that has this session what its agent is doing now.
+///
+/// Pushed, not left for the window's next poll: that is every five seconds,
+/// and "blocked" is the one state worth knowing at once. The line goes out
+/// in one write, as `exit` and `taken` do, so it cannot split a data line
+/// the output thread is sending on its own clone of the socket.
+fn push_agent(s: &mut Session) {
+    if let Some((_, w)) = s.attached.as_mut() {
+        let _ = write_line(w, &json!({"ev": "agent", "agent": s.agent}));
+    }
+}
+
 /// Tear down a live session whose shell has ended (typed `exit`, crash,
 /// or kill): notify any attached client, and within the grace window park
 /// it as restorable trash instead of deleting the checkpoint.
@@ -2471,6 +2483,7 @@ fn spawn_child_monitor(sessions: Sessions) {
                 if s.agent_watch.as_ref().is_some_and(|w| w.ended()) {
                     s.agent_watch = None;
                     s.agent = None;
+                    push_agent(s);
                 }
             }
         }
@@ -2945,6 +2958,12 @@ fn conn_loop(
                         }
                         s.attached = Some((conn_id, out.try_clone()?));
                         *attached_id = Some(id);
+                        // And what its agent is doing, so a window that reopens
+                        // on a blocked agent shows it at once, not at the next
+                        // change.
+                        if s.agent.is_some() {
+                            push_agent(s);
+                        }
                     }
                     None => {
                         drop(state);
@@ -3042,6 +3061,7 @@ fn conn_loop(
                                 s.agent_watch = crate::agent::ProcessWatch::open(p);
                             }
                         }
+                        push_agent(s);
                         json!({"ok": true, "agent": s.agent, "watching": s.agent_watch.as_ref().map(|w| w.pid)})
                     }
                     None => json!({"ok": false, "error": "no live shell in that session"}),
@@ -3053,8 +3073,9 @@ fn conn_loop(
                 let mut state_lock = sessions.lock().unwrap();
                 let reply = match state_lock.live.get_mut(&id) {
                     Some(s) => {
-                        if let Some(a) = s.agent.as_mut() {
-                            crate::agent::apply_seen(a, now_ms());
+                        let changed = s.agent.as_mut().is_some_and(|a| crate::agent::apply_seen(a, now_ms()));
+                        if changed {
+                            push_agent(s);
                         }
                         json!({"ok": true, "agent": s.agent})
                     }

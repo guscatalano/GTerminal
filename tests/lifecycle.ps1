@@ -1758,6 +1758,19 @@ else {
     Pass "reporter: exits 0 at once outside a session, with no daemon, with a mute one, and on garbage ($(($all | % { "$($_.ms)ms" }) -join ', '))"
   } else { Fail "reporter-budget" ($all | % { "exit $($_.code) in $($_.ms)ms" }) -join '; ' }
 }
+# Pushed to the window holding the session, at once rather than at its next
+# poll; and on attach, so a window reopening on a blocked agent shows it.
+$null = Drain2 $ag 300
+$null = Request2 $agPort ('{"cmd":"report","id":' + $agId + ',"agent":"codex","state":"blocked","message":"pushed-7731"}')
+$pushed = Drain2 $ag 1000
+if ($pushed -match '"ev":"agent"' -and $pushed -match 'pushed-7731') { Pass "agent: a change is pushed to the attached window" }
+else { Fail "agent-push" "nothing about the agent arrived on the attached connection: $($pushed.Substring(0, [math]::Min(300, $pushed.Length)))" }
+$ag2 = New-Conn $agPort
+$ag2.Writer.WriteLine("{""cmd"":""attach"",""id"":$agId}")
+$onAttach = Drain2 $ag2 1500
+if ($onAttach -match '"ev":"agent"' -and $onAttach -match 'pushed-7731') { Pass "agent: and a window attaching is told straight away" }
+else { Fail "agent-push" "attaching did not bring the agent's state" }
+$ag2.Client.Close()
 $ag.Client.Close()
 # ════ cleanup ════
 foreach ($d in $script:daemons) {

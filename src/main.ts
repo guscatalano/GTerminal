@@ -47,6 +47,7 @@ import {
 } from "./restore";
 import type { SessionState } from "./restore";
 import { webglEvictions, WEBGL_MAX_LIVE } from "./webglbudget";
+import { agentBadge, agentStatusEnabled, mostUrgent, shouldMarkSeen, type AgentInfo } from "./agents";
 import { nextExpiryRefresh } from "./expiry";
 import { gearTarget, whenPresent } from "./settingsjump";
 import { SHORTCUTS } from "./shortcuts";
@@ -134,6 +135,8 @@ interface Tab {
   label: HTMLElement;
   icon: HTMLElement;
   shellB: HTMLElement;
+  /// What a coding agent in this session is doing (agents.ts).
+  agentB: HTMLElement;
   webgl?: WebglAddon;
   /// Recovery back onto WebGL after a context loss: how many attempts the
   /// current run of losses has made (for backoff), and the pending retry
@@ -276,6 +279,8 @@ interface AppConfig {
   cursor_blink?: boolean;
   ctrl_v_paste?: boolean;
   ctrl_f_find?: boolean;
+  /// Badges for what coding agents in each tab are doing (docs/agent-status.md).
+  agent_status?: boolean;
   /// What the right button does in a pane: "menu" (default) or "paste",
   /// which is what conhost's QuickEdit and Windows Terminal both do.
   right_click?: string;
@@ -3160,7 +3165,61 @@ function renderLayout(key: number) {
 
 /// Ring the focused pane, but only when there is more than one to tell
 /// apart — a lone pane with a highlight border just looks like chrome.
+// ── agent status ────────────────────────────────────────────────────────
+// What coding agents in the sessions say they are doing, as the daemon
+// pushes it (docs/agent-status.md). Rules in agents.ts.
+const agentInfo = new Map<number, AgentInfo>();
+
+/// Redraw every tab's agent badge. A tab shows its most urgent pane, so a
+/// blocked agent in a side pane is not hidden by a working one in front.
+function renderAgentBadges() {
+  const enabled = agentStatusEnabled(config);
+  const byTab = new Map<number, Array<AgentInfo | undefined>>();
+  for (const id of tabs.keys()) {
+    const key = paneTab.get(id) ?? id;
+    const list = byTab.get(key) ?? [];
+    list.push(agentInfo.get(id));
+    byTab.set(key, list);
+  }
+  for (const [key, infos] of byTab) {
+    const el = tabs.get(key)?.agentB;
+    if (!el) continue;
+    const b = agentBadge(mostUrgent(infos), enabled);
+    // Only touched on change: the strip relayouts on every write.
+    const cls = b ? `tab-agent ${b.cls}` : "tab-agent";
+    if (el.className !== cls) el.className = cls;
+    if (el.hidden !== !b) el.hidden = !b;
+    if (b && el.textContent !== b.glyph) el.textContent = b.glyph;
+    const label = b?.label ?? "";
+    if (el.title !== label) {
+      el.title = label;
+      el.setAttribute("aria-label", label);
+      // What the badge says, in the log: the visual scene reads it, and so
+      // can anyone asking why a tab did or did not change.
+      logUi("agent.badge", { id: key, label });
+    }
+  }
+}
+
+/// Tell the daemon which finished agents have now been seen: every pane of
+/// the tab in front of the person, when the window itself is in front.
+function markAgentsSeen() {
+  if (activeId === null) return;
+  const key = paneTab.get(activeId) ?? activeId;
+  const where = { visible: document.visibilityState === "visible", focused: document.hasFocus() };
+  for (const [id, info] of agentInfo) {
+    const active = (paneTab.get(id) ?? id) === key;
+    if (shouldMarkSeen(info, agentStatusEnabled(config), { active, ...where })) {
+      invoke("agent_seen", { id }).catch(() => {});
+    }
+  }
+}
+
+window.addEventListener("focus", () => markAgentsSeen());
+document.addEventListener("visibilitychange", () => markAgentsSeen());
+
 function markFocus(key: number) {
+  markAgentsSeen();
   const focused = focusedOf(key);
   const many = isSplit(key);
   for (const leaf of leavesOf(treeOf(key))) {
@@ -5679,6 +5738,9 @@ async function createTab(
   const dot = document.createElement("span");
   dot.className = "tab-dot";
   dot.hidden = true;
+  const agentB = document.createElement("span");
+  agentB.className = "tab-agent";
+  agentB.hidden = true;
   const label = document.createElement("span");
   label.className = "tab-label";
   label.textContent = titleOf(id);
@@ -5696,7 +5758,7 @@ async function createTab(
   const resize = document.createElement("span");
   resize.className = "tab-resize";
   resize.title = "Drag to resize this tab — double-click to reset";
-  button.append(shellB, icon, dot, label, splitBadge, hide, close, resize);
+  button.append(shellB, icon, agentB, dot, label, splitBadge, hide, close, resize);
   applyTabWidth(button, id);
   // A split pane still gets a button — it may inherit the tab later, via
   // retagTab — but only a tab owner's button lives in the strip.
@@ -5713,7 +5775,7 @@ async function createTab(
     tabFocus.set(id, id);
   }
 
-  const tab: Tab = { id, term, fit, pane, button, label, icon, shellB, webgl, search, blocks };
+  const tab: Tab = { id, term, fit, pane, button, label, icon, shellB, agentB, webgl, search, blocks };
   guardWebglContext(tab);
   // The oldest open report about this terminal is that a full-screen
   // program "gets stuck on old output" - it repaints and the screen keeps
@@ -8318,6 +8380,7 @@ async function updateLiveInfo() {
       tab.label.textContent = label;
     }
   }
+  renderAgentBadges();
   renderSidebar(sessions);
 }
 
@@ -10226,6 +10289,16 @@ function buildSettingsPage() {
       config.renderer = v;
       changed();
       applyAppearance();
+    })
+  );
+  settingRow(
+    "Agent status",
+    "A mark on the tab saying what a coding agent in it is doing: working, finished, or waiting for you - a permission it needs, a question it asked. Agents report it through their hooks, so this needs them set up as well; on its own it changes nothing. A finished mark clears once you have looked at the tab.",
+    mkSelect([["off", "Off"], ["on", "On"]], agentStatusEnabled(config) ? "on" : "off", (v) => {
+      config.agent_status = v === "on";
+      changed();
+      renderAgentBadges();
+      markAgentsSeen();
     })
   );
   settingRow(
@@ -12183,6 +12256,15 @@ async function main() {
   });
   // Another window opened this session. It is still running - it is just
   // not ours any more - so the tab goes without the session being touched.
+  await listen<{ id: number; agent: AgentInfo | null }>("pty-agent", (event) => {
+    const { id, agent } = event.payload;
+    if (agent) agentInfo.set(id, agent);
+    else agentInfo.delete(id);
+    logUi("agent.state", { id, state: agent?.state ?? "none" });
+    renderAgentBadges();
+    // Finishing in the tab you are looking at is seen as it happens.
+    markAgentsSeen();
+  });
   await listen<{ id: number }>("pty-taken", (event) => {
     logUi("session.taken", { id: event.payload.id });
     removeTab(event.payload.id, false);

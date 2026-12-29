@@ -734,6 +734,40 @@ body,
    are different things and must not read as the same one. The shell
    badge goes while split: one shell can't stand for several panes, and
    showing one of them was the thing that read as arbitrary. */
+/* What a coding agent in the tab is doing (agents.ts). A glyph as well as a
+   colour, so the state does not rest on colour alone. Blocked takes the
+   danger colour: it is the one that needs you. */
+.tab-agent {
+  flex: none;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  margin-right: 4px;
+}
+.tab-agent.agent-working {
+  color: var(--muted);
+  animation: agent-pulse 1.6s ease-in-out infinite;
+}
+.tab-agent.agent-blocked {
+  color: var(--danger);
+}
+.tab-agent.agent-done {
+  color: var(--accent);
+}
+.tab-agent.agent-unknown {
+  color: var(--muted2);
+}
+@keyframes agent-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tab-agent.agent-working {
+    animation: none;
+  }
+}
+
 .tab-dot {
   flex: none;
   width: 8px;
