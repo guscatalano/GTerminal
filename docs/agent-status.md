@@ -54,6 +54,25 @@ timeout. It must never slow or fail the agent.
   because Claude's exec-form hooks on Windows need a real `.exe`. It is the
   CLI's executable later (spec item 4), brought forward.
 
+- It also gets `GTERMINAL_DIR`, the daemon's state folder, and reads the
+  port and token from there: the folder differs by channel and for an
+  elevated window, and a reporter must not guess which daemon it belongs to.
+- It reads one JSON value from stdin, not to the end of input, and drops a
+  leading byte-order mark. Windows PowerShell 5.1 piping to a program sends
+  a BOM and holds the pipe open; reading to the end there spent the whole
+  budget.
+- `GTERMINAL_REPORT_LOG=<file>` logs each step with its time, for finding
+  out why a badge did not change.
+
+Checked against Claude Code itself (2026-12-28, one `claude -p` with the
+hooks in an exec-form `--settings` file): SessionStart (`source: startup`)
+→ idle with the conversation id, UserPromptSubmit / PreToolUse /
+PostToolUse → working, Stop → done, SessionEnd (`reason: other`) → none;
+every payload carried the same `session_id`; each report took about 25 ms.
+Exec form (`command` + `args`, no shell) works on Windows. Not yet seen for
+real: PermissionRequest and the Notification types, which need an
+interactive session - those rest on the documented payloads in the tests.
+
 ## Per agent
 
 | | Claude Code | Codex CLI | OpenCode 2 | Copilot CLI |

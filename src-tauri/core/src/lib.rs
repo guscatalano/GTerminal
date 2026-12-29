@@ -3,4 +3,5 @@
 //! depends on a window toolkit.
 
 pub mod agent;
+pub mod hooks;
 pub mod mux;

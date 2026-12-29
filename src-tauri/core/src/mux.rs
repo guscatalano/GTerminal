@@ -3425,6 +3425,7 @@ fn start_session(
         ps_init.push_str(style);
         ps_init.push_str(" -ErrorAction Stop } catch {}");
     }
+    let state_dir_for_shells = state_dir();
     let build_ps = |exe: &str| {
         let mut cmd = CommandBuilder::new(exe);
         cmd.args(["-NoLogo", "-NoExit", "-Command", &ps_init]);
@@ -3433,6 +3434,9 @@ fn start_session(
         // Which session this is, for anything run inside it that reports
         // back - an agent's hooks (docs/agent-status.md).
         cmd.env("GTERMINAL_SESSION", id.to_string());
+        // And which daemon: the state folder differs by channel and for an
+        // elevated window, and a reporter must not guess.
+        cmd.env("GTERMINAL_DIR", &state_dir_for_shells);
         // A terminal emulator must not inherit color suppression from
         // whatever launched it: NO_COLOR flips PowerShell 7.2+ into
         // PlainText output rendering, which strips ANSI from everything.
@@ -3471,6 +3475,9 @@ fn start_session(
         // Which session this is, for anything run inside it that reports
         // back - an agent's hooks (docs/agent-status.md).
         cmd.env("GTERMINAL_SESSION", id.to_string());
+        // And which daemon: the state folder differs by channel and for an
+        // elevated window, and a reporter must not guess.
+        cmd.env("GTERMINAL_DIR", &state_dir_for_shells);
         cmd.env_remove("NO_COLOR");
         cmd
     };
@@ -3489,8 +3496,11 @@ fn start_session(
         // Which session this is, for anything run inside it that reports
         // back - an agent's hooks (docs/agent-status.md).
         cmd.env("GTERMINAL_SESSION", id.to_string());
+        // And which daemon: the state folder differs by channel and for an
+        // elevated window, and a reporter must not guess.
+        cmd.env("GTERMINAL_DIR", &state_dir_for_shells);
         // Windows variables stop at the WSL boundary unless WSLENV names them.
-        cmd.env("WSLENV", wslenv_with(&std::env::var("WSLENV").unwrap_or_default(), "GTERMINAL_SESSION"));
+        cmd.env("WSLENV", wslenv_with(&wslenv_with(&std::env::var("WSLENV").unwrap_or_default(), "GTERMINAL_SESSION"), "GTERMINAL_DIR"));
         cmd.env_remove("NO_COLOR");
         cmd
     };

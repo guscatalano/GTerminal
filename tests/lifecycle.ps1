@@ -1712,6 +1712,52 @@ else {
     else { Fail "agent-watch" "still $((Agent-Of $agId) | ConvertTo-Json -Compress) after the agent ended" }
   }
 }
+# The reporter, as an agent's hook runs it: a hook payload on stdin, from a
+# process below the agent. The stand-in agent here is a PowerShell that runs
+# it and then stays, as claude does between hooks.
+$reporterExe = Join-Path (Split-Path $exe) "gterminal-report.exe"
+if (-not (Test-Path $reporterExe)) { Fail "reporter" "not built: $reporterExe (cargo build -p gterminal-core)" }
+else {
+  $payloadFile = Join-Path $env:TEMP "gterminal-report-payload.json"
+  Set-Content $payloadFile '{"hook_event_name":"PermissionRequest","session_id":"conv-9","tool_name":"Bash"}' -NoNewline -Encoding ascii
+  $reportLog = Join-Path $env:TEMP "gterminal-report-e2e.log"; Remove-Item $reportLog -ErrorAction SilentlyContinue
+  # agent (powershell) → a shell of its own (cmd) → the reporter, as claude → bash → hook.
+  $line = "powershell -NoProfile -Command ""`$env:GTERMINAL_REPORT_LOG='$reportLog'; cmd /c '""$reporterExe"" --agent claude < ""$payloadFile""'; Start-Sleep 60""`r"
+  $ag.Writer.WriteLine((@{ cmd = "write"; data = $line } | ConvertTo-Json -Compress))
+  $reported = Wait-For { (Agent-Of $agId).state -eq "blocked" } 15000
+  $a = Agent-Of $agId
+  if ($reported -and $a.message -eq "needs permission for Bash" -and $a.conversation -eq "conv-9" -and $a.agent -eq "claude") { Pass "reporter: a hook payload becomes the session's state" }
+  else {
+    $tail = (Request2 $agPort ('{"cmd":"peek","id":' + $agId + '}')).data; if ($tail.Length -gt 800) { $tail = $tail.Substring($tail.Length - 800) }
+    Fail "reporter" "state after the hook: $($a | ConvertTo-Json -Compress)`n  reporter log: $(Get-Content $reportLog -Raw -ErrorAction SilentlyContinue)`n  screen: $tail"
+  }
+
+  # It must never cost the agent anything.
+  function Time-Reporter { param([hashtable] $envs, [string] $stdin = '{"hook_event_name":"Stop","session_id":"x"}')
+    $psi = [Diagnostics.ProcessStartInfo]::new($reporterExe, "--agent claude")
+    $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.CreateNoWindow = $true
+    $psi.Environment.Remove("GTERMINAL_SESSION") | Out-Null; $psi.Environment.Remove("GTERMINAL_DIR") | Out-Null
+    foreach ($k in $envs.Keys) { $psi.Environment[$k] = $envs[$k] }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $pr = [Diagnostics.Process]::Start($psi); $pr.StandardInput.Write($stdin); $pr.StandardInput.Close()
+    if (-not $pr.WaitForExit(5000)) { $pr.Kill(); return @{ ms = 99999; code = -1 } }
+    @{ ms = $sw.ElapsedMilliseconds; code = $pr.ExitCode }
+  }
+  $outside = Time-Reporter @{}
+  $emptyDir = Join-Path $env:TEMP "gterminal-report-nodaemon"; New-Item -ItemType Directory -Force $emptyDir | Out-Null
+  $noDaemon = Time-Reporter @{ GTERMINAL_SESSION = "1"; GTERMINAL_DIR = $emptyDir }
+  # A daemon that takes the connection and never answers.
+  $mute = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0); $mute.Start()
+  $muteDir = Join-Path $env:TEMP "gterminal-report-mute"; New-Item -ItemType Directory -Force $muteDir | Out-Null
+  Set-Content (Join-Path $muteDir "daemon.port") $mute.LocalEndpoint.Port
+  $silent = Time-Reporter @{ GTERMINAL_SESSION = "1"; GTERMINAL_DIR = $muteDir }
+  $garbage = Time-Reporter @{ GTERMINAL_SESSION = "1"; GTERMINAL_DIR = $muteDir } "not json at all"
+  $mute.Stop()
+  $all = @($outside, $noDaemon, $silent, $garbage)
+  if (@($all | Where-Object { $_.code -ne 0 }).Count -eq 0 -and @($all | Where-Object { $_.ms -gt 1500 }).Count -eq 0) {
+    Pass "reporter: exits 0 at once outside a session, with no daemon, with a mute one, and on garbage ($(($all | % { "$($_.ms)ms" }) -join ', '))"
+  } else { Fail "reporter-budget" ($all | % { "exit $($_.code) in $($_.ms)ms" }) -join '; ' }
+}
 $ag.Client.Close()
 # ════ cleanup ════
 foreach ($d in $script:daemons) {

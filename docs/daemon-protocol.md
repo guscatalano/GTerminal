@@ -87,7 +87,7 @@ means "assume nothing".
   stay "working". `seen` turns `done` into `idle` and nothing else. The
   state appears as `agent` on the session in `list`, and only there: the
   daemon does not interpret it. Every shell is started with
-  `GTERMINAL_SESSION` set to its session id, which is how a reporter
+  `GTERMINAL_SESSION` set to its session id and `GTERMINAL_DIR` to the daemon's state folder, which is how a reporter
   inside it knows where to send.
 
 A daemon too old for any of these answers `{"ok":false,"error":"bad request"}`
