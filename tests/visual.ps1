@@ -30,6 +30,9 @@ param(
   [string]$Skip = ""
 )
 $ErrorActionPreference = "Stop"
+# When this run started, for the crash check at the end: a crash record
+# older than this belongs to someone else.
+$script:runStart = Get-Date
 $repo = Split-Path $PSScriptRoot -Parent
 # -Exe runs a binary built somewhere else. Needed when a copy of the app
 # is already running from target\debug: Windows locks the file, so cargo
@@ -4432,6 +4435,25 @@ if (-not $Only -or $Only -eq "tray") {
   Stop-App $ctx
 }
 
+# ── crashes ──
+# A gterminal process that crashed during this run is a bug, whatever the
+# scene's own checks said - and on 26 Dec it was worse than one: the
+# daemon crashed in restore-again, Windows left its crash dialog on top
+# of everything, and every later scene clicked that dialog instead of the
+# window and failed, until the job ran out of time. Nothing said a crash
+# had happened; the dialog's title only turned up in a hit-test note.
+# Windows records every crash (Application log, event 1000) with the
+# exception code and faulting module, so read it and say so.
+$crashes = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000; StartTime = $script:runStart } -ErrorAction SilentlyContinue |
+  Where-Object { $_.Message -match 'gterminal' })
+foreach ($e in $crashes) {
+  $m = $e.Message
+  $app = if ($m -match 'Faulting application name: ([^,]+)') { $Matches[1] } else { '?' }
+  $code = if ($m -match 'Exception code: (0x[0-9a-fA-F]+)') { $Matches[1] } else { '?' }
+  $mod = if ($m -match 'Faulting module name: ([^,]+)') { $Matches[1] } else { '?' }
+  $off = if ($m -match 'Fault offset: (0x[0-9a-fA-F]+)') { $Matches[1] } else { '?' }
+  Fail $(if ($Only) { $Only } else { "crash" }) ("{0} crashed at {1}: exception {2} in {3} at offset {4}" -f $app, $e.TimeCreated.ToString('HH:mm:ss'), $code, $mod, $off)
+}
 # ── cleanup ──
 if ($savedClipboard) { Set-Clipboard -Value $savedClipboard }
 Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
