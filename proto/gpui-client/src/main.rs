@@ -33,6 +33,7 @@ mod notify;
 mod restore;
 mod shortcuts;
 mod sidebar;
+mod status;
 mod summon;
 mod tabs;
 mod term;
@@ -323,6 +324,11 @@ struct Workspace {
     sidebar_on: bool,
     /// The daemon's last list, for the sidebar.
     sessions: Vec<Value>,
+    /// The status bar: shown (config status_bar, on unless turned off),
+    /// the last sample, and the item whose detail panel is open.
+    status_on: bool,
+    stats: status::SystemStats,
+    status_open: Option<String>,
     /// The window's own focus, for when no terminal can have it - the
     /// prompt, before any tab exists - or keys would go nowhere.
     focus: gpui::FocusHandle,
@@ -1287,6 +1293,21 @@ impl Workspace {
                 self.open_restore_menu(cx);
                 true
             }
+            "s" if ctrl && shift && !alt && !e.is_held => {
+                self.status_on = !self.status_on;
+                let mut config = mux::read_config();
+                if !config.is_object() {
+                    config = serde_json::json!({});
+                }
+                config["status_bar"] = Value::Bool(self.status_on);
+                let _ = mux::write_config(&config);
+                if !self.status_on {
+                    self.status_open = None;
+                }
+                trace(&format!("status bar: {}", if self.status_on { "on" } else { "off" }));
+                cx.notify();
+                true
+            }
             "b" if ctrl && shift && !alt && !e.is_held => {
                 self.sidebar_on = !self.sidebar_on;
                 restore::set_flag(&restore::order_path(&state_dir()), "sidebar", self.sidebar_on);
@@ -1478,6 +1499,147 @@ impl Workspace {
             return t.clone();
         }
         if v.is_null() { format!("session {id}") } else { restore::session_label(v) }
+    }
+
+    /// What the window itself puts in the status bar.
+    fn status_here(&self) -> status::Here {
+        let (clock, clock_rows) = status::clock();
+        let pane = self.tabs.get(self.active).map(|t| t.focused);
+        let info = pane.and_then(|p| self.panes.get(&p)).and_then(|p| p.info.clone()).unwrap_or_default();
+        let count = |want: sidebar::State| {
+            self.sessions.iter().filter(|v| sidebar::state(v["expires_ms"].as_u64(), v["alive"].as_bool(), false, false) == want).count()
+        };
+        status::Here {
+            clock,
+            clock_rows,
+            pid: info.pid.map(|p| p as u32),
+            running: info.running,
+            cwd: info.cwd,
+            tabs: self.tabs.len(),
+            panes: self.tabs.iter().map(|t| layout::leaves(&t.layout).len()).sum(),
+            hidden: self.parked.iter().map(|p| layout::leaves(&p.tree).len()).sum(),
+            detached: self.sessions.iter().filter(|v| v["attached"] != Value::Bool(true) && v["expires_ms"].as_u64().unwrap_or(0) == 0 && v["alive"] != Value::Bool(false)).count(),
+            ended: self.sessions.iter().filter(|v| v["alive"] == Value::Bool(false)).count(),
+            closing: count(sidebar::State::Closing),
+            known: self.sessions.len(),
+        }
+    }
+
+    fn status_button(&mut self, b: &status::Button, cx: &mut Context<Self>) {
+        trace(&format!("status: button {b:?}"));
+        if std::env::var_os("GTPROTO_NO_OPEN").is_some() {
+            return;
+        }
+        match b {
+            status::Button::Run(_, cmd) => {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", cmd]).creation_flags(0x0800_0000).spawn();
+            }
+            status::Button::Link(_, url) => cx.open_url(url),
+        }
+    }
+
+    fn status_bar(&self, cx: &mut Context<Self>) -> (gpui::AnyElement, Option<gpui::AnyElement>) {
+        let fg = self.theme.fg;
+        let here = self.status_here();
+        let ids = status::item_ids(&mux::read_config());
+        let half = ids.len() / 2;
+        let mut panel = None;
+        let mut bar = div()
+            .id("status-bar")
+            .role(Role::Toolbar)
+            .aria_label("Status bar")
+            .flex()
+            .flex_row()
+            .items_center()
+            .h(px(22.0))
+            .px(px(6.0))
+            .gap(px(2.0))
+            .bg(alpha(self.theme.bg, self.theme.chrome))
+            .border_t_1()
+            .border_color(alpha(fg, 0.12))
+            .text_size(px(11.5))
+            .text_color(alpha(fg, 0.8));
+        for (i, id) in ids.iter().enumerate() {
+            let Some(item) = status::item(id, &self.stats, &here) else { continue };
+            if i == half {
+                bar = bar.child(div().flex_1());
+            }
+            let open = self.status_open.as_deref() == Some(id.as_str());
+            if open {
+                let buttons = item.buttons.clone();
+                panel = Some(
+                    div()
+                        .id("status-detail")
+                        .role(Role::Dialog)
+                        .aria_label(SharedString::from(item.label))
+                        .absolute()
+                        .bottom(px(28.0))
+                        .when(i >= half, |d| d.right(px(8.0)))
+                        .when(i < half, |d| d.left(px(8.0)))
+                        .min_w(px(240.0))
+                        .p(px(10.0))
+                        .rounded(px(6.0))
+                        .bg(rgb(self.theme.bg))
+                        .border_1()
+                        .border_color(alpha(fg, 0.2))
+                        .text_size(px(12.0))
+                        .text_color(rgb(fg))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(div().pb(px(4.0)).child(item.label))
+                        .children(item.rows.into_iter().enumerate().map(move |(j, (k, v))| {
+                            div()
+                                .id(("status-row", j))
+                                .flex()
+                                .flex_row()
+                                .gap(px(12.0))
+                                .role(Role::Row)
+                                .aria_label(SharedString::from(format!("{k}: {v}")))
+                                .child(div().w(px(110.0)).text_color(alpha(fg, 0.55)).child(k))
+                                .child(div().flex_1().child(v))
+                        }))
+                        .when(!buttons.is_empty(), |d| {
+                            d.child(div().flex().flex_row().gap(px(6.0)).pt(px(6.0)).children(buttons.into_iter().enumerate().map(|(j, b)| {
+                                let name = match &b {
+                                    status::Button::Run(n, _) | status::Button::Link(n, _) => *n,
+                                };
+                                div()
+                                    .id(("status-btn", j))
+                                    .role(Role::Button)
+                                    .aria_label(SharedString::from(name))
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(alpha(fg, 0.1))
+                                    .cursor_pointer()
+                                    .child(name)
+                                    .on_click(cx.listener(move |ws, _e, _w, cx| ws.status_button(&b, cx)))
+                            })))
+                        })
+                        .into_any_element(),
+                );
+            }
+            let id = id.clone();
+            bar = bar.child(
+                div()
+                    .id(SharedString::from(format!("status-{id}")))
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(format!("{}: {}", item.label, item.text)))
+                    .px(px(6.0))
+                    .rounded(px(3.0))
+                    .when(open, |d| d.bg(alpha(fg, 0.12)))
+                    .cursor_pointer()
+                    .child(item.text)
+                    .on_click(cx.listener(move |ws, _e, _w, cx| {
+                        ws.status_open = if ws.status_open.as_deref() == Some(id.as_str()) { None } else { Some(id.clone()) };
+                        trace(&format!("status: detail {:?}", ws.status_open));
+                        cx.notify();
+                    })),
+            );
+        }
+        (bar.into_any_element(), panel)
     }
 
     /// A sidebar row clicked: its tab, its pill, or a tab for it.
@@ -1891,6 +2053,10 @@ impl Render for Workspace {
             }));
         let content = self.tabs.get(self.active).map(|t| (t.id, t.focused, t.layout.clone()));
         let side = (self.sidebar_on && !self.zen).then(|| self.sidebar(cx));
+        let (status_bar, status_panel) = match (self.status_on && !self.zen).then(|| self.status_bar(cx)) {
+            Some((b, p)) => (Some(b), p),
+            None => (None, None),
+        };
         let body = div().flex_1().min_h_0().min_w_0().children(content.map(|(id, focused, tree)| {
             let many = layout::leaves(&tree).len() > 1;
             self.pane_tree(id, focused, many, &tree, Vec::new(), cx)
@@ -1963,6 +2129,8 @@ impl Render for Workspace {
             .when(!self.zen, |r| r.child(strip))
             .children(arrange)
             .child(div().flex_1().min_h_0().flex().flex_row().children(side).child(body))
+            .children(status_bar)
+            .children(status_panel)
             .children(overlay)
     }
 }
@@ -2021,6 +2189,9 @@ fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut 
                 focus: cx.focus_handle(),
                 sidebar_on: restore::load_flag(&restore::order_path(&state_dir()), "sidebar"),
                 sessions: Vec::new(),
+                status_on: mux::read_config()["status_bar"].as_bool().unwrap_or(true),
+                stats: Default::default(),
+                status_open: None,
             };
             trace(&format!("window number {number}"));
             // Parked sessions the daemon still has come back as pills.
@@ -2050,6 +2221,31 @@ fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut 
                 if this.update(cx, |ws, cx| ws.apply_list(&list, cx)).is_err() {
                     break;
                 }
+            })
+            .detach();
+            // The status bar's counters, sampled off the UI thread every
+            // status_interval_ms (2 s, never under 250 ms) while it shows.
+            cx.spawn(async move |this, cx| loop {
+                let config = mux::read_config();
+                let every = config["status_interval_ms"].as_u64().unwrap_or(2000).max(250);
+                let on = this.update(cx, |ws, _| ws.status_on);
+                let Ok(on) = on else { break };
+                if on {
+                    let ids = status::item_ids(&config);
+                    let s = cx.background_executor().spawn(async move { status::sample(&ids) }).await;
+                    let first = this.update(cx, |ws, cx| {
+                        let first = ws.stats.mem_total == 0;
+                        ws.stats = s;
+                        cx.notify();
+                        first
+                    });
+                    match first {
+                        Ok(true) => trace("status: sampled"),
+                        Ok(false) => {}
+                        Err(_) => break,
+                    }
+                }
+                cx.background_executor().timer(std::time::Duration::from_millis(every)).await;
             })
             .detach();
             trace(&format!("window open, tabs {:?}", ws.tabs.iter().map(|t| t.id).collect::<Vec<_>>()));

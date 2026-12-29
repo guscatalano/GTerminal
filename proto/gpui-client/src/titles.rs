@@ -47,6 +47,11 @@ pub fn is_home_dir(parts: &[&str]) -> bool {
 }
 
 /// The first running process that is not itself a shell.
+/// A shell, rather than a program running in one (the app's SHELLS).
+pub fn is_shell(name: &str) -> bool {
+    shells().is_match(name)
+}
+
 pub fn running_program(running: &[String]) -> Option<&str> {
     running.iter().map(String::as_str).find(|n| !shells().is_match(n))
 }

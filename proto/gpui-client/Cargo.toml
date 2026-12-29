@@ -31,7 +31,7 @@ tauri-winrt-notification = "0.7"
 raw-window-handle = "0.6"
 # The summon hotkey and the tray: a message-only window, RegisterHotKey,
 # Shell_NotifyIcon. Already in the tree through gterminal-core.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_Globalization", "Win32_System_Performance", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Registry", "Win32_Storage_FileSystem"] }
 
 [profile.release]
 debug = false

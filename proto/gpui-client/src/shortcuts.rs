@@ -72,14 +72,11 @@ pub const BOUND: &[&str] = &[
     "Ctrl+Shift+H",
     "Ctrl+Shift+Z",
     "Ctrl+Shift+B",
+    "Ctrl+Shift+S",
 ];
 
-/// Rows the prototype does not bind yet, and why.
-pub const PENDING: &[(&str, &str)] = &[
-
-
-    ("Ctrl+Shift+S", "the status bar is Phase 2"),
-];
+/// Keys the app has that the prototype does not bind yet, and why.
+pub const PENDING: &[(&str, &str)] = &[];
 
 #[cfg(test)]
 mod tests {

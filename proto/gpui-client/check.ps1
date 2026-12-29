@@ -1084,6 +1084,62 @@ $(Text $s)" }
   elseif (-not $offed -or -not $gone) { Fail "sidebar: Ctrl+Shift+B did not put it away ('$offed', gone $gone)" }
   else { Pass "sidebar: sessions in their sections, a click opens a detached one, it stays across a restart, and Ctrl+Shift+B puts it away" }
 
+  # 32. The status bar. With status_items cpu, sessions and shellpid it
+  # shows those three with live values (the shell's PID the daemon's); a
+  # click on CPU opens its detail; Task Manager there fires (only logged:
+  # GTPROTO_NO_OPEN); Ctrl+Shift+S hides the bar and saves that to
+  # config.json, as the app's toggle does.
+  Set-Content (Join-Path $state "config.json") '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0,"status_items":["cpu","sessions","shellpid"]}'
+  & $restart
+  $sampled = & $waitSince 'status: sampled' 10000
+  # The first tab, whose first session is the pane it focuses: the PID
+  # shown must be that shell's.
+  Press 0x32 @(0x11)    # Ctrl+2 first: the move to tab 1 is what is logged
+  $null = & $waitSince 'tabs: active 1 \('
+  Press 0x31 @(0x11)    # Ctrl+1
+  $firstTab = [string](& $waitSince 'tabs: active 0 \(\d+\)')
+  $firstId = if ($firstTab -match 'active 0 \((\d+)\)') { [int]$Matches[1] } else { -1 }
+  $byName = { param($h, $re) @($A::FromHandle($h).FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -match $re }) }
+  $clickEl = {
+    param($el)
+    $r = $el.Current.BoundingRectangle
+    $o = New-Object Chk.W+POINT; [void][Chk.W]::ClientToScreen($script:hwnd, [ref]$o)
+    $at = LParam ([int]($r.X + $r.Width / 2 - $o.X)) ([int]($r.Y + $r.Height / 2 - $o.Y))
+    [void][Chk.W]::PostMessage($script:hwnd, 0x201, [IntPtr]1, $at); Start-Sleep -Milliseconds 50
+    [void][Chk.W]::PostMessage($script:hwnd, 0x202, [IntPtr]0, $at)
+  }
+  $deadline = (Get-Date).AddSeconds(6)
+  do { Start-Sleep -Milliseconds 300; $items = & $byName $script:hwnd '^(CPU: CPU \d+%|Sessions: S \d+(/\d+)?|Shell PID: PID \d+)$' } until ($items.Count -ge 3 -or (Get-Date) -gt $deadline)
+  $names = @($items | ForEach-Object { $_.Current.Name })
+  $allBar = @(& $byName $script:hwnd '^(CPU|Sessions|Shell PID)' | ForEach-Object { "[$($_.Current.Name)]" }) -join ' '
+  $shellPid = [string]((Send-Daemon '{"cmd":"list"}').sessions | Where-Object { $_.id -eq $firstId } | Select-Object -First 1 -ExpandProperty pid)
+  $cpuBtn = @($items | Where-Object { $_.Current.Name -like 'CPU:*' })
+  $mark = (Get-Content $trace).Count
+  $detail = @()
+  if ($cpuBtn.Count) {
+    & $clickEl $cpuBtn[0]
+    $null = & $waitSince 'status: detail Some\("cpu"\)'
+    $deadline = (Get-Date).AddSeconds(3)
+    do { Start-Sleep -Milliseconds 200; $detail = & $byName $script:hwnd '^(Usage: \d+%|Task Manager)$' } until ($detail.Count -ge 2 -or (Get-Date) -gt $deadline)
+  }
+  $tm = @($detail | Where-Object { $_.Current.Name -eq 'Task Manager' })
+  $fired = ''
+  if ($tm.Count) { & $clickEl $tm[0]; $fired = & $waitSince 'status: button Run\("Task Manager"' }
+  $mark = (Get-Content $trace).Count
+  Press 0x53 @(0x11, 0x10)    # Ctrl+Shift+S
+  $off = & $waitSince 'status bar: off'
+  Start-Sleep -Milliseconds 500
+  $barGone = (& $byName $script:hwnd '^Status bar$').Count -eq 0
+  $saved = [string]((Get-Content (Join-Path $state "config.json") -Raw | ConvertFrom-Json).status_bar)
+  Set-Content (Join-Path $state "config.json") '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0}'
+  if (-not $sampled) { Fail "status bar: it never sampled" }
+  elseif ($names.Count -lt 3) { Fail "status bar: wanted CPU, Sessions and Shell PID, saw: $($names -join ' | '); the bar holds: $allBar" }
+  elseif (-not ($names -contains "Shell PID: PID $shellPid")) { Fail "status bar: the shell PID is not the daemon's ($shellPid): $($names -join ' | ')" }
+  elseif ($detail.Count -lt 2) { Fail "status bar: clicking CPU did not open its detail" }
+  elseif (-not $fired) { Fail "status bar: Task Manager in the detail did nothing" }
+  elseif (-not $off -or -not $barGone -or $saved -ne 'False') { Fail "status bar: Ctrl+Shift+S did not hide it and save that ('$off', gone $barGone, saved '$saved')" }
+  else { Pass "status bar: the chosen items with live values, the shell's PID, a detail panel and its button, and Ctrl+Shift+S hides it and saves that" }
+
   # 27. The summon hotkey and the tray. A window with a hotkey set (one
   # nobody uses) registers it and puts up a tray icon that names it.
   # Closing the last window hides it to the tray, keeping its sessions; the
