@@ -15,6 +15,7 @@
 
 use crate::blocks;
 use crate::find;
+use crate::links;
 use crate::keys;
 use crate::vendor::colors::ColorPalette;
 use crate::vendor::input::keystroke_to_bytes;
@@ -118,6 +119,13 @@ pub struct TermView {
     /// When the match count was last brought up to date with new output:
     /// recounting a full history on every read of a flood is waste.
     find_counted: std::time::Instant,
+    /// The `clickable_links` setting.
+    clickable_links: bool,
+    /// The link under the pointer, underlined, and opened by a click.
+    hover_link: Option<links::Link>,
+    /// Of the last press: only a single click opens a link, so a double
+    /// click still selects the word it is on.
+    clicks: usize,
     _reader: Task<()>,
 }
 
@@ -137,6 +145,8 @@ pub struct Style {
     pub ctrl_v_paste: bool,
     /// The `ctrl_f_find` setting: plain Ctrl+F opens find.
     pub ctrl_f_find: bool,
+    /// The `clickable_links` setting: a click opens a link.
+    pub clickable_links: bool,
     pub cols: usize,
     pub rows: usize,
 }
@@ -188,6 +198,9 @@ impl TermView {
             ctrl_v_paste: style.ctrl_v_paste,
             ctrl_f_find: style.ctrl_f_find,
             find: None,
+            clickable_links: style.clickable_links,
+            hover_link: None,
+            clicks: 0,
             find_counted: std::time::Instant::now(),
             font: Font {
                 family: style.font_family,
@@ -547,6 +560,7 @@ impl TermView {
             self.report(0, col, row, true, cx);
             return;
         }
+        self.clicks = e.click_count;
         let ty = match e.click_count {
             2 => SelectionType::Semantic,
             3 => SelectionType::Lines,
@@ -557,7 +571,23 @@ impl TermView {
         cx.notify();
     }
 
-    fn on_mouse_move(&mut self, e: &MouseMoveEvent, _w: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_move(&mut self, e: &MouseMoveEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if e.pressed_button.is_none() {
+            let link = self.link_under(e.position, e.modifiers.shift);
+            // For checks: what each move found, at the physical pixel it
+            // was posted to. The dump cannot say: Windows follows every
+            // posted move with one at the real cursor, which takes the
+            // hover straight back if that is over the window.
+            if std::env::var_os("GTPROTO_TRACE_MOVES").is_some() {
+                let s = w.scale_factor();
+                let (x, y) = ((f32::from(e.position.x) * s).round(), (f32::from(e.position.y) * s).round());
+                crate::trace(&format!("move {x},{y} link {}", link.as_ref().map_or("none", |l| l.url.as_str())));
+            }
+            if link != self.hover_link {
+                self.hover_link = link;
+                cx.notify();
+            }
+        }
         if e.pressed_button != Some(MouseButton::Left) {
             return;
         }
@@ -584,6 +614,26 @@ impl TermView {
             return;
         }
         self.selecting = false;
+        // A click - one press, no drag - on a link opens it. The press
+        // started an empty selection, which goes.
+        let dragged = self.term.lock().selection.as_ref().is_some_and(|s| !s.is_empty());
+        if self.clicks == 1 && !dragged {
+            if let Some(link) = self.link_under(e.position, e.modifiers.shift) {
+                self.term.lock().selection = None;
+                open_link(&link.url, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// The link at a point of the view, when links are on and the mouse is
+    /// not the program's.
+    fn link_under(&self, pos: Point<Pixels>, shift: bool) -> Option<links::Link> {
+        if !self.clickable_links || self.reporting(shift) {
+            return None;
+        }
+        let (point, ..) = self.point_at(pos)?;
+        links::link_at(&self.term.lock(), point)
     }
 
     /// Right click: copy if something is selected, paste otherwise - the
@@ -786,6 +836,7 @@ fn dump_screen(
     cell_h: Pixels,
     scale: f32,
     find: Option<serde_json::Value>,
+    link: Option<&str>,
 ) {
     static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     let Some(path) = PATH.get_or_init(|| std::env::var_os("GTPROTO_DUMP").map(Into::into)) else { return };
@@ -820,6 +871,7 @@ fn dump_screen(
         "cell_w": f32::from(cell_w) * scale,
         "cell_h": f32::from(cell_h) * scale,
         "find": find,
+        "link": link,
     });
     // Whole-file replace, so a reader never sees half of one.
     let tmp = path.with_extension("tmp");
@@ -855,6 +907,8 @@ impl Render for TermView {
         let focus = self.focus.clone();
         let marked = self.marked.clone();
         let finding = self.find.clone();
+        let link = self.hover_link.clone();
+        let pointer = link.is_some();
         let bar = self.find.as_ref().map(|f| find_bar(f, &self.palette, &self.font));
         // Only built while a screen reader (or other assistive technology)
         // is connected: walking the grid every frame for nobody is waste.
@@ -865,6 +919,7 @@ impl Render for TermView {
             .role(Role::Terminal)
             .aria_label("Terminal")
             .when_some(spoken, |d, text| d.aria_value(text))
+            .when(pointer, |d| d.cursor_pointer())
             .size_full()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
@@ -901,7 +956,7 @@ impl Render for TermView {
                         // Text input (typed characters, IME, emoji panel) goes to
                         // this view while it has focus.
                         window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
-                        paint_grid(bounds, &term.lock(), &palette, transparent, &font, font_size, cell_w, cell_h, focused, finding.as_ref(), window, cx);
+                        paint_grid(bounds, &term.lock(), &palette, transparent, &font, font_size, cell_w, cell_h, focused, finding.as_ref(), link.as_ref(), window, cx);
                         if let Some(m) = marked.as_deref() {
                             paint_marked(m, &term.lock(), bounds, &palette, &font, font_size, cell_w, cell_h, window, cx);
                         }
@@ -911,6 +966,22 @@ impl Render for TermView {
             )
             .when_some(bar, |d, bar| d.child(bar))
     }
+}
+
+/// Open a link the person clicked: in the browser, as the app does, and
+/// only if it is a web or mail link (links.rs says why). With
+/// GTPROTO_NO_OPEN set it is only logged, so checks open nothing.
+fn open_link(url: &str, cx: &mut Context<TermView>) {
+    if !links::openable(url) {
+        crate::trace(&format!("link: not opened, not a web link: {url}"));
+        return;
+    }
+    if std::env::var_os("GTPROTO_NO_OPEN").is_some() {
+        crate::trace(&format!("link: open {url} (not, GTPROTO_NO_OPEN)"));
+        return;
+    }
+    crate::trace(&format!("link: open {url}"));
+    cx.open_url(url);
 }
 
 /// The find bar, over the top right of the terminal: the query with a
@@ -962,6 +1033,7 @@ fn paint_grid(
     cell_h: Pixels,
     focused: bool,
     finding: Option<&find::Find>,
+    link: Option<&links::Link>,
     window: &mut Window,
     cx: &mut gpui::App,
 ) {
@@ -1089,7 +1161,7 @@ fn paint_grid(
                 "current": current,
             })
         });
-        dump_screen(&runs, term, origin, cell_w, cell_h, window.scale_factor(), find_dump);
+        dump_screen(&runs, term, origin, cell_w, cell_h, window.scale_factor(), find_dump, link.map(|l| l.url.as_str()));
     }
 
     for (row, col, width, color) in bgs {
@@ -1108,6 +1180,23 @@ fn paint_grid(
         window.paint_quad(fill(b, color));
         if current {
             window.paint_quad(outline(b, Hsla::from(rgba(0xff9800ff)), BorderStyle::default()));
+        }
+    }
+    // The hovered link, underlined across every row it covers.
+    if let Some(l) = link {
+        let last = term.last_column().0;
+        for line in l.start.line.0..=l.end.line.0 {
+            let row = line + offset;
+            if row < 0 || row as usize >= rows {
+                continue;
+            }
+            let from = if line == l.start.line.0 { l.start.column.0 } else { 0 };
+            let to = if line == l.end.line.0 { l.end.column.0 } else { last };
+            let b = Bounds::new(
+                origin + Point::new(cell_w * from as f32, cell_h * (row as f32 + 1.0) - px(1.5)),
+                gpui::size(cell_w * (to + 1 - from) as f32, px(1.0)),
+            );
+            window.paint_quad(fill(b, default_fg));
         }
     }
 

@@ -99,6 +99,10 @@ $env:LOCALAPPDATA = $Scratch
 $state = Join-Path $Scratch "GTerminal"
 $dump = Join-Path $Scratch "screen.json"
 $env:GTPROTO_DUMP = $dump
+# A clicked link is logged, never opened: no check puts a browser on the desktop.
+$env:GTPROTO_NO_OPEN = "1"
+# Each mouse move's finding, logged: #19 reads hover from there (see there).
+$env:GTPROTO_TRACE_MOVES = "1"
 
 $failed = 0
 function Pass($m) { Write-Host "PASS $m" -ForegroundColor Green }
@@ -536,6 +540,46 @@ $(Text $s)" }
     if (($saved -join ',') -ne ($moved -join ',')) { Fail "tab drag: order is [$($saved -join ',')], wanted [$($moved -join ',')]. trace: $said" }
     elseif ($said -notmatch [regex]::Escape("now [$($moved -join ', ')]")) { Fail "tab drag: the window's tabs are not in the saved order: $said" }
     else { Pass "tab drag: the first tab, dropped on the last one's right half, went after it, and the order was saved" }
+  }
+
+  # 19. Links. A URL in the output: hovering it finds it, hovering beside
+  # it does not, a click opens it (logged, not opened), and a drag across it
+  # selects instead of opening. Hover is read from the trace, per posted
+  # move: Windows follows each posted move with one at the real cursor, and
+  # if that is over the window it takes the hover straight back, so what
+  # the screen shows at any moment is a race.
+  # The tab in front is #15's PowerShell, where echo splits words onto lines.
+  Type-Line ('"see https://example.com/gt-' + 'check-19 here"')
+  $url = 'https://example.com/gt-check-19'
+  $s = Wait-Screen { param($s) @($s.lines | Where-Object { $_ -eq "see $url here" }).Count -ge 1 } 5000
+  $row = [array]::IndexOf([string[]]$s.lines, "see $url here")
+  if ($row -lt 0) { Fail "links: the URL line never drew`n$(Text $s)" }
+  else {
+    $on = CellXY $s 12 $row; $off = CellXY $s 1 $row; $end = CellXY $s ($url.Length + 3) $row
+    $found = { param($xy) $line = Get-Content $trace | Where-Object { $_ -match "move $($xy[0]),$($xy[1]) link (\S+)" } | Select-Object -Last 1; if ($line -and $line -match 'link (\S+)$') { $Matches[1] } }
+    [void][Chk.W]::PostMessage($script:hwnd, 0x200, [IntPtr]0, (LParam $on[0] $on[1]))
+    $deadline = (Get-Date).AddSeconds(2); do { Start-Sleep -Milliseconds 100; $hovered = & $found $on } until ($hovered -or (Get-Date) -gt $deadline)
+    [void][Chk.W]::PostMessage($script:hwnd, 0x200, [IntPtr]0, (LParam $off[0] $off[1]))
+    $deadline = (Get-Date).AddSeconds(2); do { Start-Sleep -Milliseconds 100; $beside = & $found $off } until ($beside -or (Get-Date) -gt $deadline)
+    [void][Chk.W]::PostMessage($script:hwnd, 0x201, [IntPtr]1, (LParam $on[0] $on[1]))
+    Start-Sleep -Milliseconds 60
+    [void][Chk.W]::PostMessage($script:hwnd, 0x202, [IntPtr]0, (LParam $on[0] $on[1]))
+    $opens = { @(Get-Content $trace | Where-Object { $_ -match [regex]::Escape("link: open $url") }).Count }
+    $deadline = (Get-Date).AddSeconds(2); do { Start-Sleep -Milliseconds 100 } until ((& $opens) -ge 1 -or (Get-Date) -gt $deadline)
+    $clicked = & $opens
+    Start-Sleep -Milliseconds 600   # past the double-click time, so the drag is a fresh press
+    [void][Chk.W]::PostMessage($script:hwnd, 0x201, [IntPtr]1, (LParam $on[0] $on[1]))
+    Start-Sleep -Milliseconds 60
+    [void][Chk.W]::PostMessage($script:hwnd, 0x200, [IntPtr]1, (LParam $end[0] $end[1]))
+    Start-Sleep -Milliseconds 60
+    [void][Chk.W]::PostMessage($script:hwnd, 0x202, [IntPtr]0, (LParam $end[0] $end[1]))
+    $s = Wait-Screen { param($s) $s.selection } 2000
+    $selected = $s.selection; Start-Sleep -Milliseconds 300; $afterDrag = & $opens
+    if ($hovered -ne $url) { Fail "links: hovering the URL gave '$hovered', wanted $url" }
+    elseif ($beside -ne 'none') { Fail "links: hovering 'see' gave '$beside', wanted none" }
+    elseif ($clicked -ne 1) { Fail "links: a click logged $clicked opens, wanted 1. $(Get-Content $trace | Where-Object { $_ -match 'link:' })" }
+    elseif (-not $selected -or $afterDrag -ne 1) { Fail "links: a drag selected '$selected' and opens went to $afterDrag; wanted a selection and no open" }
+    else { Pass "links: hover finds the URL and only the URL, a click opens it, a drag selects it instead" }
   }
 } finally {
   foreach ($id in $started) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }

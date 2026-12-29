@@ -26,6 +26,7 @@ mod blocks;
 mod contrast;
 mod find;
 mod keys;
+mod links;
 mod restore;
 mod tabs;
 mod term;
@@ -162,6 +163,7 @@ fn term_style(theme: &Theme) -> term::Style {
         // The app's setting, read where the app keeps it.
         ctrl_v_paste: mux::read_config()["ctrl_v_paste"].as_bool().unwrap_or(true),
         ctrl_f_find: mux::read_config()["ctrl_f_find"].as_bool().unwrap_or(true),
+        clickable_links: mux::read_config()["clickable_links"].as_bool().unwrap_or(true),
         cols: COLS as usize,
         rows: ROWS as usize,
     }
