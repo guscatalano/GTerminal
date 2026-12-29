@@ -109,6 +109,24 @@ $env:GTPROTO_DUMP = $dump
 $env:GTPROTO_NO_OPEN = "1"
 # Likewise a toast: logged, never shown.
 $env:GTPROTO_NO_TOAST = "1"
+# No tray icon for the windows the checks open (one stays in the user's
+# tray, until hovered, for each window killed) except #27's, which tests it
+# and quits through it. And a summoned window is shown without taking the
+# keyboard from whatever the user is typing into.
+$env:GTPROTO_NO_TRAY = "1"
+$env:GTPROTO_NO_FOREGROUND = "1"
+Add-Type -Namespace Chk -Name M -MemberDefinition @"
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+// The summon window of one process: message-only windows hang off HWND_MESSAGE (-3).
+public static IntPtr Summon(int pid) {
+  IntPtr h = IntPtr.Zero;
+  while ((h = FindWindowEx(new IntPtr(-3), h, "GTProtoSummon", null)) != IntPtr.Zero) { uint p; GetWindowThreadProcessId(h, out p); if (p == pid) return h; }
+  return IntPtr.Zero;
+}
+"@
 # Each mouse move's finding, logged: #19 reads hover from there (see there).
 $env:GTPROTO_TRACE_MOVES = "1"
 $env:GTPROTO_TRACE_KEYS = "1"
@@ -883,6 +901,52 @@ $(Text $s)" }
   elseif ($out.menu -notmatch 'Copy output') { Fail "menu: no 'Copy output' in $($out.menu)" }
   elseif ($out.clip -ne $long) { Fail "menu: Copy output gave '$($out.clip)'" }
   else { Pass "menu: the right button's menu copies a wrapped line whole, and a command's output" }
+
+  # 27. The summon hotkey and the tray. A window with a hotkey set (one
+  # nobody uses) registers it and puts up a tray icon that names it.
+  # Closing the last window hides it to the tray, keeping its sessions; the
+  # hotkey brings it back, and so does the tray's click; the tray's Quit
+  # ends the program and leaves the sessions running. Each is posted to the
+  # program's own message window, never typed.
+  Stop-Process -Id $p.Id -Force; Start-Sleep -Milliseconds 800
+  Set-Content (Join-Path $state "config.json") '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0,"summon_hotkey":"Control+Alt+Shift+F23"}'
+  $mark = (Get-Content $trace).Count
+  $env:GTPROTO_TRACE = $trace; $env:GTPROTO_NO_TRAY = $null
+  $p = Start-Process -FilePath $Proto -PassThru; $started += $p.Id
+  $env:GTPROTO_TRACE = $null; $env:GTPROTO_NO_TRAY = "1"
+  $opened = & $waitSince 'window open, tabs' 10000
+  $ids = if ($opened -match '\[(.*)\]') { @([int[]]($Matches[1] -split ',\s*')) } else { @() }
+  $registered = & $waitSince 'summon: registered Ctrl\+Alt\+Shift\+F23'
+  $tray = & $waitSince 'tray: .*press Ctrl\+Alt\+Shift\+F23 to show'
+  $script:hwnd = [IntPtr]::Zero
+  foreach ($i in 1..50) { $script:hwnd = [Chk.W]::Find($p.Id); if ($script:hwnd -ne [IntPtr]::Zero) { break }; Start-Sleep -Milliseconds 100 }
+  $msgWin = [IntPtr]::Zero
+  foreach ($i in 1..30) { $msgWin = [Chk.M]::Summon($p.Id); if ($msgWin -ne [IntPtr]::Zero) { break }; Start-Sleep -Milliseconds 100 }
+  $waitVisible = { param($want) $deadline = (Get-Date).AddSeconds(3); do { Start-Sleep -Milliseconds 100 } until ([Chk.M]::IsWindowVisible($script:hwnd) -eq $want -or (Get-Date) -gt $deadline); [Chk.M]::IsWindowVisible($script:hwnd) -eq $want }
+  [void][Chk.M]::PostMessage($script:hwnd, 0x10, [IntPtr]0, [IntPtr]0)        # WM_CLOSE
+  $hid = & $waitSince 'close: hidden to the tray'
+  $hidden = & $waitVisible $false
+  $kept = @((Send-Daemon '{"cmd":"list"}').sessions | Where-Object { $ids -contains $_.id -and $_.attached }).Count
+  [void][Chk.M]::PostMessage($msgWin, 0x312, [IntPtr]1, [IntPtr]0)            # WM_HOTKEY
+  $byKey = (& $waitSince 'summon: showed the window') -and (& $waitVisible $true)
+  [void][Chk.M]::PostMessage($script:hwnd, 0x10, [IntPtr]0, [IntPtr]0)
+  $null = & $waitVisible $false
+  $mark = (Get-Content $trace).Count
+  [void][Chk.M]::PostMessage($msgWin, 0x8001, [IntPtr]1, [IntPtr]0x202)       # the tray's callback: left button up
+  $byTray = (& $waitSince 'summon: showed the window') -and (& $waitVisible $true)
+  [void][Chk.M]::PostMessage($msgWin, 0x111, [IntPtr]2, [IntPtr]0)            # WM_COMMAND: Quit
+  $quit = $p.WaitForExit(5000)
+  $alive = @((Send-Daemon '{"cmd":"list"}').sessions | Where-Object { $ids -contains $_.id -and $_.alive -and -not $_.expires_ms }).Count
+  if (-not $registered) { Fail "summon: the hotkey was not registered: $(& $since 'summon')" }
+  elseif (-not $tray) { Fail "summon: the tray does not name the hotkey: $(& $since 'tray')" }
+  elseif ($msgWin -eq [IntPtr]::Zero) { Fail "summon: no message window for process $($p.Id)" }
+  elseif (-not $hid -or -not $hidden) { Fail "summon: closing the last window did not hide it ('$hid', hidden $hidden)" }
+  elseif ($kept -ne $ids.Count) { Fail "summon: hidden, the window should keep its $($ids.Count) sessions attached; $kept are" }
+  elseif (-not $byKey) { Fail "summon: the hotkey did not bring the window back" }
+  elseif (-not $byTray) { Fail "summon: the tray's click did not bring the window back" }
+  elseif (-not $quit) { Fail "summon: the tray's Quit did not end the program" }
+  elseif ($alive -ne $ids.Count) { Fail "summon: after Quit $alive of $($ids.Count) sessions run on, wanted all" }
+  else { Pass "summon: the hotkey is registered and named in the tray, closing hides to the tray, the hotkey and the tray bring it back, and Quit leaves the sessions running" }
 } finally {
   foreach ($id in $started) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
   if ($null -ne $savedClip) { Set-Clipboard -Value $savedClip }

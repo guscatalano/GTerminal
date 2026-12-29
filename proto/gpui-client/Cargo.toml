@@ -29,6 +29,9 @@ regex = "1"
 tauri-winrt-notification = "0.7"
 # The window's handle, to ask Windows whether it is in front: gpui's own.
 raw-window-handle = "0.6"
+# The summon hotkey and the tray: a message-only window, RegisterHotKey,
+# Shell_NotifyIcon. Already in the tree through gterminal-core.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi"] }
 
 [profile.release]
 debug = false

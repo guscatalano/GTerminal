@@ -32,6 +32,7 @@ mod links;
 mod notify;
 mod restore;
 mod shortcuts;
+mod summon;
 mod tabs;
 mod term;
 mod theme;
@@ -1351,6 +1352,11 @@ impl Render for Workspace {
         if self.closing {
             window.remove_window();
         }
+        if window.is_window_active() {
+            if let Some(h) = hwnd_of(window) {
+                LAST_FRONT.store(h, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         if self.refocus {
             self.refocus = false;
             if let Some(p) = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)) {
@@ -1512,7 +1518,23 @@ fn open_workspace(ids: Vec<u32>, cx: &mut App) -> Result<()> {
         ..Default::default()
     };
     let trees = restore::group(&ids, &restore::load_layouts(&restore::order_path(&state_dir())));
-    let opening = cx.open_window(options, move |_window: &mut Window, cx| {
+    let opening = cx.open_window(options, move |window: &mut Window, cx| {
+        if let Some(h) = hwnd_of(window) {
+            if let Ok(mut all) = WINDOWS.lock() {
+                all.push(h);
+            }
+            LAST_FRONT.store(h, std::sync::atomic::Ordering::SeqCst);
+        }
+        window.on_window_should_close(cx, |window, cx| {
+            if cx.windows().len() <= 1 && close_hides() {
+                if let Some(h) = hwnd_of(window) {
+                    summon::hide(h);
+                    trace("close: hidden to the tray");
+                    return false;
+                }
+            }
+            true
+        });
         cx.new(|cx| {
             let theme = Rc::new(theme::from_config(&state_dir()));
             trace(&format!("theme {}", theme.name));
@@ -1581,6 +1603,55 @@ fn open_workspace(ids: Vec<u32>, cx: &mut App) -> Result<()> {
     Ok(())
 }
 
+/// Every window's handle, and the one last in front: what the summon
+/// hotkey and the tray mean (the app's focused_window).
+static WINDOWS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+static LAST_FRONT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+fn hwnd_of(window: &Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => Some(h.hwnd.get()),
+        _ => None,
+    }
+}
+
+/// The window the hotkey and tray act on: the last one in front, or else
+/// any still open.
+fn summon_target() -> Option<isize> {
+    let mut all = WINDOWS.lock().ok()?;
+    all.retain(|h| summon::exists(*h));
+    let last = LAST_FRONT.load(std::sync::atomic::Ordering::SeqCst);
+    if all.contains(&last) { Some(last) } else { all.first().copied() }
+}
+
+fn on_summon(ask: summon::Ask, cx: &mut App) {
+    match ask {
+        summon::Ask::Quit => {
+            summon::remove_tray();
+            cx.quit();
+        }
+        _ => {
+            let Some(h) = summon_target() else { return };
+            // One key, both directions, keyed on being in front: a window
+            // you can see behind three others comes forward, as the app's.
+            if ask == summon::Ask::Toggle && summon::visible(h) && summon::in_front(h) {
+                summon::hide(h);
+                trace("summon: hid the window");
+            } else {
+                summon::show(h);
+                trace("summon: showed the window");
+            }
+        }
+    }
+}
+
+/// Closing the last window hides it to the tray (close_action "hide", the
+/// app's default), which keeps the summon hotkey worth having.
+fn close_hides() -> bool {
+    std::env::var_os("GTPROTO_NO_TRAY").is_none() && mux::read_config()["close_action"].as_str().unwrap_or("hide") == "hide"
+}
+
 fn main() -> Result<()> {
     T0.set(Instant::now()).ok();
     let ids = startup_sessions()?;
@@ -1592,6 +1663,14 @@ fn main() -> Result<()> {
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
+            }
+        })
+        .detach();
+        let hotkey = mux::read_config()["summon_hotkey"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+        let asks = summon::start(hotkey, concat!("GPUI proto ", env!("CARGO_PKG_VERSION")));
+        cx.spawn(async move |cx| {
+            while let Ok(ask) = asks.recv_async().await {
+                cx.update(|cx| on_summon(ask, cx));
             }
         })
         .detach();
