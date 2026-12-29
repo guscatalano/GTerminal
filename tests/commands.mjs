@@ -29,6 +29,7 @@ const srcDir = join(here, "..", "src-tauri", "src");
 // socket round trip to the daemon, the network, or a file read with no
 // bound on its size.
 const OFF_UI_THREAD = new Set([
+  "agent_seen", // a request to the daemon
   "system_stats",
   "perf_counters",
   "perf_objects",
