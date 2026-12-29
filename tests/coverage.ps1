@@ -98,7 +98,7 @@ try {
         }
       }
 
-      & cargo test --lib
+      & cargo test --workspace --lib
       if ($LASTEXITCODE -ne 0) { throw "the unit tests failed under coverage ($LASTEXITCODE)" }
 
       if (-not $SkipE2E) {

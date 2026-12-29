@@ -1,5 +1,6 @@
 mod claude_usage;
-mod mux;
+// The daemon lives in crates/gterminal-core, shared with the GPUI client.
+pub(crate) use gterminal_core::mux;
 mod nowplaying;
 mod remote;
 mod stats;

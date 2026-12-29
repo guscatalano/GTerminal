@@ -1,0 +1,37 @@
+[package]
+name = "gterminal-core"
+# Not the shipped version: tauri.conf.json's is, and build.rs exposes it
+# as GTERMINAL_VERSION, exactly as src-tauri does.
+version = "0.1.0"
+description = "GTerminal's session daemon and its protocol, shared by the window clients"
+edition = "2021"
+publish = false
+
+# Code that does not depend on the window toolkit, so the Tauri app and the
+# GPUI client can both use it. A member of src-tauri's workspace, so its
+# Cargo.lock and target folder are the app's and tests, coverage and
+# mutation testing reach it with --workspace; the GPUI client depends on it
+# by path from outside, keeping its own lock, so gpui's dependency versions
+# never mix into the shipping app's.
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+portable-pty = "0.9"
+
+[target.'cfg(windows)'.dependencies]
+# The same version and features as src-tauri, so cargo builds one copy.
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Performance",
+  "Win32_System_Power",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_Security_Cryptography",
+  "Win32_Storage_FileSystem",
+  "Win32_Storage_Packaging_Appx",
+  "Win32_System_Registry",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Shell",
+] }

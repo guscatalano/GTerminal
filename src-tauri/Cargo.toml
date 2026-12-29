@@ -17,6 +17,12 @@ edition = "2021"
 name = "gterminal_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+# The app and the code it shares with the GPUI client (core/). A workspace
+# so tests, coverage and mutation testing cover both with --workspace; the
+# lock file and target folder stay here.
+[workspace]
+members = [".", "core"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -26,6 +32,8 @@ tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 portable-pty = "0.9"
+# The session daemon and its protocol, shared with the GPUI client.
+gterminal-core = { path = "core" }
 tauri-plugin-dialog = "2.7.2"
 tauri-plugin-global-shortcut = "2.3.2"
 tauri-plugin-clipboard-manager = "2.3.2"
