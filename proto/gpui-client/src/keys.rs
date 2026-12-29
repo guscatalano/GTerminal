@@ -24,6 +24,9 @@ pub struct Context {
     pub alternate: bool,
     /// The `ctrl_v_paste` setting: true unless turned off.
     pub ctrl_v_paste: bool,
+    /// The `ctrl_f_find` setting: plain Ctrl+F opens find as well as
+    /// Ctrl+Shift+F, outside full-screen programs (where it pages forward).
+    pub ctrl_f_find: bool,
     /// Something is selected.
     pub selection: bool,
 }
@@ -32,6 +35,8 @@ pub struct Context {
 pub enum Action {
     Copy,
     Paste,
+    /// Open the find bar.
+    Find,
     ScrollUp,
     ScrollDown,
     /// Ctrl+Shift+Up / Down: the prompt above or below the top of the view.
@@ -65,6 +70,8 @@ pub fn route(p: Press, cx: Context) -> Action {
         "up" if ctrl_shift && !cx.alternate => Action::PromptUp,
         "down" if ctrl_shift && !cx.alternate => Action::PromptDown,
         "e" if ctrl_shift && !cx.alternate => Action::FailureBack,
+        "f" if ctrl_shift => Action::Find,
+        "f" if only_ctrl && cx.ctrl_f_find && !cx.alternate => Action::Find,
         _ => Action::Pass,
     };
     // Windows repeats a held key every few tens of milliseconds. Pasting and
@@ -72,7 +79,7 @@ pub fn route(p: Press, cx: Context) -> Action {
     // the double paste nobody can reproduce on purpose, because it depends
     // on how long the key was down. Scrolling is meant to repeat.
     match claimed {
-        Action::Copy | Action::Paste if p.held => Action::Swallow,
+        Action::Copy | Action::Paste | Action::Find if p.held => Action::Swallow,
         a => a,
     }
 }
@@ -112,7 +119,7 @@ impl CloseTwice {
 mod tests {
     use super::*;
 
-    const SHELL: Context = Context { alternate: false, ctrl_v_paste: true, selection: false };
+    const SHELL: Context = Context { alternate: false, ctrl_v_paste: true, ctrl_f_find: true, selection: false };
 
     fn ctrl(key: &str) -> Press<'_> {
         Press { key, ctrl: true, ..Default::default() }
@@ -205,6 +212,21 @@ mod tests {
         for key in ["up", "down", "e"] {
             assert_eq!(route(ctrl_shift(key), vim), Action::Pass, "{key}");
         }
+    }
+
+    #[test]
+    fn find_follows_the_apps_rule() {
+        assert_eq!(route(ctrl("f"), SHELL), Action::Find);
+        assert_eq!(route(ctrl_shift("f"), SHELL), Action::Find);
+        // Off: only Ctrl+Shift+F. Ctrl+F is the shell's (forward a character).
+        let off = Context { ctrl_f_find: false, ..SHELL };
+        assert_eq!(route(ctrl("f"), off), Action::Pass);
+        assert_eq!(route(ctrl_shift("f"), off), Action::Find);
+        // Over vim and less Ctrl+F pages forward.
+        let vim = Context { alternate: true, ..SHELL };
+        assert_eq!(route(ctrl("f"), vim), Action::Pass);
+        assert_eq!(route(ctrl_shift("f"), vim), Action::Find);
+        assert_eq!(route(Press { held: true, ..ctrl("f") }, SHELL), Action::Swallow);
     }
 
     #[test]

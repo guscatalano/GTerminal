@@ -14,6 +14,7 @@
 //! grid cannot drift. Backgrounds, selection and cursor are quads.
 
 use crate::blocks;
+use crate::find;
 use crate::keys;
 use crate::vendor::colors::ColorPalette;
 use crate::vendor::input::keystroke_to_bytes;
@@ -30,7 +31,7 @@ use gpui::{
     ElementInputHandler, EntityInputHandler, UTF16Selection,
     EventEmitter, FocusHandle, Font, FontFeatures, FontStyle, FontWeight, Hsla, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent,
-    Role, SharedString, Task, TextRun, UnderlineStyle, Window,
+    Role, SharedString, Task, TextRun, UnderlineStyle, Window, rgba,
 };
 use parking_lot::Mutex;
 use serde_json::json;
@@ -111,6 +112,12 @@ pub struct TermView {
     /// Rows trimmed off the top of the history since the start, so a row's
     /// number (`Rows`) stays the same while it scrolls.
     dropped: u64,
+    ctrl_f_find: bool,
+    /// The find bar, while it is open.
+    find: Option<find::Find>,
+    /// When the match count was last brought up to date with new output:
+    /// recounting a full history on every read of a flood is waste.
+    find_counted: std::time::Instant,
     _reader: Task<()>,
 }
 
@@ -128,6 +135,8 @@ pub struct Style {
     /// The `ctrl_v_paste` setting: plain Ctrl+V pastes (outside full-screen
     /// programs). Ctrl+Shift+V always does.
     pub ctrl_v_paste: bool,
+    /// The `ctrl_f_find` setting: plain Ctrl+F opens find.
+    pub ctrl_f_find: bool,
     pub cols: usize,
     pub rows: usize,
 }
@@ -177,6 +186,9 @@ impl TermView {
             palette: style.palette,
             transparent: style.transparent,
             ctrl_v_paste: style.ctrl_v_paste,
+            ctrl_f_find: style.ctrl_f_find,
+            find: None,
+            find_counted: std::time::Instant::now(),
             font: Font {
                 family: style.font_family,
                 features: FontFeatures::default(),
@@ -210,6 +222,8 @@ impl TermView {
             // prompts and no history to number, so marks there are ignored.
             let term = self.term.clone();
             let mut t = term.lock();
+            let base = self.dropped + t.grid().history_size() as u64;
+            let alternate = t.mode().contains(TermMode::ALT_SCREEN);
             let mut at = 0;
             for mark in self.marks.scan(bytes) {
                 advance(&mut self.parser, &mut t, &bytes[at..mark.end], &mut self.dropped);
@@ -221,6 +235,23 @@ impl TermView {
             }
             advance(&mut self.parser, &mut t, &bytes[at..], &mut self.dropped);
             self.blocks.forget_before(self.dropped);
+            if let Some(f) = self.find.as_mut() {
+                // Output moves the text up: the match being looked at keeps
+                // its text, not its place on the screen. Gone off the top,
+                // or onto another screen, and there is no place to keep.
+                let moved = (self.dropped + t.grid().history_size() as u64) as i64 - base as i64;
+                let same_screen = alternate == t.mode().contains(TermMode::ALT_SCREEN);
+                f.current = f.current.take().filter(|_| same_screen).and_then(|m| {
+                    let (mut s, mut e) = (*m.start(), *m.end());
+                    s.line -= moved as i32;
+                    e.line -= moved as i32;
+                    (s.line >= t.topmost_line()).then_some(s..=e)
+                });
+                if self.find_counted.elapsed() > std::time::Duration::from_millis(250) {
+                    self.find_counted = std::time::Instant::now();
+                    f.recount(&t);
+                }
+            }
         }
         while let Ok(ev) = self.ui_rx.try_recv() {
             match ev {
@@ -251,17 +282,23 @@ impl TermView {
     fn on_key(&mut self, e: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let m = k.modifiers;
+        if self.find.is_some() {
+            self.find_key(e, cx);
+            return;
+        }
         let has_selection = self.term.lock().selection.as_ref().is_some_and(|s| !s.is_empty());
         let press = keys::Press { key: k.key.as_str(), ctrl: m.control, shift: m.shift, alt: m.alt, held: e.is_held };
         let ctx = keys::Context {
             alternate: self.mode().contains(TermMode::ALT_SCREEN),
             ctrl_v_paste: self.ctrl_v_paste,
+            ctrl_f_find: self.ctrl_f_find,
             selection: has_selection,
         };
         let action = keys::route(press, ctx);
         match action {
             keys::Action::Copy => self.copy(cx),
             keys::Action::Paste => self.paste(cx),
+            keys::Action::Find => self.open_find(cx),
             keys::Action::ScrollUp | keys::Action::ScrollDown => {
                 let dir = if action == keys::Action::ScrollUp { Scroll::PageUp } else { Scroll::PageDown };
                 self.term.lock().scroll_display(dir);
@@ -292,6 +329,104 @@ impl TermView {
             self.type_text(&String::from_utf8_lossy(&bytes), cx);
             cx.stop_propagation();
         }
+    }
+
+    // ── find ────────────────────────────────────────────────────────────
+
+    /// Open the bar, starting from a one-line selection when there is one:
+    /// that is almost always what was meant.
+    fn open_find(&mut self, cx: &mut Context<Self>) {
+        let selected = {
+            let mut t = self.term.lock();
+            let s = t.selection_to_string().filter(|s| !s.is_empty() && !s.contains('\n'));
+            t.selection = None;
+            s
+        };
+        let mut f = self.find.take().unwrap_or_default();
+        if let Some(s) = selected {
+            f.query = s;
+        }
+        self.find = Some(f);
+        crate::trace("find: open");
+        self.search(find::From::Newest, cx);
+    }
+
+    fn close_find(&mut self, cx: &mut Context<Self>) {
+        // The query is kept for next time, as the app's bar keeps its text;
+        // the place is not.
+        self.find = None;
+        self.term.lock().scroll_display(Scroll::Bottom);
+        crate::trace("find: closed");
+        cx.notify();
+    }
+
+    /// Search again and bring the match into view.
+    fn search(&mut self, from: find::From, cx: &mut Context<Self>) {
+        let Some(f) = self.find.as_mut() else { return };
+        let mut t = self.term.lock();
+        f.run(&t, from);
+        self.find_counted = std::time::Instant::now();
+        if let Some(m) = f.current.clone() {
+            t.scroll_to_point(*m.start());
+        }
+        crate::trace(&format!("find: {:?} {:?} -> {}", from, f.query, f.status()));
+        drop(t);
+        cx.notify();
+    }
+
+    /// The keyboard while the bar is open. Enter goes up the history to the
+    /// next older match and Shift+Enter down to a newer one - a terminal is
+    /// searched from the bottom - and both wrap. Esc closes. Alt+C, Alt+R
+    /// and Alt+W turn match case, regex and whole word on and off, as in
+    /// VS Code. Typed characters arrive as text (`replace_text_in_range`).
+    fn find_key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) {
+        let k = &e.keystroke;
+        let m = k.modifiers;
+        let only_alt = m.alt && !m.control && !m.shift;
+        match k.key.as_str() {
+            "escape" => self.close_find(cx),
+            "enter" => self.search(if m.shift { find::From::Next } else { find::From::Prev }, cx),
+            "backspace" => {
+                if let Some(f) = self.find.as_mut() {
+                    if m.control {
+                        f.query.clear();
+                    } else {
+                        f.query.pop();
+                    }
+                }
+                self.search(find::From::Newest, cx);
+            }
+            "c" | "r" | "w" if only_alt => {
+                if let Some(f) = self.find.as_mut() {
+                    match k.key.as_str() {
+                        "c" => f.case = !f.case,
+                        "r" => f.regex = !f.regex,
+                        _ => f.word = !f.word,
+                    }
+                }
+                self.search(find::From::Newest, cx);
+            }
+            // Pasting into the query: its first line.
+            "v" if m.control && !m.alt => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    let line = text.lines().next().unwrap_or_default().to_string();
+                    if let Some(f) = self.find.as_mut() {
+                        f.query.push_str(&line);
+                    }
+                    self.search(find::From::Newest, cx);
+                }
+            }
+            _ => {
+                // Plain characters come as text, so they are not stopped
+                // here; nothing else reaches the shell while the bar is up.
+                let plain_char = k.key_char.as_deref().is_some_and(|c| !c.is_empty() && !c.chars().any(char::is_control));
+                let altgr = m.control && m.alt;
+                if plain_char && (altgr || (!m.control && !m.alt && !m.platform)) {
+                    return;
+                }
+            }
+        }
+        cx.stop_propagation();
     }
 
     /// Scroll so a prompt is at the top of the view: the one above or below
@@ -580,6 +715,11 @@ impl EntityInputHandler for TermView {
     /// Committed text: to the shell, as typing.
     fn replace_text_in_range(&mut self, _r: Option<std::ops::Range<usize>>, text: &str, _w: &mut Window, cx: &mut Context<Self>) {
         self.marked = None;
+        if let Some(f) = self.find.as_mut() {
+            f.query.extend(text.chars().filter(|c| !c.is_control()));
+            self.search(find::From::Newest, cx);
+            return;
+        }
         if !text.is_empty() {
             self.type_text(text, cx);
         }
@@ -645,6 +785,7 @@ fn dump_screen(
     cell_w: Pixels,
     cell_h: Pixels,
     scale: f32,
+    find: Option<serde_json::Value>,
 ) {
     static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     let Some(path) = PATH.get_or_init(|| std::env::var_os("GTPROTO_DUMP").map(Into::into)) else { return };
@@ -678,6 +819,7 @@ fn dump_screen(
         "origin_y": f32::from(origin.y) * scale,
         "cell_w": f32::from(cell_w) * scale,
         "cell_h": f32::from(cell_h) * scale,
+        "find": find,
     });
     // Whole-file replace, so a reader never sees half of one.
     let tmp = path.with_extension("tmp");
@@ -712,6 +854,8 @@ impl Render for TermView {
         let entity = cx.entity();
         let focus = self.focus.clone();
         let marked = self.marked.clone();
+        let finding = self.find.clone();
+        let bar = self.find.as_ref().map(|f| find_bar(f, &self.palette, &self.font));
         // Only built while a screen reader (or other assistive technology)
         // is connected: walking the grid every frame for nobody is waste.
         let spoken = window.is_a11y_active().then(|| screen_text(&self.term.lock()));
@@ -757,7 +901,7 @@ impl Render for TermView {
                         // Text input (typed characters, IME, emoji panel) goes to
                         // this view while it has focus.
                         window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
-                        paint_grid(bounds, &term.lock(), &palette, transparent, &font, font_size, cell_w, cell_h, focused, window, cx);
+                        paint_grid(bounds, &term.lock(), &palette, transparent, &font, font_size, cell_w, cell_h, focused, finding.as_ref(), window, cx);
                         if let Some(m) = marked.as_deref() {
                             paint_marked(m, &term.lock(), bounds, &palette, &font, font_size, cell_w, cell_h, window, cx);
                         }
@@ -765,7 +909,45 @@ impl Render for TermView {
                 )
                 .size_full(),
             )
+            .when_some(bar, |d, bar| d.child(bar))
     }
+}
+
+/// The find bar, over the top right of the terminal: the query with a
+/// caret, how many matches, and the three options, lit when on.
+fn find_bar(f: &find::Find, palette: &ColorPalette, font: &Font) -> impl IntoElement {
+    let fg = palette.resolve(Color::Named(NamedColor::Foreground), &Default::default());
+    let bg = palette.resolve(Color::Named(NamedColor::Background), &Default::default());
+    let option = |label: &'static str, on: bool, key: &'static str| {
+        div()
+            .px_1()
+            .rounded_sm()
+            .text_color(if on { bg } else { Hsla { a: 0.55, ..fg } })
+            .when(on, |d| d.bg(Hsla { a: 0.85, ..fg }))
+            .child(label)
+            .id(key)
+    };
+    div()
+        .absolute()
+        .top(px(6.0))
+        .right(px(14.0))
+        .flex()
+        .gap_2()
+        .items_center()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .bg(Hsla { a: 0.96, ..bg })
+        .border_1()
+        .border_color(Hsla { a: 0.35, ..fg })
+        .text_color(fg)
+        .font_family(font.family.clone())
+        .text_size(px(13.0))
+        .child(div().min_w(px(140.0)).child(format!("{}\u{258f}", f.query)))
+        .child(div().text_color(Hsla { a: 0.6, ..fg }).child(f.status()))
+        .child(option("Aa", f.case, "find-case"))
+        .child(option(".*", f.regex, "find-regex"))
+        .child(option("ab", f.word, "find-word"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -779,9 +961,12 @@ fn paint_grid(
     cell_w: Pixels,
     cell_h: Pixels,
     focused: bool,
+    finding: Option<&find::Find>,
     window: &mut Window,
     cx: &mut gpui::App,
 ) {
+    // Before the content is borrowed: the search reads the grid itself.
+    let found = finding.and_then(|f| f.regex().map(|mut re| (find::visible_matches(term, &mut re), f.current.clone())));
     let content = term.renderable_content();
     let colors = content.colors;
     let default_bg = palette.resolve(Color::Named(NamedColor::Background), colors);
@@ -874,8 +1059,37 @@ fn paint_grid(
         }
     }
 
+    // Matches, as spans of cells on the rows of the screen: the app's
+    // colours, amber for every match and orange for the one looked at.
+    let mut spans: Vec<(usize, usize, usize, bool)> = Vec::new(); // row, col, cells, current
+    if let Some((matches, current)) = &found {
+        let last = term.last_column().0;
+        for m in matches {
+            let is_current = current.as_ref().is_some_and(|c| c.start() == m.start());
+            for line in m.start().line.0..=m.end().line.0 {
+                let row = line + offset;
+                if row < 0 || row as usize >= rows {
+                    continue;
+                }
+                let from = if line == m.start().line.0 { m.start().column.0 } else { 0 };
+                let to = if line == m.end().line.0 { m.end().column.0 } else { last };
+                spans.push((row as usize, from, to + 1 - from, is_current));
+            }
+        }
+    }
+
     if focused {
-        dump_screen(&runs, term, origin, cell_w, cell_h, window.scale_factor());
+        let current = spans.iter().filter(|s| s.3).map(|s| json!([s.0, s.1, s.2])).collect::<Vec<_>>();
+        let find_dump = finding.map(|f| {
+            json!({
+                "query": f.query,
+                "status": f.status(),
+                "case": f.case, "regex": f.regex, "word": f.word,
+                "shown": spans.len(),
+                "current": current,
+            })
+        });
+        dump_screen(&runs, term, origin, cell_w, cell_h, window.scale_factor(), find_dump);
     }
 
     for (row, col, width, color) in bgs {
@@ -884,6 +1098,17 @@ fn paint_grid(
             gpui::size(cell_w * width as f32, cell_h),
         );
         window.paint_quad(fill(b, color));
+    }
+    for (row, col, cells, current) in spans {
+        let b = Bounds::new(
+            origin + Point::new(cell_w * col as f32, cell_h * row as f32),
+            gpui::size(cell_w * cells as f32, cell_h),
+        );
+        let color: Hsla = if current { rgba(0xff9800aa).into() } else { rgba(0xffd54f55).into() };
+        window.paint_quad(fill(b, color));
+        if current {
+            window.paint_quad(outline(b, Hsla::from(rgba(0xff9800ff)), BorderStyle::default()));
+        }
     }
 
     for (row, line) in runs.into_iter().enumerate() {

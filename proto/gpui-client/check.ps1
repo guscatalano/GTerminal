@@ -64,12 +64,16 @@ public static void Chord(IntPtr h, uint vk, uint[] mods) {
   try {
     var saved = new byte[256]; GetKeyboardState(saved);
     var st = (byte[])saved.Clone(); foreach (var m in mods) st[m] = 0x80; SetKeyboardState(st);
-    foreach (var m in mods) PostMessage(h, 0x0100, new IntPtr(m), new IntPtr(1 | (MapVirtualKey(m, 0) << 16)));
+    // With Alt held (and not Ctrl) Windows sends the system forms, with the
+    // context bit (29) set: that is what a real Alt+C looks like.
+    bool alt = System.Array.IndexOf(mods, 0x12u) >= 0 && System.Array.IndexOf(mods, 0x11u) < 0;
+    uint down = alt ? 0x0104u : 0x0100u, up = alt ? 0x0105u : 0x0101u, ctx = alt ? 0x20000000u : 0u;
+    foreach (var m in mods) PostMessage(h, m == 0x12u ? down : 0x0100u, new IntPtr(m), new IntPtr(unchecked((int)(1 | (MapVirtualKey(m, 0) << 16) | (m == 0x12u ? ctx : 0u)))));
     uint scan = MapVirtualKey(vk, 0);
-    PostMessage(h, 0x0100, new IntPtr(vk), new IntPtr(1 | (scan << 16)));
-    PostMessage(h, 0x0101, new IntPtr(vk), new IntPtr(unchecked((int)(1 | (scan << 16) | 0xC0000000u))));
+    PostMessage(h, down, new IntPtr(vk), new IntPtr(unchecked((int)(1 | (scan << 16) | ctx))));
+    PostMessage(h, up, new IntPtr(vk), new IntPtr(unchecked((int)(1 | (scan << 16) | ctx | 0xC0000000u))));
     System.Threading.Thread.Sleep(20);
-    foreach (var m in mods) PostMessage(h, 0x0101, new IntPtr(m), new IntPtr(unchecked((int)(1 | (MapVirtualKey(m, 0) << 16) | 0xC0000000u))));
+    foreach (var m in mods) PostMessage(h, m == 0x12u ? up : 0x0101u, new IntPtr(m), new IntPtr(unchecked((int)(1 | (MapVirtualKey(m, 0) << 16) | 0xC0000000u))));
     SetKeyboardState(saved);
   } finally { AttachThreadInput(me, target, false); }
 }
@@ -368,9 +372,12 @@ $(Text $s)" }
       if (@($s.lines | Where-Object { $_ -eq 'still-here' }).Count -ge 1) { Pass "Ctrl+Shift+N: a second window with its own tab; closing it left this one working" }
       else { Fail "after the second window closed, this one stopped answering" }
     }
-  }  # 15. Prompt to prompt (Ctrl+Shift+Up/Down) and back through failures
+  }
+
+  # 15. Prompt to prompt (Ctrl+Shift+Up/Down) and back through failures
   # (Ctrl+Shift+E), from the shell's command marks - in PowerShell, since
-  # cmd's marks carry no exit code, so it has no failures to walk. 13,000 lines between the two failures push the history
+  # cmd's marks carry no exit code, so it has no failures to walk.
+  # 13,000 lines between the two failures push the history
   # past what it keeps, so the first failure is trimmed away and every row
   # number has to have survived the trimming for the jumps to land.
   # The dump file is per process; this window takes it over.
@@ -413,7 +420,54 @@ $(Text $s)" }
     elseif ($upTop -notmatch 'exit 4') { Fail "Ctrl+Shift+Up with no prompt left above moved to '$upTop'" }
     elseif ($downTop -notmatch '1\.\.300') { Fail "Ctrl+Shift+Down: top row is '$downTop', wanted the 300-line command's prompt" }
     elseif (-not $down2Live) { Fail "Ctrl+Shift+Down toward the last prompt stopped short of the live view at '$down2Top'" }
-    elseif ($backTop -notmatch '1\.\.300') { Fail "Ctrl+Shift+Up: top row is '$backTop', wanted the 300-line command's prompt" }    else { Pass "command marks: Ctrl+Shift+E, Up and Down land on the right prompts after 13,000 lines trimmed the history" }
+    elseif ($backTop -notmatch '1\.\.300') { Fail "Ctrl+Shift+Up: top row is '$backTop', wanted the 300-line command's prompt" }
+    else { Pass "command marks: Ctrl+Shift+E, Up and Down land on the right prompts after 13,000 lines trimmed the history" }
+
+    # 16. Find (Ctrl+Shift+F), in the same window, its history now full.
+    # Two lines carry the needle, 400 lines apart; the commands that print
+    # them build it from pieces so their echo is not a match. Typing finds
+    # the newer one; Enter goes up to the older, scrolled into view, and
+    # wraps back; case is ignored until Alt+C; Esc closes and returns to
+    # the live view, and nothing typed into the bar reached the shell.
+    Press 0x4C @(0x11)          # Ctrl+L: a clean screen to read
+    Type-Line '"nee" + "dle-7 first"'
+    Type-Line '1..400 | % { "pad $_" }'
+    Type-Line '"nee" + "dle-7 second"'
+    Type-Line '1..5 | % { "after $_" }'
+    $s = Wait-Screen { param($s) @($s.lines | Where-Object { $_ -eq 'after 5' }).Count -ge 1 } 20000
+    $rowText = { param($s) if ($s.find -and @($s.find.current).Count -gt 0) { "$($s.lines[$s.find.current[0][0]])" } else { "" } }
+    Press 0x46 @(0x11, 0x10)    # Ctrl+Shift+F
+    $s = Wait-Screen { param($s) $null -ne $s.find } 3000
+    $opened = $null -ne $s.find
+    [Chk.W]::Text($script:hwnd, "needle-7")
+    $s = Wait-Screen { param($s) $s.find.status -eq '2 of 2' } 3000
+    $typed = $s.find.status; $typedRow = & $rowText $s
+    Press 0x0D                  # Enter: up to the older one
+    $s = Wait-Screen { param($s) $s.find.status -eq '1 of 2' } 3000
+    $olderStatus = $s.find.status; $olderRow = & $rowText $s; $olderOffset = $s.display_offset
+    Press 0x0D                  # and again: wraps to the newest
+    $s = Wait-Screen { param($s) $s.find.status -eq '2 of 2' } 3000
+    $wrapStatus = $s.find.status
+    foreach ($i in 1..8) { Press 0x08 }   # Backspace it all
+    [Chk.W]::Text($script:hwnd, "NEEDLE-7")
+    $s = Wait-Screen { param($s) $s.find.query -eq 'NEEDLE-7' -and $s.find.status -eq '2 of 2' } 3000
+    $upperStatus = $s.find.status
+    Press 0x43 @(0x12)          # Alt+C: match case
+    $s = Wait-Screen { param($s) $s.find.case -eq $true } 3000
+    $caseStatus = $s.find.status
+    Press 0x1B                  # Esc
+    $s = Wait-Screen { param($s) $null -eq $s.find -and $s.display_offset -eq 0 } 3000
+    $closed = $null -eq $s.find -and $s.display_offset -eq 0
+    $prompt = "$(@($s.lines | Where-Object { $_ -match '^PS [A-Z]:\\' })[-1])"
+    if (-not $opened) { Fail "Ctrl+Shift+F did not open the find bar" }
+    elseif ($typed -ne '2 of 2' -or $typedRow -notmatch 'needle-7 second') { Fail "typing found '$typed' on '$typedRow', wanted 2 of 2 on 'needle-7 second'" }
+    elseif ($olderStatus -ne '1 of 2' -or $olderRow -notmatch 'needle-7 first' -or $olderOffset -le 0) { Fail "Enter found '$olderStatus' on '$olderRow' at offset $olderOffset, wanted 1 of 2 on 'needle-7 first', scrolled back" }
+    elseif ($wrapStatus -ne '2 of 2') { Fail "Enter past the oldest gave '$wrapStatus', wanted it to wrap to 2 of 2" }
+    elseif ($upperStatus -ne '2 of 2') { Fail "NEEDLE-7 with match case off found '$upperStatus', wanted 2 of 2" }
+    elseif ($caseStatus -ne 'no matches') { Fail "with Alt+C on, NEEDLE-7 found '$caseStatus', wanted no matches" }
+    elseif (-not $closed) { Fail "Esc left the bar open or the view scrolled back" }
+    elseif ($prompt -match 'needle|NEEDLE') { Fail "the shell got what was typed into the bar: '$prompt'" }
+    else { Pass "find: typing, Enter up and around, case, and Esc, over a full history" }
   }} finally {
   foreach ($id in $started) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
   if ($null -ne $savedClip) { Set-Clipboard -Value $savedClip }
