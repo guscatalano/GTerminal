@@ -7,6 +7,7 @@
 //! state somewhere both windows can see is part of the switch.
 
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -95,10 +96,97 @@ pub fn merged_layouts(saved: &[crate::layout::Node], window: &[crate::layout::No
     out
 }
 
-pub fn save_state(path: &Path, order: &[u32], layouts: &[crate::layout::Node]) {
+/// The whole file: each writer changes its own keys and keeps the rest.
+fn read_state(path: &Path) -> Value {
+    std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}))
+}
+
+fn write_state(path: &Path, v: &Value) {
     let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, json!({ "order": order, "layouts": layouts }).to_string()).is_ok() {
+    if std::fs::write(&tmp, v.to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+pub fn save_state(path: &Path, order: &[u32], layouts: &[crate::layout::Node]) {
+    let mut v = read_state(path);
+    v["order"] = json!(order);
+    v["layouts"] = json!(layouts);
+    write_state(path, &v);
+}
+
+/// Parked sessions (Ctrl+Shift+H): detached, shown as pills, and not
+/// reopened as tabs at start-up, as the app's gterm-hidden.
+pub fn load_parked(path: &Path) -> Vec<u32> {
+    read_state(path)["parked"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64().map(|i| i as u32)).collect()).unwrap_or_default()
+}
+
+pub fn set_parked(path: &Path, ids: &[u32], parked: bool) {
+    let mut now = load_parked(path);
+    now.retain(|id| !ids.contains(id));
+    if parked {
+        now.extend(ids);
+    }
+    let mut v = read_state(path);
+    v["parked"] = json!(now);
+    write_state(path, &v);
+}
+
+/// What each session's shell last called it, for the restore menu and the
+/// pills of sessions no window has open.
+pub fn load_titles(path: &Path) -> HashMap<u32, String> {
+    read_state(path)["titles"].as_object().map(|o| o.iter().filter_map(|(k, v)| Some((k.parse().ok()?, v.as_str()?.to_string()))).collect()).unwrap_or_default()
+}
+
+/// These titles over the saved ones; only sessions the daemon still has
+/// are kept, as ids are reused once it restarts.
+pub fn save_titles(path: &Path, mine: &HashMap<u32, String>, live: Option<&[u32]>) {
+    let mut all = load_titles(path);
+    all.extend(mine.iter().map(|(k, v)| (*k, v.clone())));
+    if let Some(live) = live {
+        all.retain(|id, _| live.contains(id));
+    }
+    let mut v = read_state(path);
+    v["titles"] = json!(all.iter().map(|(k, t)| (k.to_string(), json!(t))).collect::<serde_json::Map<_, _>>());
+    write_state(path, &v);
+}
+
+/// A row of the restore menu (Ctrl+Shift+Z).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub id: u32,
+    pub label: String,
+}
+
+/// Sessions no window has open, oldest first, each named by its title or
+/// else its folder, with the app's countdown words (expirySuffix).
+pub fn menu_entries(list: &[Value], titles: &HashMap<u32, String>, now_ms: u64) -> Vec<Entry> {
+    let mut rows: Vec<(u64, Entry)> = list
+        .iter()
+        .filter(|v| v["attached"] != json!(true))
+        .filter_map(|v| {
+            let id = v["id"].as_u64()? as u32;
+            let folder = v["cwd"].as_str().unwrap_or_default().trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or_default().to_string();
+            let name = titles.get(&id).filter(|t| !t.is_empty()).cloned().unwrap_or_else(|| if folder.is_empty() { format!("session {id}") } else { folder });
+            let alive = v["alive"] != json!(false);
+            let label = format!("{name}{}", expiry_suffix(alive, v["expires_ms"].as_u64(), now_ms));
+            Some((v["created_ms"].as_u64().unwrap_or(0), Entry { id, label }))
+        })
+        .collect();
+    rows.sort_by_key(|(c, _)| *c);
+    rows.into_iter().map(|(_, e)| e).collect()
+}
+
+/// The app's expirySuffix: a countdown on a live shell is a close waiting
+/// to be undone; on one that has ended it is how long its output is kept.
+pub fn expiry_suffix(alive: bool, expires_ms: Option<u64>, now_ms: u64) -> String {
+    match expires_ms.filter(|e| *e != 0) {
+        None if alive => String::new(),
+        None => " · ended".into(),
+        Some(e) => {
+            let mins = (e.saturating_sub(now_ms)).div_ceil(60_000).max(1);
+            if alive { format!(" · closes in {mins}m") } else { format!(" · ended · kept {mins}m") }
+        }
     }
 }
 
@@ -188,6 +276,44 @@ mod tests {
         let new_mine = split(Dir::Col, leaf(1), leaf(2), 0.5);
         let out = merged_layouts(&[other.clone(), old_mine], &[new_mine.clone(), leaf(3)]);
         assert_eq!(out, [new_mine, other], "a lone pane is not a layout");
+    }
+
+    #[test]
+    fn countdown_words_follow_the_app() {
+        assert_eq!(expiry_suffix(true, None, 0), "");
+        assert_eq!(expiry_suffix(true, Some(0), 0), "", "zero is no window");
+        assert_eq!(expiry_suffix(false, None, 0), " · ended");
+        assert_eq!(expiry_suffix(true, Some(90_000), 0), " · closes in 2m", "a part minute counts");
+        assert_eq!(expiry_suffix(false, Some(60_000), 0), " · ended · kept 1m");
+        assert_eq!(expiry_suffix(true, Some(5), 10), " · closes in 1m", "never less than a minute");
+    }
+
+    #[test]
+    fn the_menu_lists_what_no_window_has() {
+        let list = vec![
+            json!({"id": 3, "created_ms": 30, "attached": false, "alive": true, "cwd": "C:\\work\\proj\\"}),
+            json!({"id": 1, "created_ms": 10, "attached": true, "alive": true, "cwd": "C:\\x"}),
+            json!({"id": 2, "created_ms": 20, "attached": false, "alive": true, "expires_ms": 120_000, "cwd": ""}),
+        ];
+        let titles = HashMap::from([(2, "build".to_string())]);
+        let rows = menu_entries(&list, &titles, 0);
+        assert_eq!(rows, [Entry { id: 2, label: "build · closes in 2m".into() }, Entry { id: 3, label: "proj".into() }]);
+    }
+
+    #[test]
+    fn each_key_of_the_file_keeps_the_others() {
+        let dir = std::env::temp_dir().join(format!("gtproto-keys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = order_path(&dir);
+        save_state(&p, &[1, 2], &[]);
+        set_parked(&p, &[5, 6], true);
+        save_titles(&p, &HashMap::from([(1, "a".to_string()), (9, "gone".to_string())]), Some(&[1, 2, 5]));
+        save_state(&p, &[2, 1], &[]);
+        set_parked(&p, &[5], false);
+        assert_eq!(load_order(&p), [2, 1]);
+        assert_eq!(load_parked(&p), [6]);
+        assert_eq!(load_titles(&p), HashMap::from([(1, "a".to_string())]), "a session the daemon no longer has drops out");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

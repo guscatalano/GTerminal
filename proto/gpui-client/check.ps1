@@ -749,6 +749,80 @@ $(Text $s)" }
   elseif ($leaked) { Fail "keys: the 2 pressed in Arrange reached the shell: $leaked" }
   elseif (-not $list -or -not $dialog -or -not $closedS) { Fail "keys: shortcut list '$list', dialog found $([bool]$dialog), Esc '$closedS'. UIA saw: $seen" }
   else { Pass "keys: Ctrl+9 is the last tab, Alt numbers the panes, Ctrl+Shift+Alt moves one, Arrange's keys stay its own, and the shortcut list opens and closes" }
+
+  # 24. Parking and the restore menu. Ctrl+Shift+H parks the first tab: its
+  # session is detached, not ended, and shows as a pill. A new window does
+  # not reopen it as a tab but shows the pill again, and a click on the pill
+  # brings it back. Parking another and ending it from Ctrl+Shift+Z with
+  # Delete twice ends it in the daemon, and its pill goes.
+  $sessionOf = { param($id) @((Send-Daemon '{"cmd":"list"}').sessions | Where-Object { $_.id -eq $id }) | Select-Object -First 1 }
+  $pills = { @($A::FromHandle($script:hwnd).FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -like 'Parked: *' }) }
+  $opened = & $lastTrace 'window open, tabs'
+
+  $mark = (Get-Content $trace).Count
+  Press 0x31 @(0x11); Start-Sleep -Milliseconds 300
+  Press 0x48 @(0x11, 0x10)    # Ctrl+Shift+H
+  $park1 = & $waitSince 'parked: \[\d+\]'
+  $parkedId = if ($park1 -match 'parked: \[(\d+)\]') { [int]$Matches[1] } else { -1 }
+  Start-Sleep -Milliseconds 500
+  $s1 = & $sessionOf $parkedId
+  $deadline = (Get-Date).AddSeconds(3); do { Start-Sleep -Milliseconds 150; $pill1 = & $pills } until ($pill1.Count -ge 1 -or (Get-Date) -gt $deadline)
+  # A new window, as after a restart.
+  Stop-Process -Id $p.Id -Force; Start-Sleep -Milliseconds 800
+  $mark = (Get-Content $trace).Count
+  $env:GTPROTO_TRACE = $trace
+  $p = Start-Process -FilePath $Proto -PassThru; $started += $p.Id
+  $env:GTPROTO_TRACE = $null
+  $reopened = & $waitSince 'window open, tabs' 10000
+  $pillsBack = & $since 'parked pills: '
+  $script:hwnd = [IntPtr]::Zero
+  foreach ($i in 1..50) { $script:hwnd = [Chk.W]::Find($p.Id); if ($script:hwnd -ne [IntPtr]::Zero) { break }; Start-Sleep -Milliseconds 100 }
+  $deadline = (Get-Date).AddSeconds(4); do { Start-Sleep -Milliseconds 150; $pill2 = & $pills } until ($pill2.Count -ge 1 -or (Get-Date) -gt $deadline)
+  $clicked = ''
+  if ($pill2.Count -ge 1) {
+    $r = $pill2[0].Current.BoundingRectangle
+    $o = New-Object Chk.W+POINT; [void][Chk.W]::ClientToScreen($script:hwnd, [ref]$o)
+    $at = LParam ([int]($r.X + $r.Width / 2 - $o.X)) ([int]($r.Y + $r.Height / 2 - $o.Y))
+    [void][Chk.W]::PostMessage($script:hwnd, 0x200, [IntPtr]0, $at); Start-Sleep -Milliseconds 50
+    [void][Chk.W]::PostMessage($script:hwnd, 0x201, [IntPtr]1, $at); Start-Sleep -Milliseconds 50
+    [void][Chk.W]::PostMessage($script:hwnd, 0x202, [IntPtr]0, $at)
+    $clicked = & $waitSince "unparked: \[$parkedId\]"
+  }
+  Start-Sleep -Milliseconds 400
+  $s2 = & $sessionOf $parkedId
+  # Park the tab now in front, then end it from the restore menu.
+  $mark = (Get-Content $trace).Count
+  Press 0x48 @(0x11, 0x10)
+  $park2 = & $waitSince 'parked: \[\d+\]'
+  $victim = if ($park2 -match 'parked: \[(\d+)\]') { [int]$Matches[1] } else { -1 }
+  Start-Sleep -Milliseconds 400
+  Press 0x5A @(0x11, 0x10)    # Ctrl+Shift+Z
+  $menu = & $waitSince 'restore menu: '
+  $rows = if ($menu -match 'restore menu: \[(.*)\]$') { @([regex]::Matches($Matches[1], '"(\d+):') | ForEach-Object { [int]$_.Groups[1].Value }) } else { @() }
+  $at = if ($rows.Count) { [array]::IndexOf([int[]]$rows, $victim) } else { -1 }
+  # The menu opens on its last row; Down wraps to the first.
+  if ($at -ge 0) { foreach ($i in 0..$at) { Press 0x28; Start-Sleep -Milliseconds 60 } }
+  # With a grace window, so one kill (a close, still restorable) and the
+  # menu's two (ended now) differ, as they do for the user.
+  Set-Content (Join-Path $state "config.json") '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":5}'
+  Press 0x2E; Start-Sleep -Milliseconds 150; Press 0x2E   # Delete, Delete
+  $killed = & $waitSince "restore: killed $victim"
+  Start-Sleep -Milliseconds 300
+  Set-Content (Join-Path $state "config.json") '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0}'
+  Press 0x1B
+  Start-Sleep -Milliseconds 600
+  $s3 = & $sessionOf $victim
+  $pill3 = & $pills
+  if ($parkedId -lt 0) { Fail "park: Ctrl+Shift+H parked nothing: $(& $lastTrace 'park')" }
+  elseif (-not $s1 -or $s1.attached -or -not $s1.alive -or $s1.expires_ms) { Fail "park: session $parkedId should be alive and detached, the daemon has: $($s1 | ConvertTo-Json -Compress)" }
+  elseif ($pill1.Count -lt 1) { Fail "park: no pill on the strip" }
+  elseif ($reopened -match "\b$parkedId\b") { Fail "park: the new window reopened the parked session as a tab: $reopened" }
+  elseif ($pillsBack -notmatch "\[$parkedId\]" -or $pill2.Count -lt 1) { Fail "park: the new window has no pill for $parkedId ('$pillsBack', $($pill2.Count) pills)" }
+  elseif (-not $clicked -or -not $s2.attached) { Fail "park: clicking the pill did not bring $parkedId back ('$clicked', attached $($s2.attached))" }
+  elseif ($victim -lt 0 -or $at -lt 0) { Fail "restore menu: the parked $victim is not in it: $menu" }
+  elseif (-not $killed -or ($s3 -and $s3.alive)) { Fail "restore menu: Delete twice did not end $victim ('$killed', daemon: $($s3 | ConvertTo-Json -Compress))" }
+  elseif (@($pill3 | Where-Object { $_.Current.Name -like '*' }).Count -ne 0) { Fail "restore menu: the ended session's pill stayed: $(@($pill3 | ForEach-Object { $_.Current.Name }) -join ', ')" }
+  else { Pass "park and restore: a parked tab is detached and kept as a pill across a restart, a click brings it back, and the restore menu ends one with Delete twice" }
 } finally {
   foreach ($id in $started) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
   if ($null -ne $savedClip) { Set-Clipboard -Value $savedClip }

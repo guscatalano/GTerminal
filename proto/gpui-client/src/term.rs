@@ -383,6 +383,16 @@ impl TermView {
         cx.notify();
     }
 
+    /// Let the session go without ending it, as closing a window does: the
+    /// daemon keeps the shell, and the stream ends here.
+    pub fn detach(&self) {
+        if let Ok(mut c) = self.daemon.lock() {
+            let _ = writeln!(c, "{}", serde_json::to_string(&gterminal_core::mux::Request::Detach).unwrap_or_default());
+            let _ = c.flush();
+            let _ = c.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
     /// A full-screen program is up: keys the shell's programs want stay theirs.
     pub fn alternate(&self) -> bool {
         self.mode().contains(TermMode::ALT_SCREEN)

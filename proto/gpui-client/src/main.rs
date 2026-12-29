@@ -113,14 +113,23 @@ fn startup_sessions() -> Result<Vec<u32>> {
     let sessions: Vec<restore::Restorable> =
         list["sessions"].as_array().into_iter().flatten().filter_map(restore::Restorable::from_list).collect();
     let saved = restore::load_order(&restore::order_path(&state_dir()));
-    // No parking in the prototype yet, so nothing is hidden.
-    let ordered = restore::in_saved_order(&restore::adoptable(&sessions, &[]), &saved);
+    let parked = restore::load_parked(&restore::order_path(&state_dir()));
+    let ordered = restore::in_saved_order(&restore::adoptable(&sessions, &parked), &saved);
     let mut free: Vec<u32> = ordered.iter().map(|s| s.id).collect();
     trace(&format!("restore: {} of {} sessions, saved order {:?}", free.len(), sessions.len(), saved));
     if free.is_empty() {
         free.push(create_session(None)?);
     }
     Ok(free)
+}
+
+/// The ids the daemon has now.
+fn live_sessions() -> Vec<u32> {
+    control(Request::List).ok().and_then(|l| l["sessions"].as_array().map(|a| a.iter().filter_map(|v| v["id"].as_u64().map(|i| i as u32)).collect())).unwrap_or_default()
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 /// Attach to a session: its own connection, and a thread turning its `data`
@@ -224,6 +233,26 @@ struct Workspace {
     arranging: bool,
     /// Ctrl+Shift+/ or F1: the shortcut list is up.
     shortcuts_open: bool,
+    /// Ctrl+Shift+Z: sessions no window has open, to bring one back.
+    restore_menu: Option<RestoreMenu>,
+    /// Ctrl+Shift+H: tabs let go of but kept, as pills on the strip.
+    parked: Vec<Parked>,
+    /// What each pane's shell calls it, kept for the menu and the pills.
+    titles: HashMap<u32, String>,
+    titles_saved: Instant,
+}
+
+struct RestoreMenu {
+    entries: Vec<restore::Entry>,
+    sel: usize,
+    /// Delete pressed once on this row: a second press kills it.
+    armed: Option<u32>,
+}
+
+/// A parked tab: its sessions, laid out as they were.
+struct Parked {
+    tree: layout::Node,
+    title: SharedString,
 }
 
 /// What a tab drag carries.
@@ -286,6 +315,15 @@ impl Workspace {
             TermEvent::Title(t) => {
                 if let Some(p) = ws.panes.get_mut(&id) {
                     p.title = if t.is_empty() { format!("session {id}").into() } else { t.clone().into() };
+                    if !t.is_empty() {
+                        ws.titles.insert(id, t.clone());
+                        // A shell retitles itself every command: written down
+                        // at most every two seconds, and whenever tabs change.
+                        if ws.titles_saved.elapsed() > std::time::Duration::from_secs(2) {
+                            ws.titles_saved = Instant::now();
+                            restore::save_titles(&restore::order_path(&state_dir()), &ws.titles, None);
+                        }
+                    }
                     cx.notify();
                 }
             }
@@ -331,6 +369,115 @@ impl Workspace {
         let order = restore::merged_order(&restore::load_order(&path), &ids);
         let layouts = restore::merged_layouts(&restore::load_layouts(&path), &trees);
         restore::save_state(&path, &order, &layouts);
+        restore::save_titles(&path, &self.titles, None);
+    }
+
+    /// Ctrl+Shift+H: let the active tab go and keep it as a pill. Its
+    /// sessions are detached, not ended, and stay parked across restarts.
+    fn park_active(&mut self, cx: &mut Context<Self>) {
+        if self.active >= self.tabs.len() {
+            return;
+        }
+        let title = self.title_of(&self.tabs[self.active]);
+        let t = self.tabs.remove(self.active);
+        let tree = t.zoomed.unwrap_or(t.layout);
+        let ids = layout::leaves(&tree);
+        // The layout is saved while the tab is still known, so a pill that
+        // outlives a restart comes back split.
+        let path = restore::order_path(&state_dir());
+        if ids.len() > 1 {
+            let layouts = restore::merged_layouts(&restore::load_layouts(&path), std::slice::from_ref(&tree));
+            restore::save_state(&path, &restore::load_order(&path), &layouts);
+        }
+        for id in &ids {
+            if let Some(p) = self.panes.remove(id) {
+                p.view.read(cx).detach();
+            }
+        }
+        restore::set_parked(&path, &ids, true);
+        trace(&format!("parked: {ids:?}"));
+        self.parked.push(Parked { tree, title });
+        if self.tabs.is_empty() {
+            self.new_tab(cx);
+        } else {
+            self.active = self.active.min(self.tabs.len() - 1);
+        }
+        self.save_state();
+        self.refocus = true;
+        cx.notify();
+    }
+
+    /// A pill clicked: its tab back, with the panes still alive.
+    fn unpark(&mut self, i: usize, cx: &mut Context<Self>) {
+        if i >= self.parked.len() {
+            return;
+        }
+        let p = self.parked.remove(i);
+        let ids = layout::leaves(&p.tree);
+        restore::set_parked(&restore::order_path(&state_dir()), &ids, false);
+        let alive = live_sessions();
+        match layout::prune(&p.tree, &|id| alive.contains(&id)) {
+            Some(tree) => match self.open_tab(tree, cx) {
+                Ok(()) => {
+                    trace(&format!("unparked: {ids:?}"));
+                    self.activate(self.tabs.len() - 1, cx);
+                }
+                Err(e) => trace(&format!("unpark failed: {e}")),
+            },
+            // Its sessions ended while it was parked: the pill just goes.
+            None => trace(&format!("unparked: {ids:?} were gone")),
+        }
+        cx.notify();
+    }
+
+    fn open_restore_menu(&mut self, cx: &mut Context<Self>) {
+        let list = control(Request::List).ok().and_then(|l| l["sessions"].as_array().cloned()).unwrap_or_default();
+        let live: Vec<u32> = list.iter().filter_map(|v| v["id"].as_u64().map(|i| i as u32)).collect();
+        let path = restore::order_path(&state_dir());
+        restore::save_titles(&path, &self.titles, Some(&live));
+        let entries = restore::menu_entries(&list, &restore::load_titles(&path), now_ms());
+        trace(&format!("restore menu: {:?}", entries.iter().map(|e| format!("{}:{}", e.id, e.label)).collect::<Vec<_>>()));
+        self.restore_menu = Some(RestoreMenu { sel: entries.len().saturating_sub(1), entries, armed: None });
+        cx.notify();
+    }
+
+    fn restore_pick(&mut self, id: u32, cx: &mut Context<Self>) {
+        self.restore_menu = None;
+        // Brought back from the menu, a parked session is no longer parked.
+        if let Some(i) = self.parked.iter().position(|p| layout::leaves(&p.tree).contains(&id)) {
+            self.unpark(i, cx);
+            return;
+        }
+        match self.open_tab(layout::leaf(id), cx) {
+            Ok(()) => {
+                trace(&format!("restore: opened {id}"));
+                self.activate(self.tabs.len() - 1, cx);
+            }
+            Err(e) => trace(&format!("restore: {id} failed: {e}")),
+        }
+        self.refocus = true;
+        cx.notify();
+    }
+
+    /// Delete twice on a row: ended now, as the app's two-step kill, which
+    /// sends the second kill too and skips the grace window.
+    fn restore_kill(&mut self, cx: &mut Context<Self>) {
+        let Some(m) = self.restore_menu.as_mut() else { return };
+        let Some(id) = m.entries.get(m.sel).map(|e| e.id) else { return };
+        if m.armed != Some(id) {
+            m.armed = Some(id);
+            cx.notify();
+            return;
+        }
+        let _ = control(Request::Kill { id });
+        let _ = control(Request::Kill { id });
+        restore::set_parked(&restore::order_path(&state_dir()), &[id], false);
+        self.parked.retain(|p| !layout::leaves(&p.tree).contains(&id));
+        trace(&format!("restore: killed {id}"));
+        m.entries.retain(|e| e.id != id);
+        m.sel = m.sel.min(m.entries.len().saturating_sub(1));
+        m.armed = None;
+        cx.notify();
     }
 
     /// A pane's session ended: its split collapses; the tab goes with its
@@ -541,6 +688,41 @@ impl Workspace {
             "down" => Some(layout::Towards::Down),
             _ => None,
         };
+        if let Some(m) = self.restore_menu.as_mut() {
+            let count = m.entries.len();
+            match k.key.as_str() {
+                "escape" => {
+                    self.restore_menu = None;
+                    trace("overlay: closed restore");
+                    self.refocus = true;
+                    cx.notify();
+                }
+                "z" if ctrl && shift => {
+                    self.restore_menu = None;
+                    self.refocus = true;
+                    cx.notify();
+                }
+                "up" if count > 0 => {
+                    m.sel = (m.sel + count - 1) % count;
+                    m.armed = None;
+                    cx.notify();
+                }
+                "down" if count > 0 => {
+                    m.sel = (m.sel + 1) % count;
+                    m.armed = None;
+                    cx.notify();
+                }
+                "enter" => {
+                    if let Some(id) = m.entries.get(m.sel).map(|e| e.id) {
+                        self.restore_pick(id, cx);
+                    }
+                }
+                "delete" => self.restore_kill(cx),
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
         // An open overlay has the keyboard: nothing reaches the shell.
         if self.shortcuts_open || self.arranging {
             match k.key.as_str() {
@@ -621,6 +803,14 @@ impl Workspace {
                     None => false,
                 }
             }
+            "h" if ctrl && shift && !alt && !e.is_held => {
+                self.park_active(cx);
+                true
+            }
+            "z" if ctrl && shift && !alt && !e.is_held => {
+                self.open_restore_menu(cx);
+                true
+            }
             "a" if ctrl && shift && !alt && split_tab => {
                 self.arranging = true;
                 self.numbers = false;
@@ -693,6 +883,67 @@ impl Workspace {
             }))
             .child(div().flex_1())
             .child(button("arrange-done".into(), "Done (Esc)".into()).on_click(cx.listener(|ws, _e, _w, cx| ws.close_overlays(cx))))
+            .into_any_element()
+    }
+
+    /// The restore menu: a row per session no window has open.
+    fn restore_list(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let fg = self.theme.fg;
+        let Some(m) = self.restore_menu.as_ref() else { return div().into_any_element() };
+        let count = m.entries.len();
+        let rows = m.entries.iter().enumerate().map(|(i, e)| {
+            let id = e.id;
+            let armed = m.armed == Some(id);
+            let label: SharedString = if armed { format!("{} · Delete again to end it", e.label).into() } else { e.label.clone().into() };
+            div()
+                .id(("restore-row", i))
+                .role(Role::ListItem)
+                .aria_label(label.clone())
+                .aria_selected(i == m.sel)
+                .aria_position_in_set(i + 1)
+                .aria_size_of_set(count)
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded_md()
+                .when(i == m.sel, |d| d.bg(alpha(fg, 0.12)))
+                .cursor_pointer()
+                .child(label)
+                .on_click(cx.listener(move |ws, _e, _w, cx| ws.restore_pick(id, cx)))
+        });
+        div()
+            .id("restore-veil")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .justify_center()
+            .pt(px(60.0))
+            .on_click(cx.listener(|ws, _e, _w, cx| {
+                ws.restore_menu = None;
+                ws.refocus = true;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("restore-menu")
+                    .role(Role::List)
+                    .aria_label("Restore a detached session")
+                    .w(px(420.0))
+                    .max_h(gpui::relative(0.7))
+                    .overflow_y_scroll()
+                    .p(px(8.0))
+                    .rounded_lg()
+                    .bg(alpha(self.theme.bg, 1.0))
+                    .border_1()
+                    .border_color(alpha(fg, 0.25))
+                    .text_color(alpha(fg, 0.95))
+                    .text_size(px(12.0))
+                    .on_click(cx.listener(|_ws, _e, _w, cx| cx.stop_propagation()))
+                    .child(div().px(px(10.0)).pb(px(6.0)).text_color(alpha(fg, 0.55)).child("Restore · Enter opens · Delete twice ends · Esc"))
+                    .when(count == 0, |d| d.child(div().px(px(10.0)).py(px(5.0)).child("No detached sessions")))
+                    .children(rows),
+            )
             .into_any_element()
     }
 
@@ -941,7 +1192,28 @@ impl Render for Workspace {
             None => root = root.bg(rgb(theme.bg)),
         }
         let arrange = self.arranging.then(|| self.arrange_bar(cx));
-        let overlay = self.shortcuts_open.then(|| self.shortcut_list(cx));
+        let overlay = if self.restore_menu.is_some() { Some(self.restore_list(cx)) } else { self.shortcuts_open.then(|| self.shortcut_list(cx)) };
+        let pills: Vec<SharedString> = self.parked.iter().map(|p| p.title.clone()).collect();
+        let strip = strip.child(div().flex_1()).children(pills.into_iter().enumerate().map(|(i, title)| {
+            div()
+                .id(("pill", i))
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!("Parked: {title}")))
+                .flex()
+                .items_center()
+                .my(px(5.0))
+                .mr(px(6.0))
+                .px(px(10.0))
+                .max_w(px(160.0))
+                .overflow_hidden()
+                .rounded_full()
+                .border_1()
+                .border_color(alpha(theme.fg, 0.3))
+                .text_color(alpha(theme.fg, 0.7))
+                .cursor_pointer()
+                .child(title)
+                .on_click(cx.listener(move |ws, _e, _w, cx| ws.unpark(i, cx)))
+        }));
         root.capture_key_down(cx.listener(Self::on_key))
             .on_modifiers_changed(cx.listener(|ws, e: &ModifiersChangedEvent, _w, cx| {
                 // Alt alone, over a split tab: number the panes.
@@ -986,7 +1258,24 @@ fn open_workspace(ids: Vec<u32>, cx: &mut App) -> Result<()> {
                 numbers: false,
                 arranging: false,
                 shortcuts_open: false,
+                restore_menu: None,
+                parked: Vec::new(),
+                titles: HashMap::new(),
+                titles_saved: Instant::now(),
             };
+            // Parked sessions the daemon still has come back as pills.
+            let path = restore::order_path(&state_dir());
+            let alive = live_sessions();
+            let parked: Vec<u32> = restore::load_parked(&path).into_iter().filter(|id| alive.contains(id)).collect();
+            let titles = restore::load_titles(&path);
+            for tree in restore::group(&parked, &restore::load_layouts(&path)) {
+                let first = layout::leaves(&tree)[0];
+                let title = titles.get(&first).cloned().unwrap_or_else(|| format!("session {first}"));
+                ws.parked.push(Parked { tree, title: title.into() });
+            }
+            if !ws.parked.is_empty() {
+                trace(&format!("parked pills: {:?}", ws.parked.iter().map(|p| layout::leaves(&p.tree)).collect::<Vec<_>>()));
+            }
             for tree in trees {
                 if let Err(e) = ws.open_tab(tree, cx) {
                     trace(&format!("tab failed: {e}"));
