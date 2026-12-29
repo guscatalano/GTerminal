@@ -200,6 +200,61 @@ pub fn menu_entries(list: &[Value], titles: &HashMap<u32, String>, now_ms: u64) 
     rows.into_iter().map(|(_, e)| e).collect()
 }
 
+/// Past a handful, restoring everything is a wait nobody asked for: ask
+/// (the app's shouldAsk, restore_prompt and restore_prompt_at).
+pub fn should_ask(count: usize, enabled: bool, threshold: usize) -> bool {
+    enabled && count > threshold
+}
+
+/// A session's name before any title is known (the app's sessionLabel):
+/// what runs in it beats where, then its folder, then its shell.
+pub fn session_label(v: &Value) -> String {
+    let shells = regex::Regex::new(r"(?i)^(pwsh|powershell|cmd|conhost)(\.exe)?$").unwrap();
+    let running: Vec<&str> = v["running"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|n| !shells.is_match(n)).collect();
+    if !running.is_empty() {
+        return running.join(", ");
+    }
+    let leaf = v["cwd"].as_str().unwrap_or_default().trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or_default();
+    if !leaf.is_empty() {
+        return leaf.to_string();
+    }
+    match v["shell"].as_str().filter(|s| !s.is_empty()) {
+        Some(s) => s.to_string(),
+        None => format!("session {}", v["id"].as_u64().unwrap_or(0)),
+    }
+}
+
+/// A row of the start-up prompt.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PromptRow {
+    pub id: u32,
+    pub name: String,
+    pub sub: String,
+}
+
+/// The prompt's rows, as the app's chooseRestore writes them: repeats of
+/// one name numbered (idle shells in one folder really are alike), and
+/// under each its age, shell, folder, what runs, and whether it ended.
+pub fn prompt_rows(list: &[Value], now_ms: u64) -> Vec<PromptRow> {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    list.iter()
+        .filter_map(|v| {
+            let id = v["id"].as_u64()? as u32;
+            let base = session_label(v);
+            let n = seen.entry(base.clone()).and_modify(|n| *n += 1).or_insert(1);
+            let name = if *n > 1 { format!("{base} ({n})") } else { base };
+            let mins = (now_ms.saturating_sub(v["created_ms"].as_u64().unwrap_or(now_ms)) as f64 / 60_000.0).round() as u64;
+            let age = if mins < 1 { "just now".to_string() } else if mins < 60 { format!("{mins}m ago") } else { format!("{}h ago", (mins as f64 / 60.0).round() as u64) };
+            let running: Vec<&str> = v["running"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let running = if running.is_empty() { String::new() } else { format!(" — {}", running.join(", ")) };
+            let gone = if v["alive"] == json!(false) { " · ended, reopens as a new shell" } else { "" };
+            let shell = v["shell"].as_str().filter(|s| !s.is_empty()).unwrap_or("shell");
+            let sub = format!("{age} · {shell} · {}{running}{gone}", v["cwd"].as_str().unwrap_or_default());
+            Some(PromptRow { id, name, sub })
+        })
+        .collect()
+}
+
 /// The app's expirySuffix: a countdown on a live shell is a close waiting
 /// to be undone; on one that has ended it is how long its output is kept.
 pub fn expiry_suffix(alive: bool, expires_ms: Option<u64>, now_ms: u64) -> String {
@@ -299,6 +354,26 @@ mod tests {
         let new_mine = split(Dir::Col, leaf(1), leaf(2), 0.5);
         let out = merged_layouts(&[other.clone(), old_mine], &[new_mine.clone(), leaf(3)]);
         assert_eq!(out, [new_mine, other], "a lone pane is not a layout");
+    }
+
+    #[test]
+    fn the_prompt_follows_the_app() {
+        assert!(!should_ask(3, true, 3), "three is not past three");
+        assert!(should_ask(4, true, 3));
+        assert!(!should_ask(9, false, 3), "off is off");
+        let now = 10 * 3_600_000;
+        let list = vec![
+            json!({"id": 1, "created_ms": now, "cwd": "C:\\repo\\app", "shell": "pwsh", "running": ["pwsh"], "alive": true}),
+            json!({"id": 2, "created_ms": now - 5 * 60_000, "cwd": "C:\\repo\\app", "shell": "pwsh", "alive": true}),
+            json!({"id": 3, "created_ms": now - 3 * 3_600_000, "cwd": "C:\\x", "shell": "cmd", "running": ["cmd", "npm"], "alive": false}),
+            json!({"id": 4, "created_ms": now, "cwd": "", "shell": ""}),
+        ];
+        let rows = prompt_rows(&list, now);
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["app", "app (2)", "npm", "session 4"], "repeats numbered, a program beats its folder");
+        assert_eq!(rows[0].sub, "just now · pwsh · C:\\repo\\app — pwsh");
+        assert_eq!(rows[1].sub, "5m ago · pwsh · C:\\repo\\app");
+        assert_eq!(rows[2].sub, "3h ago · cmd · C:\\x — cmd, npm · ended, reopens as a new shell");
     }
 
     #[test]

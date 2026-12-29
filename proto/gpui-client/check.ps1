@@ -719,6 +719,9 @@ $(Text $s)" }
   elseif (($restoredIds -join ',') -ne ($panes -join ',')) { Fail "panes: the new window restored [$($restoredIds -join ',')], wanted [$($panes -join ',')]: $restored" }
   elseif ($gone -notmatch 'now \[\d+, \d+\]') { Fail "panes: exit in a pane gave '$gone', wanted the tab down to two panes. $atExit" }
   else { Pass "panes: split right in the same folder, Alt+arrows, split below, zoom, back as three panes in a new window, and a pane that exits collapses" }
+  # An intermittent failure here once had Ctrl+Shift+M log nothing. If it
+  # comes back, the keys gpui saw say whether the chord lost its modifiers.
+  if (-not $zoomIn) { Write-Host "  zoom keys: $(@(Get-Content $trace | Where-Object { $_ -match 'key "m"' } | Select-Object -Last 2) -join ' / ')" }
 
   # 23. The rest of the app's pane and window keys, on #22's tab of two.
   # Ctrl+1 then Ctrl+9 lands on the last tab, whatever the count; Alt
@@ -895,7 +898,7 @@ $(Text $s)" }
   }
   $line = if ($row -ge 0) { & $choose '^Copy this line$' } else { @{} }
   $out = if ($row -ge 0) { & $choose '^Copy output' } else { @{} }
-  if ($row -lt 0) { Fail "menu: the long line never showed" }
+  if ($row -lt 0) { Fail "menu: the long line never showed. screen: $((@((Screen).lines) | Where-Object { $_ } | Select-Object -Last 4) -join ' | '). keys: $(& $lastTrace 'key "e"|text "e"')" }
   elseif ($line.menu -notmatch 'Copy this line') { Fail "menu: no 'Copy this line' in $($line.menu)" }
   elseif ($line.clip -ne $long) { Fail "menu: Copy this line gave '$($line.clip)', wanted the whole $($long.Length)-char line" }
   elseif ($out.menu -notmatch 'Copy output') { Fail "menu: no 'Copy output' in $($out.menu)" }
@@ -961,6 +964,55 @@ $(Text $s)" }
   elseif (-not $renamed -or $shown -ne 'gt28-name') { Fail "rename: the tab reads '$shown' ('$renamed', menu $menu2)" }
   elseif ($saved -notmatch 'gt28-name') { Fail "rename: the name was not kept: $saved" }
   else { Pass "windows: Window 2 is offered and takes the tab with its session; a tab renamed in place keeps its name" }
+
+  # 29. The start-up prompt. Past restore_prompt_at sessions it asks first:
+  # one unticked and Enter brings the rest back and ends that one (its
+  # box, on by default); next start, "Don't ask again" and Esc brings back
+  # none, ends none, opens a fresh tab, and turns the prompt off.
+  $restart = {
+    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 800
+    $script:mark = (Get-Content $trace).Count
+    $env:GTPROTO_TRACE = $trace
+    $script:p = Start-Process -FilePath $Proto -PassThru; $script:started += $script:p.Id
+    $env:GTPROTO_TRACE = $null
+    $script:hwnd = [IntPtr]::Zero
+    foreach ($i in 1..50) { $script:hwnd = [Chk.W]::Find($script:p.Id); if ($script:hwnd -ne [IntPtr]::Zero) { break }; Start-Sleep -Milliseconds 100 }
+  }
+  Set-Content (Join-Path $state "config.json") '{"default_shell":"cmd","restore_prompt":true,"restore_prompt_at":1,"grace_minutes":0}'
+  & $restart
+  $asked = & $waitSince 'restore prompt: \[' 10000
+  $offered = if ($asked -match 'restore prompt: \[(.*)\]$') { @([int[]]($Matches[1] -split ',\s*')) } else { @() }
+  Start-Sleep -Milliseconds 600
+  Press 0x28; Press 0x20     # Down, Space: untick the second
+  Press 0x0D
+  $answer = & $waitSince 'restore prompt: picked'
+  Start-Sleep -Milliseconds 800
+  $unticked = if ($offered.Count -ge 2) { $offered[1] } else { -1 }
+  $list = @((Send-Daemon '{"cmd":"list"}').sessions)
+  $back = @($list | Where-Object { $offered -contains $_.id -and $_.id -ne $unticked -and $_.attached }).Count
+  $ended = -not @($list | Where-Object { $_.id -eq $unticked -and $_.alive -and -not $_.expires_ms })
+  & $restart
+  $asked2 = & $waitSince 'restore prompt: \[' 10000
+  $offered2 = if ($asked2 -match 'restore prompt: \[(.*)\]$') { @([int[]]($Matches[1] -split ',\s*')) } else { @() }
+  Start-Sleep -Milliseconds 600
+  foreach ($i in 0..$offered2.Count) { Press 0x28 }   # to "Don't ask again", the last line
+  Press 0x20
+  Press 0x1B
+  $answer2 = & $waitSince 'restore prompt: picked'
+  Start-Sleep -Milliseconds 800
+  $list2 = @((Send-Daemon '{"cmd":"list"}').sessions)
+  $kept2 = @($list2 | Where-Object { $offered2 -contains $_.id -and $_.alive -and -not $_.attached }).Count
+  $fresh = @($list2 | Where-Object { $offered2 -notcontains $_.id -and $_.attached }).Count
+  $off = (Get-Content (Join-Path $state "config.json") -Raw | ConvertFrom-Json).restore_prompt
+  if ($offered.Count -lt 2) { Fail "prompt: start-up did not ask about two or more sessions: '$asked'" }
+  elseif ($answer -notmatch "closed \[$unticked\]") { Fail "prompt: Enter with $unticked unticked gave '$answer'" }
+  elseif ($back -ne $offered.Count - 1) { Fail "prompt: $back of the $($offered.Count - 1) ticked sessions came back" }
+  elseif (-not $ended) { Fail "prompt: the unticked $unticked is still running" }
+  elseif ($answer2 -notmatch 'picked \[\], closed \[\], never true') { Fail "prompt: Esc with Don't ask again gave '$answer2'" }
+  elseif ($kept2 -ne $offered2.Count) { Fail "prompt: after Esc $kept2 of $($offered2.Count) should still run, detached" }
+  elseif ($fresh -lt 1) { Fail "prompt: Esc left the window without a tab" }
+  elseif ($off -ne $false) { Fail "prompt: Don't ask again did not turn restore_prompt off ($off)" }
+  else { Pass "prompt: start-up asks past the threshold; Enter restores the ticked and ends the rest, Esc restores none and ends none, and Don't ask again sticks" }
 
   # 27. The summon hotkey and the tray. A window with a hotkey set (one
   # nobody uses) registers it and puts up a tray icon that names it.

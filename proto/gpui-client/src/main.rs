@@ -100,7 +100,14 @@ fn create_session(cwd: Option<String>) -> Result<u32> {
 
 /// The sessions to open: those named with --id, else what the app would
 /// restore (restore.rs) in the last tab order, else a new one.
-fn startup_sessions() -> Result<Vec<u32>> {
+/// What start-up opens: these sessions as tabs, or first the prompt asking
+/// which of them to bring back.
+struct Startup {
+    ids: Vec<u32>,
+    ask: Option<Vec<restore::PromptRow>>,
+}
+
+fn startup_sessions() -> Result<Startup> {
     let mut named = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -109,7 +116,7 @@ fn startup_sessions() -> Result<Vec<u32>> {
         }
     }
     if !named.is_empty() {
-        return Ok(named);
+        return Ok(Startup { ids: named, ask: None });
     }
     let list = control(Request::List)?;
     let sessions: Vec<restore::Restorable> =
@@ -119,10 +126,30 @@ fn startup_sessions() -> Result<Vec<u32>> {
     let ordered = restore::in_saved_order(&restore::adoptable(&sessions, &parked), &saved);
     let mut free: Vec<u32> = ordered.iter().map(|s| s.id).collect();
     trace(&format!("restore: {} of {} sessions, saved order {:?}", free.len(), sessions.len(), saved));
+    let config = mux::read_config();
+    let enabled = config["restore_prompt"].as_bool() != Some(false);
+    let threshold = config["restore_prompt_at"].as_u64().unwrap_or(3) as usize;
+    if restore::should_ask(free.len(), enabled, threshold) {
+        let list: Vec<Value> = list["sessions"].as_array().cloned().unwrap_or_default();
+        let ordered_values: Vec<Value> = free.iter().filter_map(|id| list.iter().find(|v| v["id"].as_u64() == Some(*id as u64)).cloned()).collect();
+        let rows = restore::prompt_rows(&ordered_values, now_ms());
+        trace(&format!("restore prompt: {:?}", rows.iter().map(|r| r.id).collect::<Vec<_>>()));
+        return Ok(Startup { ids: Vec::new(), ask: Some(rows) });
+    }
     if free.is_empty() {
         free.push(create_session(None)?);
     }
-    Ok(free)
+    Ok(Startup { ids: free, ask: None })
+}
+
+/// The start-up prompt, while it is up.
+struct Prompt {
+    rows: Vec<restore::PromptRow>,
+    ticked: Vec<bool>,
+    /// The rows, then "Close the ones I don't restore", then "Don't ask again".
+    sel: usize,
+    close_rest: bool,
+    never: bool,
 }
 
 /// The ids the daemon has now.
@@ -288,6 +315,11 @@ struct Workspace {
     names: HashMap<u32, String>,
     /// A tab being renamed, and the text so far.
     renaming: Option<(u32, String)>,
+    /// Start-up's "Restore N terminals?", while it waits for an answer.
+    prompt: Option<Prompt>,
+    /// The window's own focus, for when no terminal can have it - the
+    /// prompt, before any tab exists - or keys would go nowhere.
+    focus: gpui::FocusHandle,
 }
 
 struct Menu {
@@ -478,6 +510,41 @@ impl Workspace {
             self.active = self.active.min(self.tabs.len() - 1);
             self.save_state();
         }
+        self.refocus = true;
+        cx.notify();
+    }
+
+    /// The prompt answered. Enter brings back the ticked ones and, with its
+    /// box on, ends the rest; Esc brings back none and ends nothing - the
+    /// quiet way to wave it off, as the app's. Either way a window with no
+    /// tab gets a new one.
+    fn finish_prompt(&mut self, restore_ticked: bool, cx: &mut Context<Self>) {
+        let Some(p) = self.prompt.take() else { return };
+        let picked: Vec<u32> = if restore_ticked { p.rows.iter().zip(&p.ticked).filter(|(_, t)| **t).map(|(r, _)| r.id).collect() } else { Vec::new() };
+        let mut closed = Vec::new();
+        if restore_ticked && p.close_rest {
+            for r in p.rows.iter().filter(|r| !picked.contains(&r.id)) {
+                let _ = control(Request::Kill { id: r.id });
+                closed.push(r.id);
+            }
+        }
+        if p.never {
+            let mut config = mux::read_config();
+            if config.is_object() {
+                config["restore_prompt"] = Value::Bool(false);
+                let _ = mux::write_config(&config);
+            }
+        }
+        trace(&format!("restore prompt: picked {picked:?}, closed {closed:?}, never {}", p.never));
+        for tree in restore::group(&picked, &restore::load_layouts(&restore::order_path(&state_dir()))) {
+            if let Err(e) = self.open_tab(tree, cx) {
+                trace(&format!("tab failed: {e}"));
+            }
+        }
+        if self.tabs.is_empty() {
+            self.new_tab(cx);
+        }
+        self.active = 0;
         self.refocus = true;
         cx.notify();
     }
@@ -1011,6 +1078,33 @@ impl Workspace {
             "down" => Some(layout::Towards::Down),
             _ => None,
         };
+        if let Some(p) = self.prompt.as_mut() {
+            let count = p.rows.len() + 2;
+            match k.key.as_str() {
+                "escape" => self.finish_prompt(false, cx),
+                "enter" => self.finish_prompt(true, cx),
+                "up" => {
+                    p.sel = (p.sel + count - 1) % count;
+                    cx.notify();
+                }
+                "down" => {
+                    p.sel = (p.sel + 1) % count;
+                    cx.notify();
+                }
+                "space" => {
+                    let n = p.rows.len();
+                    match p.sel {
+                        s if s < n => p.ticked[s] = !p.ticked[s],
+                        s if s == n => p.close_rest = !p.close_rest,
+                        _ => p.never = !p.never,
+                    }
+                    cx.notify();
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
         if let Some((_, text)) = self.renaming.as_mut() {
             match k.key.as_str() {
                 "escape" => {
@@ -1120,7 +1214,7 @@ impl Workspace {
                 // Another window, on a session of its own.
                 match create_session(None) {
                     Ok(id) => {
-                        if let Err(e) = open_workspace(vec![id], cx) {
+                        if let Err(e) = open_workspace(vec![id], None, cx) {
                             trace(&format!("new window failed: {e}"));
                         }
                     }
@@ -1254,6 +1348,102 @@ impl Workspace {
             }))
             .child(div().flex_1())
             .child(button("arrange-done".into(), "Done (Esc)".into()).on_click(cx.listener(|ws, _e, _w, cx| ws.close_overlays(cx))))
+            .into_any_element()
+    }
+
+    /// "Restore N terminals?": a tick box per session, the two choices
+    /// about the rest, and the buttons, as the app's chooseRestore.
+    fn restore_prompt(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let fg = self.theme.fg;
+        let Some(p) = self.prompt.as_ref() else { return div().into_any_element() };
+        let n = p.rows.len();
+        let picked = p.ticked.iter().filter(|t| **t).count();
+        let tick = |on: bool| if on { "☑" } else { "☐" };
+        let line = |id: SharedString, i: usize, on: bool, name: SharedString, sub: Option<SharedString>, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .role(Role::CheckBox)
+                .aria_label(name.clone())
+                .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded_md()
+                .when(p.sel == i, |d| d.bg(alpha(fg, 0.12)))
+                .cursor_pointer()
+                .child(tick(on))
+                .child(div().flex_1().child(name).children(sub.map(|s| div().text_color(alpha(fg, 0.55)).child(s))))
+                .on_click(cx.listener(move |ws, _e, _w, cx| {
+                    if let Some(p) = ws.prompt.as_mut() {
+                        let n = p.rows.len();
+                        match i {
+                            i if i < n => p.ticked[i] = !p.ticked[i],
+                            i if i == n => p.close_rest = !p.close_rest,
+                            _ => p.never = !p.never,
+                        }
+                        p.sel = i;
+                        cx.notify();
+                    }
+                }))
+        };
+        let rows: Vec<_> = p.rows.iter().enumerate().map(|(i, r)| line(format!("prompt-row-{i}").into(), i, p.ticked[i], r.name.clone().into(), Some(r.sub.clone().into()), cx)).collect();
+        let close_rest = line("prompt-close-rest".into(), n, p.close_rest, "Close the ones I don't restore".into(), None, cx);
+        let never = line("prompt-never".into(), n + 1, p.never, "Don't ask again".into(), None, cx);
+        let button = |id: &'static str, label: SharedString| div().id(id).role(Role::Button).aria_label(label.clone()).px(px(12.0)).py(px(4.0)).rounded_md().border_1().border_color(alpha(fg, 0.3)).cursor_pointer().child(label);
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .justify_center()
+            .pt(px(50.0))
+            .bg(gpui::hsla(0.0, 0.0, 0.0, 0.45))
+            .child(
+                div()
+                    .id("restore-prompt")
+                    .role(Role::Dialog)
+                    .aria_label(SharedString::from(format!("Restore {n} terminals?")))
+                    .w(px(560.0))
+                    .max_h(gpui::relative(0.85))
+                    .overflow_y_scroll()
+                    .p(px(16.0))
+                    .rounded_lg()
+                    .bg(alpha(self.theme.bg, 1.0))
+                    .border_1()
+                    .border_color(alpha(fg, 0.25))
+                    .text_color(alpha(fg, 0.95))
+                    .text_size(px(12.0))
+                    .child(div().text_size(px(15.0)).child(format!("Restore {n} terminals?")))
+                    .child(div().mt(px(4.0)).mb(px(10.0)).text_color(alpha(fg, 0.6)).child(
+                        "They are all still running. Enter restores the ticked ones; with the box below ticked, the rest are closed — untick it to leave them running in the background. Esc leaves everything and starts with none.",
+                    ))
+                    .children(rows)
+                    .child(div().mt(px(10.0)).child(close_rest).child(never))
+                    .child(
+                        div()
+                            .mt(px(10.0))
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .justify_end()
+                            .child(button("prompt-none", "None".into()).on_click(cx.listener(|ws, _e, _w, cx| {
+                                if let Some(p) = ws.prompt.as_mut() {
+                                    p.ticked.iter_mut().for_each(|t| *t = false);
+                                    cx.notify();
+                                }
+                            })))
+                            .child(button("prompt-all", "All".into()).on_click(cx.listener(|ws, _e, _w, cx| {
+                                if let Some(p) = ws.prompt.as_mut() {
+                                    p.ticked.iter_mut().for_each(|t| *t = true);
+                                    cx.notify();
+                                }
+                            })))
+                            .child(button("prompt-go", format!("Restore {picked}").into()).on_click(cx.listener(|ws, _e, _w, cx| ws.finish_prompt(true, cx)))),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -1520,8 +1710,9 @@ impl Render for Workspace {
         }
         if self.refocus {
             self.refocus = false;
-            if let Some(p) = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)) {
-                p.view.read(cx).focus_handle().clone().focus(window, cx);
+            match self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)) {
+                Some(p) if self.prompt.is_none() => p.view.read(cx).focus_handle().clone().focus(window, cx),
+                _ => self.focus.clone().focus(window, cx),
             }
         }
         let theme = self.theme.clone();
@@ -1629,7 +1820,9 @@ impl Render for Workspace {
             None => root = root.bg(rgb(theme.bg)),
         }
         let arrange = self.arranging.then(|| self.arrange_bar(cx));
-        let overlay = if self.menu.is_some() {
+        let overlay = if self.prompt.is_some() {
+            Some(self.restore_prompt(cx))
+        } else if self.menu.is_some() {
             Some(self.context_menu(cx))
         } else if self.restore_menu.is_some() {
             Some(self.restore_list(cx))
@@ -1657,7 +1850,11 @@ impl Render for Workspace {
                 .child(title)
                 .on_click(cx.listener(move |ws, _e, _w, cx| ws.unpark(i, cx)))
         }));
-        root.capture_key_down(cx.listener(Self::on_key))
+        // Only while no terminal can have the keys: tracked always, a click
+        // on the tab strip would take them from the terminal.
+        let own_focus = self.prompt.is_some() || self.tabs.is_empty();
+        root.when(own_focus, |r| r.track_focus(&self.focus))
+            .capture_key_down(cx.listener(Self::on_key))
             .on_modifiers_changed(cx.listener(|ws, e: &ModifiersChangedEvent, _w, cx| {
                 // Alt alone, over a split tab: number the panes.
                 let m = e.modifiers;
@@ -1678,7 +1875,7 @@ impl Render for Workspace {
 
 /// A window holding these sessions as its tabs: those that were in a split
 /// tab together come back as that tab.
-fn open_workspace(ids: Vec<u32>, cx: &mut App) -> Result<()> {
+fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut App) -> Result<()> {
     let number = NEXT_WINDOW.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let options = WindowOptions {
         titlebar: Some(gpui::TitlebarOptions { title: Some(format!("GTerminal GPUI proto — {}", window_name(number)).into()), ..Default::default() }),
@@ -1726,6 +1923,8 @@ fn open_workspace(ids: Vec<u32>, cx: &mut App) -> Result<()> {
                 number,
                 names: restore::load_names(&restore::order_path(&state_dir())),
                 renaming: None,
+                prompt: ask.map(|rows| Prompt { ticked: vec![true; rows.len()], rows, sel: 0, close_rest: true, never: false }),
+                focus: cx.focus_handle(),
             };
             trace(&format!("window number {number}"));
             // Parked sessions the daemon still has come back as pills.
@@ -1824,7 +2023,7 @@ fn close_hides() -> bool {
 
 fn main() -> Result<()> {
     T0.set(Instant::now()).ok();
-    let ids = startup_sessions()?;
+    let Startup { ids, ask } = startup_sessions()?;
     trace(&format!("sessions {ids:?}"));
 
     gpui_platform::application().run(move |cx: &mut App| {
@@ -1844,7 +2043,7 @@ fn main() -> Result<()> {
             }
         })
         .detach();
-        if let Err(e) = open_workspace(ids, cx) {
+        if let Err(e) = open_workspace(ids, ask, cx) {
             trace(&format!("window failed: {e}"));
             cx.quit();
         }
