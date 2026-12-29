@@ -82,7 +82,11 @@ function rustCoverage() {
   let found = 0;
   for (const line of text.split(/\r?\n/)) {
     if (line.startsWith("SF:")) {
-      file = line.slice(3).split(/[\\/]/).slice(-1)[0];
+      // The daemon's crate (src-tauri/core) has its own lib.rs; name its
+      // files core/... so the two lib.rs rows are told apart.
+      const parts = line.slice(3).split(/[\\/]/);
+      const i = parts.lastIndexOf("core");
+      file = (i >= 0 && parts[i + 1] === "src" ? "core/" : "") + parts.slice(-1)[0];
       hit = 0;
       found = 0;
     } else if (line.startsWith("DA:")) {

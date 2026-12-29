@@ -32,6 +32,8 @@ for (const name of ["test", "test:rust"]) {
 const cov = read("tests", "coverage.ps1");
 check("coverage runs the whole workspace's tests", /& cargo test --workspace --lib/.test(cov) && !/& cargo test --lib/.test(cov),
   "coverage.ps1 must run cargo test --workspace");
+check("and reports coverage for the whole workspace", (cov.match(/& cargo llvm-cov report/g) ?? []).length >= 2 && !/& cargo llvm-cov report (?!--workspace)/.test(cov),
+  "every cargo llvm-cov report in coverage.ps1 needs --workspace, or the daemon drops out of the table");
 const mut = read("tests", "mutate.ps1");
 check("mutation testing runs the whole workspace's tests", /cargo test --manifest-path src-tauri\/Cargo\.toml --workspace --lib/.test(mut),
   "mutate.ps1 must run cargo test --workspace");

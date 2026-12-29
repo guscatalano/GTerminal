@@ -136,10 +136,10 @@ try {
         Push-Location (Join-Path $repo "src-tauri")
       }
 
-      & cargo llvm-cov report --lcov --output-path ../coverage/rust/lcov.info
+      & cargo llvm-cov report --workspace --lcov --output-path ../coverage/rust/lcov.info
       if ($LASTEXITCODE -ne 0) { throw "cargo llvm-cov report failed ($LASTEXITCODE)" }
       # The browsable version, for when a number is not enough.
-      & cargo llvm-cov report --html --output-dir ../coverage/rust
+      & cargo llvm-cov report --workspace --html --output-dir ../coverage/rust
       if ($LASTEXITCODE -ne 0) { throw "cargo llvm-cov report --html failed ($LASTEXITCODE)" }
     } finally {
       Pop-Location
