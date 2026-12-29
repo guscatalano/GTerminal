@@ -36,6 +36,7 @@ mod sidebar;
 mod status;
 mod playing;
 mod settings;
+mod history;
 mod summon;
 mod tabs;
 mod term;
@@ -170,7 +171,7 @@ fn now_ms() -> u64 {
 /// Attach to a session: its own connection, and a thread turning its `data`
 /// events into bytes. The channel closing is the session ending (exited,
 /// closed, or taken by another window).
-fn attach(id: u32) -> Result<(Arc<Mutex<TcpStream>>, flume::Receiver<Vec<u8>>)> {
+fn attach(id: u32) -> Result<(term::Link, flume::Receiver<Vec<u8>>)> {
     let mut conn = connect()?;
     // The token rides on the first line, as the daemon requires.
     writeln!(conn, "{}", mux::with_token(&Request::Attach { id }))?;
@@ -197,7 +198,7 @@ fn attach(id: u32) -> Result<(Arc<Mutex<TcpStream>>, flume::Receiver<Vec<u8>>)> 
             }
         }
     });
-    Ok((Arc::new(Mutex::new(conn)), rx))
+    Ok((Arc::new(Mutex::new(Some(conn))), rx))
 }
 
 // ── the window ──────────────────────────────────────────────────────────
@@ -452,6 +453,30 @@ fn self_row(
         .into_any_element()
 }
 
+/// The history page: every transcript, what was searched for and where it
+/// was found, and the transcript being read.
+struct HistoryPage {
+    query: String,
+    searched: String,
+    entries: Vec<history::Entry>,
+    /// Stems the search left, and the lines it landed on in each.
+    shown: Option<Vec<String>>,
+    hits: HashMap<String, Vec<history::Hit>>,
+    /// Open tabs' panes whose scrollback has it, and where.
+    open_hits: Vec<(u32, Vec<history::Hit>)>,
+    searching: bool,
+    viewer: Option<HistoryViewer>,
+    /// "Saved to ..." or why not, in the viewer's bar for a while.
+    said: Option<String>,
+}
+
+struct HistoryViewer {
+    entry: history::Entry,
+    raw: String,
+    view: Entity<TermView>,
+    _events: Subscription,
+}
+
 /// The settings page: what the search box holds, the field being typed
 /// into, the list open under a long choice, and the page's scroll, which
 /// the group tabs move.
@@ -550,6 +575,8 @@ struct Workspace {
     cover: Option<Arc<gpui::Image>>,
     /// The settings page, while it is open.
     settings: Option<SettingsPage>,
+    /// The history page, while it is open.
+    history: Option<HistoryPage>,
     /// The window's own focus, for when no terminal can have it - the
     /// prompt, before any tab exists - or keys would go nowhere.
     focus: gpui::FocusHandle,
@@ -1350,6 +1377,15 @@ impl Workspace {
             cx.stop_propagation();
             return;
         }
+        if let Some(page) = self.history.as_ref() {
+            // Reading a transcript, everything but Esc is the viewer's.
+            let reading = page.viewer.is_some() && k.key != "escape";
+            if !reading {
+                self.history_key(k, ctrl, alt, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
         if let Some((_, text)) = self.renaming.as_mut() {
             match k.key.as_str() {
                 "escape" => {
@@ -1729,8 +1765,390 @@ impl Workspace {
         if v.is_null() { format!("session {id}") } else { restore::session_label(v) }
     }
 
+    fn open_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.settings = None;
+        self.focus.clone().focus(window, cx);
+        let entries = history::list();
+        trace(&format!("history: open, {} transcripts", entries.len()));
+        self.history = Some(HistoryPage { query: String::new(), searched: String::new(), entries, shown: None, hits: HashMap::new(), open_hits: Vec::new(), searching: false, viewer: None, said: None });
+        cx.notify();
+    }
+
+    fn close_history(&mut self, cx: &mut Context<Self>) {
+        if self.history.take().is_some_and(|h| h.viewer.is_some()) {
+            trace("history: the viewer closed with the page");
+        }
+        self.refocus = true;
+        trace("history: closed");
+        cx.notify();
+    }
+
+    fn history_key(&mut self, k: &gpui::Keystroke, ctrl: bool, alt: bool, cx: &mut Context<Self>) {
+        let Some(page) = self.history.as_mut() else { return };
+        // Reading a transcript: Esc goes back to the list; the rest is the
+        // viewer's (its find, Ctrl+Shift+F).
+        if page.viewer.is_some() {
+            if k.key == "escape" {
+                page.viewer = None;
+                trace("history: back to the list");
+                cx.notify();
+            }
+            return;
+        }
+        match k.key.as_str() {
+            "escape" => return self.close_history(cx),
+            "enter" => return self.history_search(cx),
+            "backspace" => {
+                page.query.pop();
+            }
+            _ if !ctrl && !alt => {
+                if let Some(ch) = k.key_char.as_deref() {
+                    page.query.push_str(ch);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// The search, as the app's: the open tabs' scrollback first, from what
+    /// the window holds, then every transcript (read off the UI thread),
+    /// by its folder and shell or by a line in it.
+    fn history_search(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = self.history.as_mut() else { return };
+        let needle = page.query.trim().to_lowercase();
+        page.searched = needle.clone();
+        if needle.is_empty() {
+            page.shown = None;
+            page.hits.clear();
+            page.open_hits.clear();
+            cx.notify();
+            return;
+        }
+        let mut open_hits = Vec::new();
+        for t in &self.tabs {
+            for id in layout::leaves(&t.layout) {
+                if let Some(p) = self.panes.get(&id) {
+                    let found = history::find_hits(&p.view.read(cx).all_text(), &needle);
+                    if !found.is_empty() {
+                        open_hits.push((id, found));
+                    }
+                }
+            }
+        }
+        let Some(page) = self.history.as_mut() else { return };
+        page.open_hits = open_hits;
+        page.searching = true;
+        let entries = page.entries.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let n = needle.clone();
+            let (shown, hits) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut shown = Vec::new();
+                    let mut hits = HashMap::new();
+                    for en in &entries {
+                        let mut matched = format!("{} {}", en.cwd, en.shell).to_lowercase().contains(&n);
+                        if let Some(raw) = history::read(&en.stem) {
+                            let found = history::find_hits(&history::to_text(&raw), &n);
+                            if !found.is_empty() {
+                                hits.insert(en.stem.clone(), found);
+                                matched = true;
+                            }
+                        }
+                        if matched {
+                            shown.push(en.stem.clone());
+                        }
+                    }
+                    (shown, hits)
+                })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                if let Some(page) = ws.history.as_mut() {
+                    if page.searched != needle {
+                        return;
+                    }
+                    // Counts only: the query is whatever somebody typed.
+                    trace(&format!("history: search found open {:?}, ended {}", page.open_hits.iter().map(|(id, _)| *id).collect::<Vec<_>>(), hits.len()));
+                    page.shown = Some(shown);
+                    page.hits = hits;
+                    page.searching = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// A transcript, in a terminal of its own that answers to nothing:
+    /// what was recorded, with its colours, and a find that lands on the
+    /// search's word when it was opened from a hit.
+    fn open_transcript(&mut self, entry: history::Entry, primed: Option<String>, cx: &mut Context<Self>) {
+        let Some(raw) = history::read(&entry.stem) else {
+            trace(&format!("history: could not read {}", entry.stem));
+            return;
+        };
+        let (tx, rx) = flume::unbounded();
+        let _ = tx.send(format!("{raw}{}", history::MODE_RESET).into_bytes());
+        drop(tx);
+        let mut style = term_style(&self.theme);
+        style.cell_veil = 1.0;
+        let view = cx.new(|cx| TermView::new(Arc::new(Mutex::new(None)), rx, style, cx));
+        let events = cx.subscribe(&view, move |_ws, view, e: &TermEvent, cx| {
+            // The whole transcript is in once its stream ends.
+            if matches!(e, TermEvent::Exited) {
+                if let Some(p) = primed.as_deref() {
+                    view.update(cx, |v, cx| v.find_first(p, cx));
+                }
+            }
+        });
+        trace(&format!("history: reading {} ({} bytes)", entry.stem, raw.len()));
+        if let Some(page) = self.history.as_mut() {
+            page.viewer = Some(HistoryViewer { entry, raw, view, _events: events });
+            page.said = None;
+        }
+        self.refocus = true;
+        cx.notify();
+    }
+
+    /// The transcript on screen saved as a file: text, every escape gone,
+    /// or HTML with its colours. Where, Windows' save dialog asks.
+    fn export_transcript(&mut self, html: bool, cx: &mut Context<Self>) {
+        let Some(v) = self.history.as_ref().and_then(|p| p.viewer.as_ref()) else { return };
+        let ext = if html { "html" } else { "txt" };
+        let name = history::export_filename(v.entry.created_ms, &v.entry.shell, ext);
+        let title = format!("{} · {} · {}", history::stamp(v.entry.created_ms), v.entry.shell, v.entry.cwd);
+        let contents = if html { history::to_html(&v.raw, &title) } else { history::to_text(&v.raw) };
+        let fixed = std::env::var_os("GTPROTO_EXPORT_DIR").map(|d| PathBuf::from(d).join(&name));
+        let ask = fixed.is_none().then(|| cx.prompt_for_new_path(&history::export_dir(), Some(&name)));
+        cx.spawn(async move |this, cx| {
+            let path = match (fixed, ask) {
+                (Some(p), _) => Some(p),
+                (None, Some(rx)) => rx.await.ok().and_then(|r| r.ok()).flatten(),
+                _ => None,
+            };
+            let Some(path) = path else { return };
+            let said = match history::write_export(&path, &contents) {
+                Ok(()) => format!("Saved to {}", path.display()),
+                Err(e) => format!("Could not save: {e}"),
+            };
+            trace(&format!("history: export {ext}, {} bytes: {said}", contents.len()));
+            let _ = this.update(cx, |ws, cx| {
+                if let Some(p) = ws.history.as_mut() {
+                    p.said = Some(said);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn history_page(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let fg = self.theme.fg;
+        let bg = self.theme.bg;
+        let accent = self.theme.accent;
+        let titles: HashMap<u32, String> = self.panes.iter().map(|(id, p)| (*id, p.title.to_string())).collect();
+        let Some(page) = self.history.as_ref() else { return div().into_any_element() };
+        let button = |id: &'static str, label: &'static str| {
+            div().id(id).role(Role::Button).aria_label(label).px(px(9.0)).py(px(3.0)).rounded(px(4.0)).bg(alpha(fg, 0.08)).cursor_pointer().child(label)
+        };
+        if let Some(v) = &page.viewer {
+            let title = format!("{} · {} · {}", history::stamp(v.entry.created_ms), v.entry.shell, v.entry.cwd);
+            return div()
+                .id("history-viewer")
+                .role(Role::Dialog)
+                .aria_label("Transcript")
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(rgb(bg))
+                .text_color(rgb(fg))
+                .text_size(px(13.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .border_b_1()
+                        .border_color(alpha(fg, 0.12))
+                        .child(button("history-back", "← history").on_click(cx.listener(|ws, _e, _w, cx| {
+                            if let Some(p) = ws.history.as_mut() {
+                                p.viewer = None;
+                            }
+                            cx.notify();
+                        })))
+                        .child(div().flex_1().overflow_hidden().text_color(alpha(fg, 0.75)).child(page.said.clone().unwrap_or(title)))
+                        .child(button("history-export-txt", "Save as text").on_click(cx.listener(|ws, _e, _w, cx| ws.export_transcript(false, cx))))
+                        .child(button("history-export-html", "Save as HTML").on_click(cx.listener(|ws, _e, _w, cx| ws.export_transcript(true, cx)))),
+                )
+                .child(div().flex_1().min_h_0().child(v.view.clone()))
+                .into_any_element();
+        }
+
+        let needle = page.searched.clone();
+        // One line a search landed on, under the row it belongs to.
+        let hit_row = |key: &str, j: usize, h: &history::Hit| {
+            let shown = history::excerpt(h, needle.chars().count(), 96);
+            div()
+                .id(SharedString::from(format!("hit-{key}-{j}")))
+                .role(Role::ListItem)
+                .aria_label(SharedString::from(format!("Line {}: {shown}", h.line + 1)))
+                .flex()
+                .flex_row()
+                .gap(px(10.0))
+                .pl(px(18.0))
+                .text_size(px(12.0))
+                .cursor_pointer()
+                .child(div().w(px(44.0)).text_color(alpha(fg, 0.4)).child((h.line + 1).to_string()))
+                .child(div().flex_1().overflow_hidden().text_color(alpha(fg, 0.85)).child(shown))
+        };
+        let more = |text: &'static str| div().pl(px(18.0)).pb(px(4.0)).text_size(px(12.0)).text_color(alpha(fg, 0.45)).child(text);
+        let mut list: Vec<gpui::AnyElement> = Vec::new();
+        if !needle.is_empty() && !page.open_hits.is_empty() {
+            list.push(div().pt(px(10.0)).text_color(alpha(fg, 0.6)).child("Open now").into_any_element());
+            for (id, found) in &page.open_hits {
+                let id = *id;
+                let first = found.first().map(|h| h.line).unwrap_or(0);
+                list.push(
+                    div()
+                        .id(SharedString::from(format!("hist-open-{id}")))
+                        .role(Role::ListItem)
+                        .aria_label(SharedString::from(format!("Open: {}", titles.get(&id).cloned().unwrap_or_default())))
+                        .flex()
+                        .flex_row()
+                        .gap(px(10.0))
+                        .py(px(4.0))
+                        .cursor_pointer()
+                        .child(div().flex_1().child(titles.get(&id).cloned().unwrap_or_else(|| format!("session {id}"))))
+                        .child(div().text_color(rgb(accent)).child("● open"))
+                        .on_click(cx.listener(move |ws, _e, _w, cx| ws.history_go_to(id, first, cx)))
+                        .into_any_element(),
+                );
+                for (j, h) in found.iter().enumerate() {
+                    let row = h.line;
+                    list.push(hit_row(&format!("open-{id}"), j, h).on_click(cx.listener(move |ws, _e, _w, cx| ws.history_go_to(id, row, cx))).into_any_element());
+                }
+                if found.len() >= history::MAX_HITS_PER_SESSION {
+                    list.push(more("and more — switch to it and use Ctrl+Shift+F").into_any_element());
+                }
+            }
+            list.push(div().pt(px(10.0)).text_color(alpha(fg, 0.6)).child("Ended").into_any_element());
+        }
+        let shown: Vec<&history::Entry> = match &page.shown {
+            Some(stems) => page.entries.iter().filter(|e| stems.contains(&e.stem)).collect(),
+            None => page.entries.iter().collect(),
+        };
+        if shown.is_empty() {
+            let why = if !needle.is_empty() {
+                if page.searching { "Searching…" } else { "No transcripts match that search." }
+            } else if mux::read_config()["history_days"].as_u64() == Some(0) {
+                "History recording is disabled (Settings → Sessions → Keep history)."
+            } else {
+                "No transcripts yet — history builds up as sessions run."
+            };
+            list.push(div().pt(px(16.0)).text_color(alpha(fg, 0.5)).child(why).into_any_element());
+        }
+        for en in shown {
+            let when = match en.ended_ms {
+                Some(end) => format!("{} → {}", history::stamp(en.created_ms), history::stamp(end)),
+                None => history::stamp(en.created_ms),
+            };
+            let entry = en.clone();
+            list.push(
+                div()
+                    .id(SharedString::from(format!("hist-{}", en.stem)))
+                    .role(Role::ListItem)
+                    .aria_label(SharedString::from(format!("Transcript {} {} {}", when, en.shell, en.cwd)))
+                    .flex()
+                    .flex_row()
+                    .gap(px(12.0))
+                    .py(px(5.0))
+                    .border_b_1()
+                    .border_color(alpha(fg, 0.06))
+                    .cursor_pointer()
+                    .child(div().w(px(230.0)).text_color(alpha(fg, 0.6)).child(when))
+                    .child(div().flex_1().min_w_0().overflow_hidden().child(en.cwd.clone()))
+                    .child(div().w(px(90.0)).text_color(alpha(fg, 0.6)).child(en.shell.clone()))
+                    .child(div().w(px(70.0)).text_color(alpha(fg, 0.5)).child(history::size(en.bytes)))
+                    .when(en.ended_ms.is_none(), |d| d.child(div().text_color(rgb(accent)).child("● live")))
+                    .on_click(cx.listener(move |ws, _e, _w, cx| ws.open_transcript(entry.clone(), None, cx)))
+                    .into_any_element(),
+            );
+            if let Some(found) = page.hits.get(&en.stem).filter(|_| !needle.is_empty()) {
+                // A hit opens the transcript with the search primed, so the
+                // viewer lands on it rather than at the top.
+                for (j, h) in found.iter().enumerate() {
+                    let entry = en.clone();
+                    let n = needle.clone();
+                    list.push(hit_row(&en.stem, j, h).on_click(cx.listener(move |ws, _e, _w, cx| ws.open_transcript(entry.clone(), Some(n.clone()), cx))).into_any_element());
+                }
+                if found.len() >= history::MAX_HITS_PER_SESSION {
+                    list.push(more("and more — open it and use find").into_any_element());
+                }
+            }
+        }
+        let query = page.query.clone();
+        div()
+            .id("history-page")
+            .role(Role::Dialog)
+            .aria_label("History")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(alpha(bg, 0.97))
+            .text_color(rgb(fg))
+            .text_size(px(13.0))
+            .px(px(28.0))
+            .py(px(16.0))
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(div().flex_1().text_size(px(20.0)).child("History"))
+                    .child(div().id("history-close").role(Role::Button).aria_label("Close (Esc)").px(px(8.0)).cursor_pointer().child("×").on_click(cx.listener(|ws, _e, _w, cx| ws.close_history(cx)))),
+            )
+            .child(
+                div()
+                    .id("history-search")
+                    .role(Role::SearchInput)
+                    .aria_label(SharedString::from(format!("Search transcripts: {query}")))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(alpha(accent, 0.6))
+                    .bg(alpha(fg, 0.04))
+                    .text_color(if query.is_empty() { alpha(fg, 0.4) } else { rgb(fg).into() })
+                    .child(if query.is_empty() { "Search transcripts… (Enter)".to_string() } else { format!("{query}▏") }),
+            )
+            .child(div().id("history-list").role(Role::List).aria_label("Transcripts").flex_1().min_h_0().overflow_y_scroll().children(list))
+            .into_any_element()
+    }
+
+    /// A hit in an open tab: that tab, scrolled to the line.
+    fn history_go_to(&mut self, pane: u32, row: usize, cx: &mut Context<Self>) {
+        self.close_history(cx);
+        if let Some(i) = self.tab_of(pane) {
+            self.activate(i, cx);
+            if let Some(t) = self.tabs.get_mut(i) {
+                t.focused = pane;
+            }
+        }
+        if let Some(p) = self.panes.get(&pane) {
+            p.view.update(cx, |v, cx| v.scroll_to_row(row, cx));
+        }
+    }
+
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        self.history = None;
         self.focus.clone().focus(window, cx);
         self.settings = Some(SettingsPage { query: String::new(), editing: None, choosing: None, scroll: gpui::ScrollHandle::new(), group_at: Vec::new() });
         trace("settings: open");
@@ -2438,8 +2856,10 @@ impl Render for Workspace {
         }
         if self.refocus {
             self.refocus = false;
-            match self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)) {
-                Some(p) if self.prompt.is_none() && self.settings.is_none() => p.view.read(cx).focus_handle().clone().focus(window, cx),
+            let viewer = self.history.as_ref().and_then(|h| h.viewer.as_ref()).map(|v| v.view.read(cx).focus_handle().clone());
+            match (viewer, self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused))) {
+                (Some(v), _) => v.focus(window, cx),
+                (None, Some(p)) if self.prompt.is_none() && self.settings.is_none() && self.history.is_none() => p.view.read(cx).focus_handle().clone().focus(window, cx),
                 _ => self.focus.clone().focus(window, cx),
             }
         }
@@ -2525,8 +2945,14 @@ impl Render for Workspace {
                     }))
             }));
         let content = self.tabs.get(self.active).map(|t| (t.id, t.focused, t.layout.clone()));
-        let side = (self.sidebar_on && !self.zen && self.settings.is_none()).then(|| self.sidebar(cx));
-        let page = self.settings.is_some().then(|| self.settings_page(cx));
+        let side = (self.sidebar_on && !self.zen && self.settings.is_none() && self.history.is_none()).then(|| self.sidebar(cx));
+        let page = if self.settings.is_some() {
+            Some(self.settings_page(cx))
+        } else if self.history.is_some() {
+            Some(self.history_page(cx))
+        } else {
+            None
+        };
         let (status_bar, status_panel) = match (self.status_on && !self.zen).then(|| self.status_bar(cx)) {
             Some((b, p)) => (Some(b), p),
             None => (None, None),
@@ -2598,7 +3024,26 @@ impl Render for Workspace {
                 .child(title)
                 .on_click(cx.listener(move |ws, _e, _w, cx| ws.unpark(i, cx)))
         }));
-        // The gear: the settings page, as the app's title-bar button.
+        // History and the gear, as the app's title-bar buttons.
+        let strip = strip.child(
+            div()
+                .id("history-button")
+                .role(Role::Button)
+                .aria_label("History")
+                .flex()
+                .items_center()
+                .px(px(8.0))
+                .text_color(alpha(theme.fg, 0.7))
+                .cursor_pointer()
+                .child("🕘")
+                .on_click(cx.listener(|ws, _e, window, cx| {
+                    if ws.history.is_some() {
+                        ws.close_history(cx);
+                    } else {
+                        ws.open_history(window, cx);
+                    }
+                })),
+        );
         let strip = strip.child(
             div()
                 .id("settings-gear")
@@ -2620,7 +3065,7 @@ impl Render for Workspace {
         );
         // Only while no terminal can have the keys: tracked always, a click
         // on the tab strip would take them from the terminal.
-        let own_focus = self.prompt.is_some() || self.tabs.is_empty() || self.settings.is_some();
+        let own_focus = self.prompt.is_some() || self.tabs.is_empty() || self.settings.is_some() || self.history.as_ref().is_some_and(|h| h.viewer.is_none());
         root.when(own_focus, |r| r.track_focus(&self.focus))
             .capture_key_down(cx.listener(Self::on_key))
             .on_modifiers_changed(cx.listener(|ws, e: &ModifiersChangedEvent, _w, cx| {
@@ -2704,6 +3149,7 @@ fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut 
                 stats: Default::default(),
                 status_open: None,
                 settings: None,
+                history: None,
                 track: None,
                 track_fetched: false,
                 cover: None,

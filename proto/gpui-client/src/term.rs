@@ -73,7 +73,7 @@ pub struct MenuAsk {
 /// the view.
 #[derive(Clone)]
 pub struct Listener {
-    daemon: Arc<std::sync::Mutex<TcpStream>>,
+    daemon: Link,
     ui: flume::Sender<AlacEvent>,
 }
 
@@ -89,9 +89,16 @@ impl EventListener for Listener {
     }
 }
 
-pub fn send_input(daemon: &Arc<std::sync::Mutex<TcpStream>>, text: &str) {
-    if let Ok(mut c) = daemon.lock() {
-        let _ = writeln!(c, "{}", json!({ "cmd": "write", "data": text }));
+/// The session's connection to the daemon; None for a view of something
+/// recorded (a history transcript), where input, replies and resizes go
+/// nowhere.
+pub type Link = Arc<std::sync::Mutex<Option<TcpStream>>>;
+
+pub fn send_input(daemon: &Link, text: &str) {
+    if let Ok(mut guard) = daemon.lock() {
+        if let Some(c) = guard.as_mut() {
+            let _ = writeln!(c, "{}", json!({ "cmd": "write", "data": text }));
+        }
     }
 }
 
@@ -109,7 +116,7 @@ struct Geometry {
 pub struct TermView {
     term: Arc<Mutex<Term<Listener>>>,
     parser: Processor,
-    daemon: Arc<std::sync::Mutex<TcpStream>>,
+    daemon: Link,
     ui_rx: flume::Receiver<AlacEvent>,
     focus: FocusHandle,
     palette: ColorPalette,
@@ -207,7 +214,7 @@ impl TermView {
     /// `output` is the session's bytes as they arrive; its end is the end
     /// of the session.
     pub fn new(
-        daemon: Arc<std::sync::Mutex<TcpStream>>,
+        daemon: Link,
         output: flume::Receiver<Vec<u8>>,
         style: Style,
         cx: &mut Context<Self>,
@@ -408,7 +415,7 @@ impl TermView {
     /// Let the session go without ending it, as closing a window does: the
     /// daemon keeps the shell, and the stream ends here.
     pub fn detach(&self) {
-        if let Ok(mut c) = self.daemon.lock() {
+        if let Some(c) = self.daemon.lock().ok().as_mut().and_then(|g| g.as_mut()) {
             let _ = writeln!(c, "{}", serde_json::to_string(&gterminal_core::mux::Request::Detach).unwrap_or_default());
             let _ = c.flush();
             let _ = c.shutdown(std::net::Shutdown::Both);
@@ -863,6 +870,49 @@ impl TermView {
         Some((b.exit, text(output_from), text(b.prompt)))
     }
 
+    /// Every row the pane holds, scrollback first, one line each - what the
+    /// history search looks through for a tab that is open.
+    pub fn all_text(&self) -> String {
+        let t = self.term.lock();
+        let g = t.grid();
+        let mut out = Vec::new();
+        let mut line = t.topmost_line();
+        while line <= t.bottommost_line() {
+            let row = &g[line];
+            let mut s = String::new();
+            for c in 0..t.columns() {
+                let cell = &row[Column(c)];
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                s.push(cell.c);
+            }
+            out.push(s.trim_end().to_string());
+            line += 1;
+        }
+        out.join("\n")
+    }
+
+    /// Bring the `n`th row of all_text into view, at the top.
+    pub fn scroll_to_row(&mut self, n: usize, cx: &mut Context<Self>) {
+        let mut t = self.term.lock();
+        let line = t.topmost_line() + n as i32;
+        let target = line.min(t.bottommost_line());
+        t.scroll_to_point(alacritty_terminal::index::Point::new(target, Column(0)));
+        drop(t);
+        crate::trace(&format!("term: scrolled to row {n}"));
+        cx.notify();
+    }
+
+    /// Open find on `needle` and land on its first place, as a transcript
+    /// opened from a search hit does in the app.
+    pub fn find_first(&mut self, needle: &str, cx: &mut Context<Self>) {
+        let mut f = self.find.take().unwrap_or_default();
+        f.query = needle.to_string();
+        self.find = Some(f);
+        self.search(find::From::Oldest, cx);
+    }
+
     /// A changed setting or theme, applied to a pane that is already open:
     /// colours, font, cursor and the behaviour switches. The cell size is
     /// measured again at the next paint, and the pane resized to fit.
@@ -1221,7 +1271,7 @@ impl Render for TermView {
                         let mut t = term.lock();
                         if t.columns() != cols || t.screen_lines() != rows {
                             t.resize(TermSize::new(cols, rows));
-                            if let Ok(mut c) = daemon.lock() {
+                            if let Some(c) = daemon.lock().ok().as_mut().and_then(|g| g.as_mut()) {
                                 let _ = writeln!(c, "{}", json!({ "cmd": "resize", "cols": cols, "rows": rows }));
                             }
                         }

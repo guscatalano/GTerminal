@@ -37,6 +37,9 @@ pub enum From {
     Next,
     /// The one before it, wrapping.
     Prev,
+    /// The oldest match: a transcript opened from a search lands on the
+    /// first place it says the word, as the app's viewer does.
+    Oldest,
 }
 
 /// Most matches counted. Past this the count says "1000+": counting a
@@ -114,6 +117,7 @@ impl Find {
         let found = match (from, self.current.clone()) {
             (From::Next, Some(m)) => term.search_next(&mut re, after(term, *m.end()), Direction::Right, Side::Left, None),
             (From::Prev, Some(m)) => term.search_next(&mut re, before(term, *m.start()), Direction::Left, Side::Right, None),
+            (From::Oldest, _) => term.search_next(&mut re, Point::new(term.topmost_line(), Column(0)), Direction::Right, Side::Left, None),
             _ => term.search_next(&mut re, bottom_right(term), Direction::Left, Side::Right, None),
         };
         self.current = found;

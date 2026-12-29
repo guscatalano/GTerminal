@@ -107,6 +107,9 @@ $dump = Join-Path $Scratch "screen.json"
 $env:GTPROTO_DUMP = $dump
 # A clicked link is logged, never opened: no check puts a browser on the desktop.
 $env:GTPROTO_NO_OPEN = "1"
+# Exports go here rather than through Windows' save dialog.
+$exportDir = Join-Path $Scratch "exports"
+$env:GTPROTO_EXPORT_DIR = $exportDir
 # Likewise a toast: logged, never shown.
 $env:GTPROTO_NO_TOAST = "1"
 # No tray icon for the windows the checks open (one stays in the user's
@@ -1205,6 +1208,72 @@ $(Text $s)" }
   elseif (-not $jumped -or -not $inView) { Fail "settings: the Terminal tab did not bring its group to the top ('$jumped', in view $inView; $where)" }
   elseif (-not $closed) { Fail "settings: Esc did not close it" }
   else { Pass "settings: the gear, search, a number applied to open panes at once, the theme list, a group jump, and Esc" }
+
+  # 35. History. A tab that ran "echo GT35-OLD" and exited leaves an ended
+  # transcript; the open tab has "echo GT35-NEW". The History button opens
+  # the page; a search finds both, the open tab under "Open now"; a hit in
+  # the transcript opens it with find on the word; it saves as text (no
+  # escapes left) and as HTML; Esc goes back; the open tab's hit takes you
+  # to that tab, scrolled to the line.
+  New-Item -ItemType Directory -Force $exportDir | Out-Null
+  Get-ChildItem $exportDir -ErrorAction SilentlyContinue | Remove-Item -Force
+  & $restart
+  $null = & $waitSince 'window open, tabs' 10000
+  Start-Sleep -Milliseconds 800
+  Press 0x54 @(0x11, 0x10)    # Ctrl+Shift+T
+  Start-Sleep -Milliseconds 1500
+  [Chk.W]::Text($script:hwnd, "echo GT35-OLD`r")
+  Start-Sleep -Milliseconds 800
+  [Chk.W]::Text($script:hwnd, "exit`r")
+  $histDir = Join-Path $state "history"
+  $deadline = (Get-Date).AddSeconds(10)
+  do { Start-Sleep -Milliseconds 300; $oldLog = @(Get-ChildItem $histDir -Filter *.log -ErrorAction SilentlyContinue | Where-Object { (Get-Content $_.FullName -Raw -ErrorAction SilentlyContinue) -match 'GT35-OLD' }) } until ($oldLog.Count -or (Get-Date) -gt $deadline)
+  Start-Sleep -Milliseconds 800
+  Press 0x31 @(0x11)    # Ctrl+1
+  Start-Sleep -Milliseconds 300
+  [Chk.W]::Text($script:hwnd, "echo GT35-NEW`r")
+  Start-Sleep -Milliseconds 800
+  $mark = (Get-Content $trace).Count
+  $deadline = (Get-Date).AddSeconds(5)
+  do { Start-Sleep -Milliseconds 200; $histBtn = @(& $byName $script:hwnd '^History$' | Where-Object { $_.Current.ControlType.ProgrammaticName -match 'Button' }) } until ($histBtn.Count -or (Get-Date) -gt $deadline)
+  if ($histBtn.Count) { & $clickEl $histBtn[0] }
+  $hOpen = [string](& $waitSince 'history: open, \d+ transcripts')
+  [Chk.W]::Text($script:hwnd, "gt35`r")
+  $searched = [string](& $waitSince 'history: search found open \[\d+(, \d+)*\], ended [1-9]' 10000)
+  Start-Sleep -Milliseconds 500
+  $oldHit = @(& $byName $script:hwnd '^Line \d+: .*GT35-OLD')
+  $mark = (Get-Content $trace).Count
+  if ($oldHit.Count) { & $clickEl $oldHit[-1] }
+  $reading = [string](& $waitSince 'history: reading \d+-\d+')
+  $foundIn = [string](& $waitSince 'find: Oldest "gt35" -> [1-9]')
+  $exportTxt = @(& $byName $script:hwnd '^Save as text$')
+  if ($exportTxt.Count) { & $clickEl $exportTxt[0] }
+  $savedTxt = [string](& $waitSince 'history: export txt, \d+ bytes: Saved to ')
+  $exportHtml = @(& $byName $script:hwnd '^Save as HTML$')
+  if ($exportHtml.Count) { & $clickEl $exportHtml[0] }
+  $savedHtml = [string](& $waitSince 'history: export html, \d+ bytes: Saved to ')
+  $txtFile = @(Get-ChildItem $exportDir -Filter *.txt -ErrorAction SilentlyContinue)
+  $htmlFile = @(Get-ChildItem $exportDir -Filter *.html -ErrorAction SilentlyContinue)
+  $txt = if ($txtFile.Count) { Get-Content $txtFile[0].FullName -Raw } else { '' }
+  $html = if ($htmlFile.Count) { Get-Content $htmlFile[0].FullName -Raw } else { '' }
+  [Chk.W]::Chord($script:hwnd, 0x1B, @())    # back to the list
+  $back = [string](& $waitSince 'history: back to the list')
+  Start-Sleep -Milliseconds 500
+  $newHit = @(& $byName $script:hwnd '^Line \d+: .*GT35-NEW')
+  # The first: "Open now" comes before the transcripts (the open tab has one too).
+  if ($newHit.Count) { & $clickEl $newHit[0] }
+  $went = [string](& $waitSince 'term: scrolled to row \d+')
+  $closedH = [string](& $lastTrace 'history: closed')
+  Set-Content (Join-Path $state "config.json") '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0}'
+  if (-not $oldLog.Count) { Fail "history: the exited tab left no transcript with GT35-OLD in $histDir" }
+  elseif (-not $hOpen) { Fail "history: the History button did not open the page (found $($histBtn.Count): $(@(& $byName $script:hwnd '^(History|Settings)$' | ForEach-Object { $_.Current.ControlType.ProgrammaticName + '@' + [int]$_.Current.BoundingRectangle.X }) -join ' '))" }
+  elseif (-not $searched) { Fail "history: the search did not find GT35 open and ended: $(& $lastTrace 'history: search')" }
+  elseif (-not $oldHit.Count -or -not $reading -or -not $foundIn) { Fail "history: a hit did not open the transcript on the word (hits $($oldHit.Count), '$reading', '$foundIn')" }
+  elseif (-not $savedTxt -or $txt -notmatch 'GT35-OLD' -or $txt -match "\x1b") { Fail "history: the text export ('$savedTxt') is wrong: $($txt.Length) chars, escapes $($txt -match "\x1b")" }
+  elseif (-not $savedHtml -or $html -notmatch '<pre>' -or $html -notmatch 'GT35-OLD') { Fail "history: the HTML export ('$savedHtml') is wrong" }
+  elseif (-not $back) { Fail "history: Esc did not go back from the transcript" }
+  elseif (-not $newHit.Count -or -not $went -or -not $closedH) { Fail "history: the open tab's hit did not take me there (hits $($newHit.Count), '$went')" }
+  else { Pass "history: an ended and an open session found, a transcript opened on the word, saved as text and HTML, and an open tab's hit followed to its line" }
 
   # 27. The summon hotkey and the tray. A window with a hotkey set (one
   # nobody uses) registers it and puts up a tray icon that names it.
