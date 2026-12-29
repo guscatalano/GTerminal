@@ -120,6 +120,16 @@ $exportDir = Join-Path $Scratch "exports"
 $env:GTPROTO_EXPORT_DIR = $exportDir
 # Likewise a toast: logged, never shown.
 $env:GTPROTO_NO_TOAST = "1"
+# The first-run offers (a dialog over the window, a bubble under the
+# shortcuts button) would sit over every check's first window: off, but in
+# #36, which tests them.
+$env:GTPROTO_NO_FIRSTRUN = "1"
+# The update check reads a release list from a file instead of GitHub, so
+# no check reaches the network: none newer, but in #37.
+New-Item -ItemType Directory -Force $Scratch | Out-Null
+$noReleases = Join-Path $Scratch "releases-none.json"
+Set-Content $noReleases '[]'
+$env:GTPROTO_RELEASES = $noReleases
 # No tray icon for the windows the checks open (one stays in the user's
 # tray, until hovered, for each window killed) except #27's, which tests it
 # and quits through it. And a summoned window is shown without taking the
@@ -1282,6 +1292,172 @@ $(Text $s)" }
   elseif (-not $back) { Fail "history: Esc did not go back from the transcript" }
   elseif (-not $newHit.Count -or -not $went -or -not $closedH) { Fail "history: the open tab's hit did not take me there (hits $($newHit.Count), '$went')" }
   else { Pass "history: an ended and an open session found, a transcript opened on the word, saved as text and HTML, and an open tab's hit followed to its line" }
+
+  # 36. Hints. A brand new install (an empty config, nothing running) is
+  # offered the themes once, and has the bubble under the shortcuts button,
+  # which opens the list; Esc is "Not now". An existing install gets the
+  # bubble but not the offer, and neither comes back. "Show me the themes"
+  # opens settings. Then, with a program reading the mouse, a drag that
+  # selects nothing says to try Shift - twice, ever - and the menu says why
+  # it has no Copy; and Ctrl+Shift+E with no failures says so.
+  $std = '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0}'
+  $fresh = {
+    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500
+    foreach ($s in @((Send-Daemon '{"cmd":"list"}').sessions)) { $null = Send-Daemon ('{"cmd":"kill","id":' + $s.id + '}') }
+    # With its last session gone the daemon ends itself; a new one, as
+    # after a fresh install.
+    $deadline = (Get-Date).AddSeconds(5)
+    while ((Test-Path (Join-Path $state "daemon.port")) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
+    Set-Content (Join-Path $state "config.json") '{}'
+    $d2 = Start-Process -FilePath $App -ArgumentList "--daemon" -WindowStyle Hidden -PassThru; $script:started += $d2.Id
+    foreach ($i in 1..50) { Start-Sleep -Milliseconds 100; if (Test-Path (Join-Path $state "daemon.port")) { break } }
+    Start-Sleep -Milliseconds 300
+  }
+  $firstRun = { param($cfg) if ($null -eq $cfg) { & $fresh } else { Set-Content (Join-Path $state "config.json") $cfg }; $env:GTPROTO_NO_FIRSTRUN = $null; & $restart; $env:GTPROTO_NO_FIRSTRUN = "1"; [string](& $waitSince 'firstrun: ' 10000) }
+  $waitEl = { param($re, $ms = 4000) $deadline = (Get-Date).AddMilliseconds($ms); do { Start-Sleep -Milliseconds 200; $e = @(& $byName $script:hwnd $re) } until ($e.Count -or (Get-Date) -gt $deadline); , $e }
+  $run1 = & $firstRun $null
+  $offer = & $waitEl '^This one is deliberately plain$'
+  $bubble = & $waitEl '^New: every keyboard shortcut lives here'
+  $flags = Get-Content (Join-Path $state "config.json") -Raw | ConvertFrom-Json
+  $mark = (Get-Content $trace).Count
+  Start-Sleep -Milliseconds 500
+  [Chk.W]::Chord($script:hwnd, 0x1B, @())    # Esc: not now
+  $notNow = [string](& $waitSince 'firstrun: themes not now')
+  Start-Sleep -Milliseconds 300
+  $bubble = & $waitEl '^New: every keyboard shortcut lives here'
+  if ($bubble.Count) { & $clickEl $bubble[0] }
+  $listed = [string](& $waitSince 'overlay: shortcuts, from the hint')
+  [Chk.W]::Chord($script:hwnd, 0x1B, @())
+  $run2 = & $firstRun $std
+  $run3 = & $firstRun $null
+  # (fresh again, for the other answer)
+
+  $go = & $waitEl '^Show me the themes$'
+  $mark = (Get-Content $trace).Count
+  if ($go.Count) { & $clickEl $go[0] }
+  $shown = [string](& $waitSince 'firstrun: themes shown')
+  $toSettings = [string](& $waitSince 'settings: open')
+
+  # An install that has been through it: flags set, nothing else.
+  $run5 = & $firstRun '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0,"themes_hint_shown":true,"shortcuts_hint_shown":true}'
+  # The Shift hint, in a tab of its own where a program asks for the mouse.
+  Set-Content (Join-Path $state "config.json") $std
+  & $restart
+  $null = & $waitSince 'window open, tabs' 10000
+  Start-Sleep -Milliseconds 800
+  Press 0x54 @(0x11, 0x10)    # Ctrl+Shift+T
+  Start-Sleep -Milliseconds 1500
+  # A program that asks for the mouse as a TUI does: VT output and VT input
+  # on, then the request, then, after a while, the request withdrawn.
+  # Without VT input the console keeps the request to itself (cmd's prompt
+  # writing it reached nothing).
+  $tui = Join-Path $Scratch "wants-mouse.ps1"
+  Set-Content $tui @(
+    'Add-Type ''using System;using System.Runtime.InteropServices;public static class K{[DllImport("kernel32.dll")]public static extern IntPtr GetStdHandle(int n);[DllImport("kernel32.dll")]public static extern bool GetConsoleMode(IntPtr h,out uint m);[DllImport("kernel32.dll")]public static extern bool SetConsoleMode(IntPtr h,uint m);}'''
+    '$in = [K]::GetStdHandle(-10); $m = 0; [void][K]::GetConsoleMode($in, [ref]$m); [void][K]::SetConsoleMode($in, ($m -bor 0x200) -band -bnot 0x7)'
+    '$out = [K]::GetStdHandle(-11); [void][K]::GetConsoleMode($out, [ref]$m); [void][K]::SetConsoleMode($out, $m -bor 0x4)'
+    '[Console]::Out.Write("$([char]27)[?1000h"); [Console]::Out.Flush()'
+    'Start-Sleep 16'
+    '[Console]::Out.Write("$([char]27)[?1000l"); [Console]::Out.Flush()'
+  )
+  $mark = (Get-Content $trace).Count
+  [Chk.W]::Text($script:hwnd, "powershell -NoProfile -ExecutionPolicy Bypass -File `"$tui`"`r")
+  $mouseOn = [string](& $waitSince 'term: mouse reporting on' 8000)
+  Start-Sleep -Milliseconds 500
+  $drag = {
+    $s = Screen; $a = CellXY $s 2 3; $b = CellXY $s 24 5
+    [void][Chk.W]::PostMessage($script:hwnd, 0x201, [IntPtr]1, (LParam $a[0] $a[1])); Start-Sleep -Milliseconds 80
+    [void][Chk.W]::PostMessage($script:hwnd, 0x200, [IntPtr]1, (LParam $b[0] $b[1])); Start-Sleep -Milliseconds 80
+    [void][Chk.W]::PostMessage($script:hwnd, 0x202, [IntPtr]0, (LParam $b[0] $b[1]))
+  }
+  $atDrag = (@((Screen).lines) | Where-Object { $_ } | Select-Object -Last 4) -join ' | '
+  $mark = (Get-Content $trace).Count
+  & $drag
+  $hint1 = [string](& $waitSince 'hint: shift, shown 1')
+  $said = & $waitEl '^This program is using the mouse'
+  Start-Sleep -Milliseconds 300
+  & $drag
+  $hint2 = [string](& $waitSince 'hint: shift, shown 2')
+  Start-Sleep -Milliseconds 300
+  & $drag
+  $hint3 = [string](& $waitSince 'hint: shift, shown 3' 1500)
+  $count = [string]((Get-Content (Join-Path $state "config.json") -Raw | ConvertFrom-Json).shift_hint_shown)
+  $mark = (Get-Content $trace).Count
+  $xy = CellXY (Screen) 3 4
+  [void][Chk.W]::PostMessage($script:hwnd, 0x204, [IntPtr]2, (LParam $xy[0] $xy[1])); Start-Sleep -Milliseconds 40
+  [void][Chk.W]::PostMessage($script:hwnd, 0x205, [IntPtr]0, (LParam $xy[0] $xy[1]))
+  $noted = [string](& $waitSince 'menu: \[.*\], note: Nothing selected')
+  [Chk.W]::Chord($script:hwnd, 0x1B, @())
+  Start-Sleep -Milliseconds 300
+  $mouseOff = [string](& $waitSince 'term: mouse reporting off' 20000)
+  Start-Sleep -Milliseconds 800
+  $mark = (Get-Content $trace).Count
+  Press 0x45 @(0x11, 0x10)    # Ctrl+Shift+E: cmd marks nothing
+  $noFail = [string](& $waitSince 'hint: No failed commands')
+  Type-Line "exit"
+  Start-Sleep -Milliseconds 800
+  Set-Content (Join-Path $state "config.json") $std
+  if ($run1 -notmatch 'fresh true, themes true, shortcuts true' -or -not $offer.Count -or -not $bubble.Count) { Fail "hints: a new install was not offered the themes and the bubble ('$run1', offer $($offer.Count), bubble $($bubble.Count))" }
+  elseif ($flags.themes_hint_shown -ne $true -or $flags.shortcuts_hint_shown -ne $true) { Fail "hints: the first run did not mark both as shown: $($flags | ConvertTo-Json -Compress)" }
+  elseif (-not $notNow) { Fail "hints: Esc was not 'Not now'" }
+  elseif (-not $listed) { Fail "hints: the bubble did not open the shortcut list" }
+  elseif ($run2 -notmatch 'fresh false, themes false, shortcuts true') { Fail "hints: an existing install should get the bubble only: '$run2'" }
+  elseif (-not $go.Count -or -not $shown -or -not $toSettings) { Fail "hints: 'Show me the themes' did not open settings (button $($go.Count), '$shown', '$toSettings')" }
+  elseif ($run5 -notmatch 'fresh false, themes false, shortcuts false') { Fail "hints: shown once means never again: '$run5'" }
+  elseif (-not $mouseOn -or -not $mouseOff) { Fail "hints: the program did not turn mouse reporting on and off ('$mouseOn', '$mouseOff'). Screen: $atDrag" }
+  elseif (-not $hint1 -or -not $said.Count) { Fail "hints: a drag a program took said nothing ('$hint1', on screen $($said.Count)): $(& $lastTrace 'term: mouse|drag:'). Screen then: $atDrag" }
+  elseif (-not $hint2 -or $hint3 -or $count -ne '2') { Fail "hints: the Shift hint should come twice and then never ('$hint2', '$hint3', saved '$count')" }
+  elseif (-not $noted) { Fail "hints: the menu did not say why there is no Copy: $(& $lastTrace 'menu: ')" }
+  elseif (-not $noFail) { Fail "hints: Ctrl+Shift+E with no failures said nothing: $(& $lastTrace 'jump|hint')" }
+  else { Pass "hints: the themes offer to a new install only, the shortcuts bubble once, both answers, the Shift hint twice and then never, the menu's reason, and no failures said" }
+
+  # 37. The update reminder. A release list with a newer version: the gear
+  # gets its dot (and says so to a screen reader), and a click on it opens
+  # settings at Updates, which names the version and links its release
+  # page. "Clear the reminder" takes the dot away, and it stays away for
+  # that version after a restart, when the gear opens at the top again.
+  $releases = Join-Path $Scratch "releases-newer.json"
+  Set-Content $releases '[{"tag_name":"v999.0.0","prerelease":false,"published_at":"2026-12-01T00:00:00Z","assets":[{"name":"GTerminal_999.0.0_x64.msi","browser_download_url":"https://github.com/guscatalano/GTerminal/releases/download/v999.0.0/GTerminal_999.0.0_x64.msi"}]}]'
+  $env:GTPROTO_RELEASES = $releases
+  $env:GTPROTO_UPDATE_DELAY_MS = "300"
+  Set-Content (Join-Path $state "config.json") $std
+  & $restart
+  $found = [string](& $waitSince 'update: 999\.0\.0 available, dot true' 8000)
+  $gearDot = & $waitEl '^Settings — version 999\.0\.0 is available$'
+  $mark = (Get-Content $trace).Count
+  if ($gearDot.Count) { & $clickEl $gearDot[0] }
+  $atUpdates = [string](& $waitSince 'settings: jump Updates')
+  Start-Sleep -Milliseconds 500
+  $clear = & $waitEl '^Clear the reminder$'
+  $win = [System.Windows.Automation.AutomationElement]::FromHandle($script:hwnd).Current.BoundingRectangle
+  $inView = $clear.Count -and $clear[0].Current.BoundingRectangle.Y -ge $win.Y -and $clear[0].Current.BoundingRectangle.Bottom -le $win.Bottom
+  $page = & $waitEl '^See what is new in 999\.0\.0$'
+  if ($page.Count) { & $clickEl $page[0] }
+  $opened = [string](& $waitSince 'update: open https://github\.com/guscatalano/GTerminal/releases/tag/v999\.0\.0 \(not, GTPROTO_NO_OPEN\)')
+  if ($clear.Count) { & $clickEl $clear[0] }
+  $cleared = [string](& $waitSince 'update: reminder cleared for 999\.0\.0')
+  $dismissed = [string]((Get-Content (Join-Path $state "config.json") -Raw | ConvertFrom-Json).update_dismissed)
+  $plainGear = & $waitEl '^Settings$'
+  [Chk.W]::Chord($script:hwnd, 0x1B, @())
+  $cfg = Get-Content (Join-Path $state "config.json") -Raw
+  & $restart
+  $quiet = [string](& $waitSince 'update: 999\.0\.0 available, dot false' 8000)
+  $gearAfter = & $waitEl '^Settings$'
+  if ($gearAfter.Count) { & $clickEl $gearAfter[0] }
+  $openedTop = [string](& $waitSince 'settings: open')
+  $jumpedAgain = [string](& $waitSince 'settings: jump Updates' 1000)
+  [Chk.W]::Chord($script:hwnd, 0x1B, @())
+  $env:GTPROTO_RELEASES = $noReleases
+  $env:GTPROTO_UPDATE_DELAY_MS = $null
+  Set-Content (Join-Path $state "config.json") $std
+  if (-not $found) { Fail "update: the newer release was not found: $(& $lastTrace 'update: ')" }
+  elseif (-not $gearDot.Count) { Fail "update: the gear does not say a version is out: $(@(& $byName $script:hwnd '^Settings') | ForEach-Object { '[' + $_.Current.Name + ']' })" }
+  elseif (-not $atUpdates -or -not $clear.Count -or -not $inView) { Fail "update: the gear did not open at Updates ('$atUpdates', clear $($clear.Count), in view $inView)" }
+  elseif (-not $opened) { Fail "update: the release page was not offered: $(& $lastTrace 'update: ')" }
+  elseif (-not $cleared -or $dismissed -ne '999.0.0' -or -not $plainGear.Count) { Fail "update: clearing the reminder ('$cleared', saved '$dismissed', plain gear $($plainGear.Count))" }
+  elseif (-not $quiet -or -not $gearAfter.Count) { Fail "update: a cleared version came back after a restart ('$quiet', plain gear $($gearAfter.Count)); config $cfg" }
+  elseif (-not $openedTop -or $jumpedAgain) { Fail "update: without the dot the gear should open at the top ('$openedTop', '$jumpedAgain')" }
+  else { Pass "update: a newer release puts a dot on the gear, which opens at Updates with its release page; clearing it keeps it cleared for that version" }
 
   # 27. The summon hotkey and the tray. A window with a hotkey set (one
   # nobody uses) registers it and puts up a tray icon that names it.

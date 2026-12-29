@@ -1,6 +1,7 @@
 //! Some of the app's own code is used here as it is, so both clients read
 //! the machine the same way: the status bar's counters (src-tauri/src/
-//! stats.rs) and what is playing (nowplaying.rs). Those files are written
+//! stats.rs), what is playing (nowplaying.rs) and the update check
+//! (update.rs). Those files are written
 //! for the app's crate - Tauri command attributes, `crate::mux` - so this
 //! copies them with those adjusted, for include!, and leaves the app's
 //! files as they are.
@@ -10,6 +11,14 @@ use std::path::Path;
 fn main() {
     copy("stats.rs");
     copy("nowplaying.rs");
+    copy("update.rs");
+    // The version the update check compares against: the app's, from
+    // tauri.conf.json, as the app's own build.rs reads it.
+    let conf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src-tauri/tauri.conf.json");
+    println!("cargo:rerun-if-changed={}", conf.display());
+    let text = std::fs::read_to_string(&conf).expect("read tauri.conf.json");
+    let version = text.split("\"version\"").nth(1).and_then(|rest| rest.split('"').nth(1)).expect("tauri.conf.json has a version");
+    println!("cargo:rustc-env=GTERMINAL_VERSION={version}");
 }
 
 fn copy(name: &str) {

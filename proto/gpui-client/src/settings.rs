@@ -171,6 +171,11 @@ pub const ROWS: &[Row] = &[
     Row { section: "Sessions", title: "Undo window (minutes)", key: "grace_minutes", kind: Kind::Number { min: 0, max: 120, default: 5 } },
 ];
 
+/// Rows the window draws itself, in the Updates section, being status
+/// rather than a setting.
+#[allow(dead_code)]
+pub const DRAWN: &[&str] = &["This build", "Update reminder", "Updating"];
+
 /// The app's rows the prototype does not have yet, and why: the checklist.
 #[allow(dead_code)]
 pub const PENDING: &[(&str, &str)] = &[
@@ -188,11 +193,8 @@ pub const PENDING: &[(&str, &str)] = &[
     ("Pairing from a device", "remote control is later in Phase 3"),
     ("Devices waiting to connect", "remote control is later in Phase 3"),
     ("Connected now", "remote control is later in Phase 3"),
-    ("This build", "updates are later in Phase 3"),
-    ("Update reminder", "updates are later in Phase 3"),
-    ("Updating", "updates are later in Phase 3"),
-    ("Update automatically", "updates are later in Phase 3"),
-    ("Versions", "updates are later in Phase 3"),
+    ("Update automatically", "installing stays the app's: the prototype only tells"),
+    ("Versions", "installing stays the app's: the prototype only tells"),
     ("Custom themes", "an editor of its own; custom themes are read and drawn already"),
     ("Cursor blink", "the prototype's cursor does not blink"),
     ("Tab width (px)", "the prototype's tabs share the strip's width"),
@@ -415,7 +417,8 @@ mod tests {
     fn every_app_row_is_here_or_pending() {
         let app = app_titles();
         assert!(app.len() >= 70, "only {} rows read from main.ts", app.len());
-        let missing: Vec<&String> = app.iter().filter(|t| !ROWS.iter().any(|r| r.title == *t) && !PENDING.iter().any(|(p, _)| p == t)).collect();
+        let drawn = |t: &str| DRAWN.contains(&t);
+        let missing: Vec<&String> = app.iter().filter(|t| !ROWS.iter().any(|r| r.title == *t) && !PENDING.iter().any(|(p, _)| p == t) && !drawn(t)).collect();
         assert!(missing.is_empty(), "the app's rows neither here nor pending: {missing:?}");
         for t in &app {
             let here = ROWS.iter().any(|r| r.title == t);

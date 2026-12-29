@@ -37,12 +37,14 @@ mod status;
 mod playing;
 mod settings;
 mod history;
+mod hints;
 mod summon;
 mod tabs;
 mod term;
 mod theme;
 mod themes;
 mod titles;
+mod updates;
 mod vendor;
 
 use anyhow::{anyhow, Context as _, Result};
@@ -487,6 +489,9 @@ struct SettingsPage {
     scroll: gpui::ScrollHandle,
     /// The child of the scrolled list that each group's heading is.
     group_at: Vec<(&'static str, usize)>,
+    /// A group to bring into view once the page has been laid out: the
+    /// gear with its update dot opens at Updates.
+    jump: Option<&'static str>,
 }
 
 /// From the daemon's `list`, polled, as the app's lastInfo.
@@ -577,6 +582,18 @@ struct Workspace {
     settings: Option<SettingsPage>,
     /// The history page, while it is open.
     history: Option<HistoryPage>,
+    /// A note over a pane for a few seconds (hints.rs): which pane, what it
+    /// says, and its number, so an older one's timer leaves a newer alone.
+    pane_hint: Option<(u32, SharedString, u64)>,
+    hint_count: u64,
+    /// First run: the themes offer, up until it is answered, and the
+    /// bubble under the shortcuts button, until clicked or it times out.
+    themes_offer: bool,
+    shortcuts_bubble: bool,
+    /// What the update check found (a newer version), and what to say in
+    /// Updates about it.
+    update: Option<updates::Version>,
+    update_note: SharedString,
     /// The window's own focus, for when no terminal can have it - the
     /// prompt, before any tab exists - or keys would go nowhere.
     focus: gpui::FocusHandle,
@@ -587,6 +604,8 @@ struct Menu {
     at: gpui::Point<gpui::Pixels>,
     items: Vec<(String, MenuAction)>,
     sel: usize,
+    /// A line above the items that answers why one is missing.
+    note: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -737,7 +756,7 @@ impl Workspace {
         items.push(("Close tab (Ctrl+Shift+W)".into(), MenuAction::CloseTab(id)));
         trace(&format!("tabmenu: {:?}", items.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>()));
         self.activate(i, cx);
-        self.menu = Some(Menu { pane: focused, at, items, sel: 0 });
+        self.menu = Some(Menu { pane: focused, at, items, sel: 0, note: None });
         cx.notify();
     }
 
@@ -838,10 +857,15 @@ impl Workspace {
             TermEvent::Menu(ask) => {
                 let split = ws.tab_of(id).is_some_and(|i| layout::leaves(&ws.tabs[i].layout).len() > 1);
                 let items = menu_items(ask, split);
-                trace(&format!("menu: {:?}", items.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>()));
-                ws.menu = Some(Menu { pane: id, at: ask.at, items, sel: 0 });
+                // No Copy because a program has the mouse: the menu says so,
+                // every time, for as long as it is true.
+                let note = hints::menu_explains_missing_copy(ask.selection.is_some(), ask.tracking).then_some(hints::MOUSE_SELECTION_NOTE);
+                trace(&format!("menu: {:?}{}", items.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(), note.map(|n| format!(", note: {n}")).unwrap_or_default()));
+                ws.menu = Some(Menu { pane: id, at: ask.at, items, sel: 0, note });
                 cx.notify();
             }
+            TermEvent::Drag(g) => ws.drag_ended(*g, cx),
+            TermEvent::Note(text) => ws.show_hint(id, text.clone(), cx),
             TermEvent::Focused => {
                 if let Some(i) = ws.tab_of(id) {
                     if ws.tabs[i].focused != id {
@@ -1297,6 +1321,149 @@ impl Workspace {
         self.activate(i + 1, cx);
     }
 
+    /// A press let go over a pane: the Shift hint, if it earned one, at most
+    /// twice ever and never once Shift has been seen to work (hints.rs).
+    fn drag_ended(&mut self, g: hints::Gesture, cx: &mut Context<Self>) {
+        trace(&format!("drag: {g:?}"));
+        let mut config = mux::read_config();
+        if hints::shift_hint_learned(g) {
+            if config["shift_select_learned"] != true {
+                config["shift_select_learned"] = true.into();
+                let _ = mux::write_config(&config);
+                trace("hint: shift learned");
+            }
+            return;
+        }
+        let memory = hints::Memory { shown: config["shift_hint_shown"].as_u64().unwrap_or(0), learned: config["shift_select_learned"] == true };
+        if !hints::should_offer_shift_hint(g, memory) {
+            return;
+        }
+        config["shift_hint_shown"] = (memory.shown + 1).into();
+        let _ = mux::write_config(&config);
+        trace(&format!("hint: shift, shown {}", memory.shown + 1));
+        let Some(pane) = self.tabs.get(self.active).map(|t| t.focused) else { return };
+        self.show_hint(pane, hints::SHIFT_HINT_TEXT.into(), cx);
+    }
+
+    /// A note over a pane, gone after seven seconds or on a click.
+    fn show_hint(&mut self, pane: u32, text: String, cx: &mut Context<Self>) {
+        self.hint_count += 1;
+        let n = self.hint_count;
+        trace(&format!("hint: {text}"));
+        self.pane_hint = Some((pane, text.into(), n));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(7)).await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.pane_hint.as_ref().is_some_and(|h| h.2 == n) {
+                    ws.pane_hint = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Once per run of the program, for its first window: the themes offer
+    /// to a brand new install, and the shortcuts bubble to anyone who has
+    /// not had it. Both flags are set either way, as the app sets them, so
+    /// neither can surface later; the app and this share them.
+    fn first_run(&mut self, cx: &mut Context<Self>) {
+        static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if DONE.swap(true, std::sync::atomic::Ordering::SeqCst) || std::env::var_os("GTPROTO_NO_FIRSTRUN").is_some() {
+            return;
+        }
+        let mut config = mux::read_config();
+        let fresh = config.as_object().is_none_or(|o| o.is_empty());
+        let themes = hints::should_suggest_themes(config["themes_hint_shown"] == true, fresh);
+        let shortcuts = config["shortcuts_hint_shown"] != true;
+        if !config.is_object() {
+            config = serde_json::json!({});
+        }
+        if config["themes_hint_shown"] != true || shortcuts {
+            config["themes_hint_shown"] = true.into();
+            config["shortcuts_hint_shown"] = true.into();
+            let _ = mux::write_config(&config);
+        }
+        trace(&format!("firstrun: fresh {fresh}, themes {themes}, shortcuts {shortcuts}"));
+        self.themes_offer = themes;
+        self.shortcuts_bubble = shortcuts;
+        if shortcuts {
+            // Long enough to read and act on, gone on its own if ignored.
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(14)).await;
+                let _ = this.update(cx, |ws, cx| {
+                    ws.shortcuts_bubble = false;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn answer_themes(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.themes_offer = false;
+        trace(&format!("firstrun: themes {}", if show { "shown" } else { "not now" }));
+        if show {
+            // Straight to the picker: "it is in settings somewhere" is how a
+            // suggestion becomes a chore.
+            self.open_settings(window, cx);
+            if let Some(p) = self.settings.as_mut() {
+                p.choosing = Some("theme");
+            }
+        } else {
+            self.refocus = true;
+        }
+        cx.notify();
+    }
+
+    fn themes_panel(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let fg = self.theme.fg;
+        let button = |id: &'static str, label: &'static str, go: bool| {
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(label)
+                .px(px(12.0))
+                .py(px(5.0))
+                .rounded_md()
+                .border_1()
+                .border_color(alpha(fg, 0.3))
+                .when(go, |d| d.bg(alpha(self.theme.accent, 0.35)))
+                .cursor_pointer()
+                .child(label)
+                .on_click(cx.listener(move |ws, _e, window, cx| ws.answer_themes(go, window, cx)))
+        };
+        div()
+            .id("firstrun-veil")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::hsla(0.0, 0.0, 0.0, 0.45))
+            .child(
+                div()
+                    .id("firstrun-themes")
+                    .role(Role::Dialog)
+                    .aria_label(hints::THEMES_TITLE)
+                    .w(px(440.0))
+                    .p(px(18.0))
+                    .rounded_lg()
+                    .bg(alpha(self.theme.bg, 1.0))
+                    .border_1()
+                    .border_color(alpha(fg, 0.25))
+                    .text_color(alpha(fg, 0.95))
+                    .text_size(px(13.0))
+                    .child(div().text_size(px(15.0)).mb(px(8.0)).child(hints::THEMES_TITLE))
+                    .child(div().text_color(alpha(fg, 0.75)).child(hints::THEMES_NOTE))
+                    .child(div().mt(px(14.0)).flex().flex_row().justify_end().gap(px(8.0)).child(button("themes-later", "Not now", false)).child(button("themes-go", "Show me the themes", true))),
+            )
+            .into_any_element()
+    }
+
     fn close_overlays(&mut self, cx: &mut Context<Self>) {
         if self.arranging || self.shortcuts_open {
             trace(&format!("overlay: closed{}", if self.arranging { " arrange" } else { " shortcuts" }));
@@ -1345,6 +1512,14 @@ impl Workspace {
             "down" => Some(layout::Towards::Down),
             _ => None,
         };
+        // The themes offer: Enter or Esc is "Not now", as the app's.
+        if self.themes_offer && self.prompt.is_none() {
+            if matches!(k.key.as_str(), "escape" | "enter") {
+                self.answer_themes(false, window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if let Some(p) = self.prompt.as_mut() {
             let count = p.rows.len() + 2;
             match k.key.as_str() {
@@ -2150,7 +2325,7 @@ impl Workspace {
         self.menu = None;
         self.history = None;
         self.focus.clone().focus(window, cx);
-        self.settings = Some(SettingsPage { query: String::new(), editing: None, choosing: None, scroll: gpui::ScrollHandle::new(), group_at: Vec::new() });
+        self.settings = Some(SettingsPage { query: String::new(), editing: None, choosing: None, scroll: gpui::ScrollHandle::new(), group_at: Vec::new(), jump: None });
         trace("settings: open");
         cx.notify();
     }
@@ -2241,6 +2416,69 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The Updates section: what this is, the reminder's off switch while
+    /// the dot shows, and what the check found, with its release page.
+    fn update_rows(&self, query: &str, fg: u32, cx: &mut Context<Self>) -> Vec<(&'static str, gpui::AnyElement)> {
+        let config = mux::read_config();
+        let q = query.trim().to_lowercase();
+        let row = |title: &'static str, desc: &'static str, control: gpui::AnyElement| {
+            div()
+                .id(SharedString::from(format!("set-row-{title}")))
+                .role(Role::Group)
+                .aria_label(title)
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(16.0))
+                .py(px(8.0))
+                .border_b_1()
+                .border_color(alpha(fg, 0.06))
+                .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).child(div().child(title)).when(!desc.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(alpha(fg, 0.55)).child(desc))))
+                .child(control)
+                .into_any_element()
+        };
+        let button = |id: &'static str, label: SharedString| {
+            div().id(id).role(Role::Button).aria_label(label.clone()).px(px(9.0)).py(px(3.0)).rounded(px(4.0)).border_1().border_color(alpha(fg, 0.2)).bg(alpha(fg, 0.04)).cursor_pointer().child(label)
+        };
+        let status = |text: SharedString| div().max_w(px(320.0)).text_color(alpha(fg, 0.8)).child(text);
+        let channel = match mux::channel() {
+            "" => String::new(),
+            c => format!(" ({c} channel)"),
+        };
+        let mut out: Vec<(&'static str, gpui::AnyElement)> = Vec::new();
+        out.push(("This build", row("This build", "", status(format!("Running {}{channel}.", updates::CURRENT).into()).into_any_element())));
+        if let Some(v) = self.update.clone().filter(|v| updates::reminds(Some(v), &config)) {
+            let control = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(button("update-clear", "Clear the reminder".into()).on_click(cx.listener(move |_ws, _e, _w, cx| {
+                    let mut config = mux::read_config();
+                    config["update_dismissed"] = v.version.clone().into();
+                    let _ = mux::write_config(&config);
+                    trace(&format!("update: reminder cleared for {}", v.version));
+                    cx.notify();
+                })))
+                .child(div().text_size(px(11.5)).text_color(alpha(fg, 0.55)).child("Removes the dot until a version newer than this one is out."));
+            out.push(("Update reminder", row("Update reminder", "The dot on the gear when a newer version is out.", control.into_any_element())));
+        }
+        let mut updating = div().flex().flex_col().gap(px(4.0)).child(status(self.update_note.clone())).child(div().max_w(px(320.0)).text_size(px(11.5)).text_color(alpha(fg, 0.55)).child("Installing is the app's for now: its Settings → Updates installs any version, and closing keeps your shells."));
+        if let Some(v) = self.update.clone() {
+            updating = updating.child(button("update-page", format!("See what is new in {}", v.version).into()).on_click(cx.listener(move |_ws, _e, _w, cx| {
+                let url = updates::release_page(&v);
+                if std::env::var_os("GTPROTO_NO_OPEN").is_some() {
+                    trace(&format!("update: open {url} (not, GTPROTO_NO_OPEN)"));
+                } else {
+                    trace(&format!("update: open {url}"));
+                    cx.open_url(&url);
+                }
+            })));
+        }
+        out.push(("Updating", row("Updating", "", updating.into_any_element())));
+        out.retain(|(t, _)| q.is_empty() || t.to_lowercase().contains(&q) || "updates".contains(&q));
+        out
+    }
+
     fn settings_page(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let fg = self.theme.fg;
         let bg = self.theme.bg;
@@ -2265,7 +2503,8 @@ impl Workspace {
                     .iter()
                     .filter(|r| r.section == *section && settings::shown(r, &config) && settings::matches(r, &query, &settings::labels(r, &themes)))
                     .collect();
-                if rows.is_empty() {
+                let drawn = if *section == "Updates" { self.update_rows(&query, fg, cx) } else { Vec::new() };
+                if rows.is_empty() && drawn.is_empty() {
                     continue;
                 }
                 if section != group {
@@ -2274,6 +2513,10 @@ impl Workspace {
                 for row in rows {
                     shown_titles.push(row.title);
                     group_rows.push(self_row(row, &config, &theme_default, &themes, editing.as_ref(), choosing, fg, bg, accent, cx));
+                }
+                for (title, el) in drawn {
+                    shown_titles.push(title);
+                    group_rows.push(el);
                 }
             }
             if group_rows.is_empty() {
@@ -2296,6 +2539,14 @@ impl Workspace {
         }
         if let Some(page) = self.settings.as_mut() {
             page.group_at = group_at.clone();
+            // A section: its group is what the list is indexed by.
+            if let Some(section) = page.jump.take() {
+                let g = settings::group_of(section);
+                if let Some((_, ix)) = group_at.iter().find(|(x, _)| *x == g) {
+                    page.scroll.scroll_to_top_of_item(*ix);
+                    trace(&format!("settings: jump {section} ({g})"));
+                }
+            }
         }
         static LAST: Mutex<String> = Mutex::new(String::new());
         let summary = format!("{query:?} shows {shown_titles:?}");
@@ -2644,6 +2895,17 @@ impl Workspace {
                     .text_color(alpha(fg, 0.95))
                     .text_size(px(12.0))
                     .on_mouse_down(gpui::MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
+                    .children(m.note.map(|n| {
+                        div()
+                            .id("menu-note")
+                            .role(Role::Note)
+                            .aria_label(n)
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .max_w(px(260.0))
+                            .text_color(alpha(fg, 0.6))
+                            .child(n)
+                    }))
                     .children(rows),
             )
             .into_any_element()
@@ -2783,6 +3045,30 @@ impl Workspace {
                     .border_1()
                     .border_color(if lit { alpha(self.theme.fg, 0.45) } else { alpha(self.theme.fg, 0.0) })
                     .children(self.panes.get(id).map(|p| p.view.clone()))
+                    .children(self.pane_hint.as_ref().filter(|h| h.0 == *id).map(|(_, text, _)| {
+                        div()
+                            .id("pane-hint")
+                            .role(Role::Status)
+                            .aria_label(text.clone())
+                            .absolute()
+                            .bottom(px(14.0))
+                            .left(px(14.0))
+                            .right(px(14.0))
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .rounded_md()
+                            .bg(alpha(self.theme.bg, 0.96))
+                            .border_1()
+                            .border_color(alpha(self.theme.fg, 0.3))
+                            .text_color(alpha(self.theme.fg, 0.95))
+                            .text_size(px(12.0))
+                            .cursor_pointer()
+                            .child(text.clone())
+                            .on_click(cx.listener(|ws, _e, _w, cx| {
+                                ws.pane_hint = None;
+                                cx.notify();
+                            }))
+                    }))
                     .children(number.map(|i| {
                         div()
                             .absolute()
@@ -2996,6 +3282,8 @@ impl Render for Workspace {
         let arrange = self.arranging.then(|| self.arrange_bar(cx));
         let overlay = if self.prompt.is_some() {
             Some(self.restore_prompt(cx))
+        } else if self.themes_offer {
+            Some(self.themes_panel(cx))
         } else if self.menu.is_some() {
             Some(self.context_menu(cx))
         } else if self.restore_menu.is_some() {
@@ -3024,7 +3312,30 @@ impl Render for Workspace {
                 .child(title)
                 .on_click(cx.listener(move |ws, _e, _w, cx| ws.unpark(i, cx)))
         }));
-        // History and the gear, as the app's title-bar buttons.
+        // The shortcuts button, History and the gear, as the app's
+        // title-bar buttons.
+        let strip = strip.child(
+            div()
+                .id("shortcuts-button")
+                .role(Role::Button)
+                .aria_label("Keyboard shortcuts")
+                .flex()
+                .items_center()
+                .px(px(8.0))
+                .text_color(alpha(theme.fg, 0.7))
+                .cursor_pointer()
+                .child("⌨")
+                .on_click(cx.listener(|ws, _e, _w, cx| {
+                    ws.shortcuts_bubble = false;
+                    if ws.shortcuts_open {
+                        ws.close_overlays(cx);
+                    } else {
+                        ws.shortcuts_open = true;
+                        trace("overlay: shortcuts");
+                        cx.notify();
+                    }
+                })),
+        );
         let strip = strip.child(
             div()
                 .id("history-button")
@@ -3044,22 +3355,35 @@ impl Render for Workspace {
                     }
                 })),
         );
+        // The dot: absolutely placed, so it moves nothing on the strip.
+        let dot = updates::reminds(self.update.as_ref(), &mux::read_config());
+        let gear_label: SharedString = match (&self.update, dot) {
+            (Some(v), true) => format!("Settings — version {} is available", v.version).into(),
+            _ => "Settings".into(),
+        };
         let strip = strip.child(
             div()
                 .id("settings-gear")
                 .role(Role::Button)
-                .aria_label("Settings")
+                .aria_label(gear_label)
+                .relative()
                 .flex()
                 .items_center()
                 .px(px(10.0))
                 .text_color(alpha(theme.fg, 0.7))
                 .cursor_pointer()
                 .child("⚙")
+                .when(dot, |d| d.child(div().absolute().top(px(6.0)).right(px(5.0)).size(px(8.0)).rounded_full().bg(rgb(theme.accent))))
                 .on_click(cx.listener(|ws, _e, window, cx| {
                     if ws.settings.is_some() {
                         ws.close_settings(cx);
                     } else {
                         ws.open_settings(window, cx);
+                        // With the dot, straight to what it is about.
+                        let target = settings::gear_target(updates::reminds(ws.update.as_ref(), &mux::read_config()));
+                        if let Some(p) = ws.settings.as_mut() {
+                            p.jump = target;
+                        }
                     }
                 })),
         );
@@ -3087,6 +3411,31 @@ impl Render for Workspace {
             })
             .children(status_bar)
             .children(status_panel)
+            .children(self.shortcuts_bubble.then(|| {
+                // Under the strip, at its right, where the button is.
+                div()
+                    .id("shortcuts-hint")
+                    .role(Role::Button)
+                    .aria_label(hints::SHORTCUTS_HINT)
+                    .absolute()
+                    .top(px(38.0))
+                    .right(px(40.0))
+                    .max_w(px(300.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded_md()
+                    .bg(alpha(theme.accent, 0.92))
+                    .text_color(rgb(0xffffff))
+                    .text_size(px(12.0))
+                    .cursor_pointer()
+                    .child(hints::SHORTCUTS_HINT)
+                    .on_click(cx.listener(|ws, _e, _w, cx| {
+                        ws.shortcuts_bubble = false;
+                        ws.shortcuts_open = true;
+                        trace("overlay: shortcuts, from the hint");
+                        cx.notify();
+                    }))
+            }))
             .children(overlay)
     }
 }
@@ -3150,11 +3499,48 @@ fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut 
                 status_open: None,
                 settings: None,
                 history: None,
+                pane_hint: None,
+                hint_count: 0,
+                themes_offer: false,
+                shortcuts_bubble: false,
+                update: None,
+                update_note: "Checking for a newer version…".into(),
                 track: None,
                 track_fetched: false,
                 cover: None,
             };
             trace(&format!("window number {number}"));
+            ws.first_run(cx);
+            // Is a newer one out? After the window has settled (restoring
+            // sessions matters more), off the UI thread, and never
+            // installing anything: the dot on the gear says it.
+            cx.spawn(async move |this, cx| {
+                let wait = std::env::var("GTPROTO_UPDATE_DELAY_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(5000);
+                cx.background_executor().timer(std::time::Duration::from_millis(wait)).await;
+                let got = cx.background_executor().spawn(async { updates::fetch() }).await;
+                let _ = this.update(cx, |ws, cx| {
+                    let config = mux::read_config();
+                    match got {
+                        Ok(list) => {
+                            ws.update = updates::choose(&config, &list, mux::channel());
+                            ws.update_note = match &ws.update {
+                                Some(v) => format!("Version {} is available — you are on {}.", v.version, updates::CURRENT).into(),
+                                None => format!("You are on the latest version ({}).", updates::CURRENT).into(),
+                            };
+                            match &ws.update {
+                                Some(v) => trace(&format!("update: {} available, dot {}", v.version, updates::reminds(Some(v), &config))),
+                                None => trace(&format!("update: none newer than {}", updates::CURRENT)),
+                            }
+                        }
+                        Err(e) => {
+                            ws.update_note = "Could not check for a newer version just now.".into();
+                            trace(&format!("update: could not check: {e}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
             // Parked sessions the daemon still has come back as pills.
             let path = restore::order_path(&state_dir());
             let alive = live_sessions();

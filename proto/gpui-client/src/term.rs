@@ -53,6 +53,10 @@ pub enum TermEvent {
     Focused,
     /// The right button, for the menu: what was under it.
     Menu(MenuAsk),
+    /// A left press let go: what it was, for the Shift hint (hints.rs).
+    Drag(crate::hints::Gesture),
+    /// Something to say over the pane for a moment.
+    Note(String),
 }
 
 /// What a right-click found, for the window's menu to offer.
@@ -66,6 +70,8 @@ pub struct MenuAsk {
     /// The command clicked on: its exit, its output, and command with output.
     pub block: Option<(Option<i32>, String, String)>,
     pub cwd: String,
+    /// A program is reading the mouse.
+    pub tracking: bool,
 }
 
 /// Where the terminal's own output goes: replies (cursor position, device
@@ -174,6 +180,8 @@ pub struct TermView {
     /// Of the last press: only a single click opens a link, so a double
     /// click still selects the word it is on.
     clicks: usize,
+    /// Where the left button went down, until it comes up.
+    press_at: Option<Point<Pixels>>,
     _reader: Task<()>,
 }
 
@@ -272,6 +280,7 @@ impl TermView {
             exists: Default::default(),
             hover_link: None,
             clicks: 0,
+            press_at: None,
             find_counted: std::time::Instant::now(),
             font: Font {
                 family: style.font_family,
@@ -327,6 +336,7 @@ impl TermView {
             let mut t = term.lock();
             let base = self.dropped + t.grid().history_size() as u64;
             let alternate = t.mode().contains(TermMode::ALT_SCREEN);
+            let mouse_before = t.mode().intersects(TermMode::MOUSE_MODE);
             let mut at = 0;
             for mark in self.marks.scan(bytes) {
                 advance(&mut self.parser, &mut t, &bytes[at..mark.end], &mut self.dropped);
@@ -344,6 +354,9 @@ impl TermView {
             }
             advance(&mut self.parser, &mut t, &bytes[at..], &mut self.dropped);
             self.blocks.forget_before(self.dropped);
+            if t.mode().intersects(TermMode::MOUSE_MODE) != mouse_before {
+                crate::trace(&format!("term: mouse reporting {}", if mouse_before { "off" } else { "on" }));
+            }
             if let Some(f) = self.find.as_mut() {
                 // Output moves the text up: the match being looked at keeps
                 // its text, not its place on the screen. Gone off the top,
@@ -450,7 +463,9 @@ impl TermView {
         };
         let action = keys::route(press, ctx);
         match action {
-            keys::Action::Copy => self.copy(cx),
+            keys::Action::Copy => {
+                self.copy(cx);
+            }
             keys::Action::Paste => self.paste(cx),
             keys::Action::Find => self.open_find(cx),
             keys::Action::ScrollUp | keys::Action::ScrollDown => {
@@ -459,7 +474,11 @@ impl TermView {
                 cx.notify();
             }
             keys::Action::PromptUp | keys::Action::PromptDown | keys::Action::FailureBack => {
-                self.jump(action);
+                // Said rather than swallowed: a key that does nothing looks
+                // like a key that is not bound.
+                if !self.jump(action) && action == keys::Action::FailureBack {
+                    cx.emit(TermEvent::Note(crate::hints::NO_FAILURES_NOTE.into()));
+                }
                 cx.notify();
             }
             keys::Action::Swallow => {}
@@ -587,7 +606,7 @@ impl TermView {
     /// the top of what is on screen, or the newest failed command above it
     /// (wrapping to the newest one of all). Measured from the view, not the
     /// cursor, so it walks the scrollback being looked at.
-    fn jump(&mut self, action: keys::Action) {
+    fn jump(&mut self, action: keys::Action) -> bool {
         let mut t = self.term.lock();
         let (history, offset) = (t.grid().history_size() as u64, t.grid().display_offset() as u64);
         let bottom = self.dropped + history; // the row at the top when not scrolled back
@@ -599,24 +618,27 @@ impl TermView {
         };
         let Some(row) = target.filter(|&r| r >= self.dropped) else {
             crate::trace("jump: nothing there");
-            return;
+            return false;
         };
         let want = bottom.saturating_sub(row).min(history);
         t.scroll_display(Scroll::Delta(want as i32 - offset as i32));
         crate::trace(&format!("jump: row {row}, offset {want}"));
+        true
     }
 
-    fn copy(&mut self, cx: &mut Context<Self>) {
+    fn copy(&mut self, cx: &mut Context<Self>) -> Option<String> {
         let text = {
             let mut t = self.term.lock();
             let s = t.selection_to_string();
             t.selection = None;
             s
         };
-        if let Some(text) = text.filter(|s| !s.is_empty()) {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let text = text.filter(|s| !s.is_empty());
+        if let Some(text) = &text {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
         }
         cx.notify();
+        text
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
@@ -697,6 +719,7 @@ impl TermView {
     fn on_mouse_down(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         w.focus(&self.focus, cx);
         cx.emit(TermEvent::Focused);
+        self.press_at = Some(e.position);
         let Some((point, side, col, row)) = self.point_at(e.position) else { return };
         if self.reporting(e.modifiers.shift) {
             self.report(0, col, row, true, cx);
@@ -749,6 +772,14 @@ impl TermView {
     }
 
     fn on_mouse_up(&mut self, e: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        // What the press was, for the Shift hint: a drag is 12 px of travel
+        // (the app's measure), and whether it selected anything.
+        if let Some(from) = self.press_at.take() {
+            let moved = f32::from((e.position.x - from.x).abs()) + f32::from((e.position.y - from.y).abs());
+            let selected = self.term.lock().selection.as_ref().is_some_and(|s| !s.is_empty());
+            let tracking = self.mode().intersects(TermMode::MOUSE_MODE);
+            cx.emit(TermEvent::Drag(crate::hints::Gesture { tracking, dragged: moved >= 12.0, shift: e.modifiers.shift, selected }));
+        }
         if self.reporting(e.modifiers.shift) {
             if let Some((_, _, col, row)) = self.point_at(e.position) {
                 self.report(0, col, row, false, cx);
@@ -803,7 +834,10 @@ impl TermView {
         let has_selection = self.term.lock().selection.as_ref().is_some_and(|s| !s.is_empty());
         if self.right_click_paste && !e.modifiers.shift {
             if has_selection {
-                self.copy(cx);
+                // Its highlight goes as it copies: say what was taken.
+                if let Some(text) = self.copy(cx) {
+                    cx.emit(TermEvent::Note(crate::hints::copied_note(&text)));
+                }
             } else {
                 self.paste(cx);
             }
@@ -818,7 +852,8 @@ impl TermView {
             (sel, line, row.max(0) as u64)
         };
         let block = self.block_texts(row);
-        cx.emit(TermEvent::Menu(MenuAsk { at: e.position, selection, line, block, cwd: self.cwd.clone() }));
+        let tracking = self.mode().intersects(TermMode::MOUSE_MODE);
+        cx.emit(TermEvent::Menu(MenuAsk { at: e.position, selection, line, block, cwd: self.cwd.clone(), tracking }));
     }
 
     /// The command whose rows include `row`: its exit, output alone, and
