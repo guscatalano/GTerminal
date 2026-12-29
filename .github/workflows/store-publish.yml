@@ -58,7 +58,7 @@ jobs:
         run: npx tsc --noEmit
 
       - name: Build daemon (debug, used by E2E suites)
-        run: cargo build --manifest-path src-tauri/Cargo.toml
+        run: cargo build --manifest-path src-tauri/Cargo.toml --workspace
 
       - name: Every suite that does not need a screen
         run: npm test

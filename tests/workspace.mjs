@@ -40,5 +40,17 @@ check("mutation testing runs the whole workspace's tests", /cargo test --manifes
 check("and mutates the daemon where it now is", !/src-tauri\/src\/mux\.rs/.test(mut) && /src-tauri\/core\/src\/mux\.rs/.test(mut),
   "mutate.ps1 still names src-tauri/src/mux.rs");
 
+// lifecycle.ps1 runs gterminal-report.exe from beside the app, and the
+// reporter is gterminal-core's binary: a build of the root package alone
+// leaves it out, and the suite fails on a missing file rather than on
+// anything it tests.
+for (const wf of ["ci.yml", "store-publish.yml", "dev-build.yml", "endurance.yml"]) {
+  const text = read(".github", "workflows", wf);
+  const builds = text.match(/run: cargo build --manifest-path src-tauri\/Cargo\.toml[^\n]*/g) ?? [];
+  check(`${wf} builds the whole workspace, reporter included`, builds.length > 0 && builds.every((b) => b.includes("--workspace")),
+    `cargo build without --workspace in ${wf}: ${builds.join(" | ") || "(none)"}`);
+}
+check("coverage builds the reporter too", /& cargo build --workspace/.test(cov) && !/& cargo build(?! --workspace)/.test(cov),
+  "coverage.ps1's instrumented build needs --workspace");
 if (failed) { console.log(`${failed} workspace check(s) failed`); process.exit(1); }
 console.log("all workspace checks passed");

@@ -48,7 +48,7 @@ jobs:
         run: node tests/run-node.mjs
 
       - name: Build daemon (debug, used by E2E suites)
-        run: cargo build --manifest-path src-tauri/Cargo.toml
+        run: cargo build --manifest-path src-tauri/Cargo.toml --workspace
 
       - name: Lifecycle E2E suite
         run: pwsh -NoProfile -File tests/lifecycle.ps1
