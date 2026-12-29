@@ -889,6 +889,31 @@ $gone = @((Request2 $port '{"cmd":"list"}').sessions | Where-Object { $_.id -eq 
 if ($gone.Count -eq 0) { Pass "killing twice ends the session for real" }
 else { Fail "grace" "session survived a hard kill" }
 
+# And when the window runs out, it goes when it says it will. Deadlines
+# were checked every 15s, so "Closing soon" sat at 0:00 for up to that
+# long - reported as closed tabs that never actually closed. A 3s window
+# (fractional minutes are allowed for exactly this) and 2s of slack.
+Set-Content "$env:LOCALAPPDATA\GTerminal\config.json" '{"grace_minutes": 0.05, "prediction": "off"}'
+# Something else alive, so the daemon has a reason to stay up after.
+$keeper = (Request2 $port '{"cmd":"create","cols":80,"rows":24}').id
+$g2 = (Request2 $port '{"cmd":"create","cols":80,"rows":24}').id
+$null = Request2 $port "{""cmd"":""kill"",""id"":$g2}"
+$deadline = (@((Request2 $port '{"cmd":"list"}').sessions | Where-Object { $_.id -eq $g2 }))[0].expires_ms
+$sw = [Diagnostics.Stopwatch]::StartNew(); $goneAt = $null
+while ($sw.ElapsedMilliseconds -lt 25000) {
+  Start-Sleep -Milliseconds 250
+  if (-not @((Request2 $port '{"cmd":"list"}').sessions | Where-Object { $_.id -eq $g2 }).Count) {
+    $goneAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); break
+  }
+}
+if ($null -eq $deadline) { Fail "grace expiry" "no expires_ms with grace_minutes 0.05" }
+elseif ($null -eq $goneAt) { Fail "grace expiry" "still listed 25s after a 3s grace window" }
+elseif ($goneAt - $deadline -le 2000) { Pass "an expired grace window ends within 2s of its deadline ($($goneAt - $deadline) ms)" }
+else { Fail "grace expiry" "ended $($goneAt - $deadline) ms after its deadline" }
+Set-Content "$env:LOCALAPPDATA\GTerminal\config.json" '{"grace_minutes": 5, "prediction": "off"}'
+$null = Request2 $port "{""cmd"":""kill"",""id"":$keeper}"
+$null = Request2 $port "{""cmd"":""kill"",""id"":$keeper}"
+
 # ── writing to a session that is gone ──
 # A window can hold a stale id across a kill; the daemon has to say no
 # rather than fall over, because it is holding everyone else's sessions.
@@ -1522,6 +1547,22 @@ if (-not $cmdSeen.Contains('\u001b]133;A')) {
 
 if ($cmdSeen.Contains('\u001b]133;A')) { Pass "cmd marks where its prompt begins" } else { Fail "cmd-marks" "no 133;A from cmd" }
 if ($cmdSeen.Contains('\u001b]133;B')) { Pass "and where typing starts" } else { Fail "cmd-marks" "no 133;B from cmd" }
+# The prompt ends in the B mark's terminator, ESC \ - the last character of
+# the argument. Passed as one argument with a space in it, it was quoted, and
+# Windows quoting doubles a backslash that sits before the closing quote; cmd
+# /K takes its command line as it is, so it printed the extra one, and every
+# cmd prompt read `C:\Users\you>\`. (Seen here as JSON: ESC is \u001b and a
+# backslash is \\.)
+#
+# Checked on the decoded stream, not the JSON lines: the stray backslash
+# can arrive as the first byte of the next data event, and a first version
+# that searched the raw lines passed against the broken build.
+$cmdText = -join @(($cmdSeen -split "`n") | ForEach-Object {
+  try { ($_ | ConvertFrom-Json -ErrorAction Stop).data } catch { }
+})
+if ($cmdText.Contains("`e]133;B`e\") -and -not $cmdText.Contains("`e]133;B`e\\")) {
+  Pass "and the prompt ends at its terminator, with no stray backslash after it"
+} else { Fail "cmd-prompt" "the B mark is not followed by just ESC \ - cmd printed a stray backslash after its prompt" }
 if ($cmdSeen.Contains('\u001b]9;9;')) { Pass "and still reports its folder" } else { Fail "cmd-marks" "cmd stopped reporting its cwd" }
 # D after the command: the second prompt carries it, and it has to be
 # bare - a made-up code would be a lie the scrollbar then tells.

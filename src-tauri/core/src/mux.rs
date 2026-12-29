@@ -820,14 +820,16 @@ pub fn write_config(value: &serde_json::Value) -> Result<(), String> {
 }
 
 fn grace_ms() -> Option<u64> {
+    // Fractions are allowed - 0.05 is three seconds - which is what lets a
+    // test watch a grace window run out without waiting minutes for it.
     let minutes = read_config()
         .get("grace_minutes")
-        .and_then(|g| g.as_u64())
-        .unwrap_or(5);
-    if minutes == 0 {
+        .and_then(|g| g.as_f64())
+        .unwrap_or(5.0);
+    if minutes <= 0.0 || !minutes.is_finite() {
         None
     } else {
-        Some(minutes * 60_000)
+        Some((minutes * 60_000.0).round() as u64)
     }
 }
 
@@ -2442,9 +2444,17 @@ fn spawn_child_monitor(sessions: Sessions) {
 
 /// Enforce the "oops" grace windows: hard-kill soft-killed sessions and
 /// delete trashed checkpoints once their time is up.
+///
+/// Deadlines are checked every second. They were checked every 15, and a
+/// closed tab sat in "Closing soon" at 0:00 for up to that long after its
+/// countdown said it was gone - reported as "it doesn't actually close".
+/// The check is a lock and a walk over a handful of sessions; the
+/// transcript sweep, which touches the disk, keeps the slower beat.
 fn spawn_purge_thread(sessions: Sessions) {
+    let mut tick: u64 = 0;
     std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(15));
+        std::thread::sleep(Duration::from_secs(1));
+        tick += 1;
         let now = now_ms();
         let mut purged: Vec<u32> = Vec::new();
         {
@@ -2473,7 +2483,9 @@ fn spawn_purge_thread(sessions: Sessions) {
                 purged.push(id);
             }
         }
-        purge_history(&sessions, now);
+        if tick % 15 == 0 {
+            purge_history(&sessions, now);
+        }
         if !purged.is_empty() {
             for id in &purged {
                 delete_persist(*id);
@@ -3106,7 +3118,7 @@ fn shell_init_for(prediction: &str, history: bool, dir: &str) -> String {
 // bash -c by value, where only [A-Za-z0-9+/=] appear so no quoting or
 // path translation can bite. Also the album-art encoder for nowplaying,
 // which needs the same bytes-to-ASCII with no new dependency.
-pub(crate) fn b64(data: &[u8]) -> String {
+pub fn b64(data: &[u8]) -> String {
     const T: &[u8; 64] =
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
@@ -3318,7 +3330,14 @@ fn start_session(
         // The D is emitted at the start of every prompt, which puts one
         // above the first command; feed() ignores a D with no open block,
         // so the phantom costs nothing.
-        cmd.args(["/K", "prompt $E]133;D$E\\$E]133;A$E\\$E]9;9;$P$E\\$P$G$E]133;B$E\\"]);
+        //
+        // `prompt` and its value are separate arguments on purpose. As one
+        // ("prompt $E]...") the space got it quoted, and Windows quoting
+        // doubles a backslash before the closing quote - this one ends in
+        // ESC \ - while cmd /K reads its command line as written. So cmd
+        // printed the second backslash after every prompt: `C:\Users\you>\`.
+        // The value has no spaces, so it goes unquoted and arrives intact.
+        cmd.args(["/K", "prompt", "$E]133;D$E\\$E]133;A$E\\$E]9;9;$P$E\\$P$G$E]133;B$E\\"]);
         cmd.cwd(&cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env_remove("NO_COLOR");

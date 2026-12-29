@@ -68,6 +68,11 @@ jobs:
   # are the only thing that would have caught it.
   visual:
     uses: ./.github/workflows/visual.yml
+    # Releases run every scene. A caller can leave scenes out with
+    #   with:
+    #     skip: name,name
+    # (rendererdeath was, while the runner kept shutting down at it; the
+    # cause was the harness, see Release-Pointer in tests/visual.ps1).
 
   package:
     needs: [tests, visual]

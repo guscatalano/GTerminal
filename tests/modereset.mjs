@@ -24,7 +24,7 @@ import { dirname, join } from "path";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ts = readFileSync(join(here, "..", "src", "main.ts"), "utf8");
-const rs = readFileSync(join(here, "..", "src-tauri", "src", "mux.rs"), "utf8");
+const rs = readFileSync(join(here, "..", "src-tauri", "core", "src", "mux.rs"), "utf8");
 
 let failed = 0;
 function check(name, ok, detail = "") {

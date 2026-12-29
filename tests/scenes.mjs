@@ -56,6 +56,81 @@ for (const name of listed) {
   );
 }
 
+// A scene left out of releases is left out on purpose, by name, and only
+// there. The release pipeline skips rendererdeath (see store-publish.yml),
+// which only works if every link holds: the pipeline names it, the shared
+// workflow forwards it to visual.ps1, and visual.ps1 drops it from the
+// full run. A skip that silently stopped applying would block releases
+// again; one that spread to the nightly would stop the scene being watched.
+{
+  const wf = (name) => readFileSync(join(here, "..", ".github", "workflows", name), "utf8");
+  const publish = wf("store-publish.yml");
+  const visualYml = wf("visual.yml");
+  const skips = [...publish.matchAll(/^\s*skip:\s*(\S+)\s*$/gm)].map((m) => m[1]);
+  check(
+    "the release pipeline skips only scenes that exist",
+    skips.every((s) => s.split(",").every((n) => listed.has(n.trim()))),
+    `store-publish.yml skips ${JSON.stringify(skips)}; known scenes: ${listed.size}`
+  );
+  check(
+    "the shared visual workflow forwards the skip to visual.ps1",
+    /\$skip = '\$\{\{ inputs\.skip \}\}'/.test(visualYml) && /\$a \+= @\('-Skip', \$skip\)/.test(visualYml),
+    "visual.yml must pass inputs.skip on as -Skip"
+  );
+  check(
+    "and visual.ps1 drops skipped scenes from a full run",
+    /foreach \(\$s in @\(\$scenes \| Where-Object \{ \$skipped -notcontains \$_ \}\)\)/.test(src),
+    "the full-run loop must filter out -Skip"
+  );
+  check(
+    "the nightly run skips nothing",
+    !/skip:/.test(visualYml.split(/^jobs:/m)[1] ?? ""),
+    "visual.yml's own job must not set a skip"
+  );
+}
+// Between scenes the window under the cursor and the one with focus are not
+// ours - on the CI runner they are the Windows Terminal window the runner
+// lives in, and a middle-button-up on its tab strip closes the runner's own
+// tab. Release-Pointer sent every button-up "regardless", and that is what
+// shut runners down at the start of the scene after opensearch (which
+// leaves the cursor on a title bar). The release helpers may only release
+// what is actually held.
+{
+  const body = (name) => {
+    const m = src.match(new RegExp(`function ${name} \\{([\\s\\S]*?)\\n\\}`));
+    return m ? m[1] : "";
+  };
+  const pointer = body("Release-Pointer");
+  const keys = body("Release-Modifiers");
+  check(
+    "Release-Pointer releases only buttons that are down",
+    /foreach \(\$vk in \$down\)/.test(pointer) &&
+      !/^\s*\$U::mouse_event\(0x00(04|10|40),/m.test(pointer),
+    "a bare mouse_event up in Release-Pointer clicks whatever is under the cursor"
+  );
+  check(
+    "Release-Modifiers releases only keys that are down",
+    /GetAsyncKeyState\(\$vk\)/.test(keys) && /if \(\(\$U::GetAsyncKeyState/.test(keys),
+    "a key-up for a key that is not held goes to whatever has focus"
+  );
+}
+// A crash fails the scene it happened in, and only that one: visual.ps1
+// reads the Application log for gterminal crashes since it started, and
+// the workflow turns crash dialogs off so a dialog left on the desktop
+// cannot swallow every later scene's clicks (26 Dec, restore-again).
+{
+  const visualYml = readFileSync(join(here, "..", ".github", "workflows", "visual.yml"), "utf8");
+  check(
+    "visual.ps1 fails a run that crashed a gterminal process",
+    /LogName = 'Application'; Id = 1000; StartTime = \$script:runStart/.test(src) && /\$_\.Message -match 'gterminal'/.test(src),
+    "the crash check is missing from visual.ps1"
+  );
+  check(
+    "and CI turns crash dialogs off before the scenes",
+    /DontShowUI -Value 1/.test(visualYml) && visualYml.indexOf("DontShowUI") < visualYml.indexOf("- name: Visual scenes"),
+    "visual.yml must set DontShowUI before the Visual scenes step"
+  );
+}
 if (failed) {
   console.log(`${failed} scene test(s) failed`);
   process.exit(1);

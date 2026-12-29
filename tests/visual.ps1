@@ -23,9 +23,16 @@ param(
   # going to type into their work; this only says you know that.
   [switch]$Force,
   [string]$Only = "",
-  [string]$Exe = ""
+  [string]$Exe = "",
+  # Scenes left out of a full run, comma-separated. For the release pipeline,
+  # where a scene whose failure is the runner's, not the app's, would
+  # otherwise hold every release; the nightly run still runs them all.
+  [string]$Skip = ""
 )
 $ErrorActionPreference = "Stop"
+# When this run started, for the crash check at the end: a crash record
+# older than this belongs to someone else.
+$script:runStart = Get-Date
 $repo = Split-Path $PSScriptRoot -Parent
 # -Exe runs a binary built somewhere else. Needed when a copy of the app
 # is already running from target\debug: Windows locks the file, so cargo
@@ -129,8 +136,12 @@ if (-not $Yes) {
 # five theories, and scenes are independent by nature anyway.
 $scenes = @("pwsh", "paste", "cmd", "switch", "restore", "restore-none", "restore-zero", "restore-again", "copy", "hover", "clipboard", "cliphist", "tui", "multiwindow", "twowindows", "preview", "movetab", "lastfocused", "vim", "copilot", "copilot-mcp", "ctrlc", "altscreen", "tui-bg", "tui-dom", "tui-fast", "reboot", "decrqm", "closeall", "newwindow", "replayquery", "ghost", "pasteonce", "pastecontent", "selectionlives", "selectright", "selectmax", "pasteboth", "tabkeys", "maxtop", "tray", "tuicopy", "notify", "copyselect", "opensearch", "rendererdeath", "webglring")
 if (-not $Only) {
+  $skipped = @($Skip -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+  $unknown = @($skipped | Where-Object { $scenes -notcontains $_ })
+  if ($unknown.Count) { throw "-Skip names no such scene: $($unknown -join ', ')" }
+  if ($skipped.Count) { Write-Host "skipping: $($skipped -join ', ')" -ForegroundColor Yellow }
   $badScenes = @()
-  foreach ($s in $scenes) {
+  foreach ($s in @($scenes | Where-Object { $skipped -notcontains $_ })) {
     Write-Host ""
     Write-Host "── scene: $s ──" -ForegroundColor Cyan
     # -Force on the child: the idle check already ran here, and by now the
@@ -242,17 +253,27 @@ function Release-Pointer {
   if ($down.Count) {
     Write-Host ("  note: mouse button(s) {0} were still down at scene start" -f (($down | ForEach-Object { "0x{0:x2}" -f $_ }) -join " ")) -ForegroundColor DarkYellow
   }
-  # Sent regardless: asking is cheap and the answer is not always honest
-  # across desktops.
-  $U::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)   # LEFTUP
-  $U::mouse_event(0x0010, 0, 0, 0, [UIntPtr]::Zero)   # RIGHTUP
-  $U::mouse_event(0x0040, 0, 0, 0, [UIntPtr]::Zero)   # MIDDLEUP
+  # Only the buttons that are actually down. A button-up is a click to
+  # whatever is under the cursor, and between scenes that is not our
+  # window: on the CI runner it is the Windows Terminal window the runner
+  # itself lives in. opensearch leaves the cursor on its title bar, over
+  # that window's tab strip, where a middle-button-up closes the tab - the
+  # runner's tab. The runner then got a console Close and shut down: "The
+  # runner has received a shutdown signal", at the start of the scene
+  # after opensearch, in about half the runs since 16 Dec. These used to be
+  # sent regardless; that was the bug.
+  $ups = @{ 0x01 = 0x0004; 0x02 = 0x0010; 0x04 = 0x0040 }   # LEFTUP, RIGHTUP, MIDDLEUP
+  foreach ($vk in $down) { $U::mouse_event($ups[$vk], 0, 0, 0, [UIntPtr]::Zero) }
   Start-Sleep -Milliseconds 120
 }
 
 function Release-Modifiers {
+  # Only keys that are down, for the reason in Release-Pointer: a key-up
+  # goes to whatever has focus, which between scenes is not our window.
   foreach ($vk in 0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5) {
-    $U::keybd_event([byte]$vk, 0, 2, [UIntPtr]::Zero)
+    if (($U::GetAsyncKeyState($vk) -band 0x8000) -ne 0) {
+      $U::keybd_event([byte]$vk, 0, 2, [UIntPtr]::Zero)
+    }
   }
   Start-Sleep -Milliseconds 200
 }
@@ -4414,6 +4435,25 @@ if (-not $Only -or $Only -eq "tray") {
   Stop-App $ctx
 }
 
+# ── crashes ──
+# A gterminal process that crashed during this run is a bug, whatever the
+# scene's own checks said - and on 26 Dec it was worse than one: the
+# daemon crashed in restore-again, Windows left its crash dialog on top
+# of everything, and every later scene clicked that dialog instead of the
+# window and failed, until the job ran out of time. Nothing said a crash
+# had happened; the dialog's title only turned up in a hit-test note.
+# Windows records every crash (Application log, event 1000) with the
+# exception code and faulting module, so read it and say so.
+$crashes = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000; StartTime = $script:runStart } -ErrorAction SilentlyContinue |
+  Where-Object { $_.Message -match 'gterminal' })
+foreach ($e in $crashes) {
+  $m = $e.Message
+  $app = if ($m -match 'Faulting application name: ([^,]+)') { $Matches[1] } else { '?' }
+  $code = if ($m -match 'Exception code: (0x[0-9a-fA-F]+)') { $Matches[1] } else { '?' }
+  $mod = if ($m -match 'Faulting module name: ([^,]+)') { $Matches[1] } else { '?' }
+  $off = if ($m -match 'Fault offset: (0x[0-9a-fA-F]+)') { $Matches[1] } else { '?' }
+  Fail $(if ($Only) { $Only } else { "crash" }) ("{0} crashed at {1}: exception {2} in {3} at offset {4}" -f $app, $e.TimeCreated.ToString('HH:mm:ss'), $code, $mod, $off)
+}
 # ── cleanup ──
 if ($savedClipboard) { Set-Clipboard -Value $savedClipboard }
 Remove-Item $pidFile -Force -ErrorAction SilentlyContinue

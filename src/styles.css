@@ -1376,8 +1376,12 @@ input.set-control {
 /* Jumped-to sections clear the sticky search bar rather than hiding
    under it, and say so briefly - landing silently on a long page looks
    like nothing happened. */
+/* The same clearance as .settings-group-title: the sticky header is the
+   search bar and the group tabs under it. 58px cleared the search bar
+   alone, from before the tabs, so a jump to Updates landed with its
+   heading hidden under them. */
 .settings-section-title {
-  scroll-margin-top: 58px;
+  scroll-margin-top: 104px;
 }
 
 .settings-section-title.settings-section-found {
