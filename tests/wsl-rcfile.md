@@ -34,7 +34,7 @@ RESULT-BASH_ENV
 `bash --rcfile <file> -i` reads `<file>` instead of `~/.bashrc`. So the
 file sources the user's own `~/.bashrc` first — untouched — then appends
 the marks. This is the same "wrap, do not replace" the PowerShell hook
-does. The rcfile GTerminal writes (`wsl_rc()` in `src-tauri/src/mux.rs`):
+does. The rcfile GTerminal writes (`wsl_rc()` in `src-tauri/core/src/mux.rs`):
 
 ```bash
 [ -f ~/.bashrc ] && source ~/.bashrc

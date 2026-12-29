@@ -54,7 +54,7 @@ $mutations = @(
   @{
     Name = "replay-answers-questions"
     What = "replay a scrollback with its questions left in"
-    File = "src-tauri/src/mux.rs"
+    File = "src-tauri/core/src/mux.rs"
     # The stripping moved into replay_for when the reattach path was
     # factored into build_attach_replay; this bypasses it there. `text` is
     # a Cow<str>, so .to_string() leaves the questions in while keeping the
@@ -67,7 +67,7 @@ $mutations = @(
   @{
     Name = "record-the-alternate-screen"
     What = "keep full-screen drawing in the scrollback"
-    File = "src-tauri/src/mux.rs"
+    File = "src-tauri/core/src/mux.rs"
     Find = 'let keep = s.ring_filter.keep(&buf[..n]);'
     With = 'let keep = buf[..n].to_vec();'
     Check = "lifecycle"
@@ -75,7 +75,7 @@ $mutations = @(
   @{
     Name = "replay-keeps-mouse-mode"
     What = "hand over a replay without putting the modes back"
-    File = "src-tauri/src/mux.rs"
+    File = "src-tauri/core/src/mux.rs"
     Find = 'replay.push_str(MODE_RESET_INLINE);'
     # Slices the reset down to nothing rather than deleting the line: the
     # constant and the variable both stay used, so the build still
@@ -137,7 +137,7 @@ $mutations = @(
   @{
     Name = "dev-channel-shares-the-real-state-dir"
     What = "put a test build's daemon in the folder holding real sessions"
-    File = "src-tauri/src/mux.rs"
+    File = "src-tauri/core/src/mux.rs"
     Find = '        format!("GTerminal-{channel}")'
     With = '        "GTerminal".to_string()'
     Check = "rust"
@@ -195,7 +195,7 @@ $mutations = @(
   @{
     Name = "utf8-decodes-the-incomplete-tail"
     What = "decode a character split across two PTY reads - the mojibake bug"
-    File = "src-tauri/src/mux.rs"
+    File = "src-tauri/core/src/mux.rs"
     Find = '            let valid = e.valid_up_to();'
     With = '            let valid = carry.len();'
     Check = "rust"
@@ -203,7 +203,7 @@ $mutations = @(
   @{
     Name = "utf8-junk-stalls-the-stream"
     What = "hold every byte after a stray one hostage for ever"
-    File = "src-tauri/src/mux.rs"
+    File = "src-tauri/core/src/mux.rs"
     Find = '            } else if carry.len() >= 8 {'
     With = '            } else if false {'
     Check = "rust"
@@ -211,7 +211,7 @@ $mutations = @(
   @{
     Name = "utf8-drops-the-held-back-half"
     What = "throw away the first half of a split character instead of keeping it"
-    File = "src-tauri/src/mux.rs"
+    File = "src-tauri/core/src/mux.rs"
     Find = '                carry.drain(..valid);'
     With = '                carry.clear();'
     Check = "rust"
@@ -228,7 +228,7 @@ $mutations = @(
   @{
     Name = "channel-shell-log-points-at-the-release-folder"
     What = "inject the release folder's command log into a channel build's shell"
-    File = "src-tauri/src/mux.rs"
+    File = "src-tauri/core/src/mux.rs"
     Find = '    let mut ps_init = with_state_dir_in(base, dir);'
     With = '    let mut ps_init = base.to_string();'
     Check = "rust"
@@ -236,7 +236,7 @@ $mutations = @(
   @{
     Name = "channel-predictor-points-at-the-release-folder"
     What = "dot-source the release build's predictor from a channel build"
-    File = "src-tauri/src/mux.rs"
+    File = "src-tauri/core/src/mux.rs"
     Find = '            ps_init.push_str(&with_state_dir_in2(dir, '
     With = '            ps_init.push_str(&String::from('
     Check = "rust"
@@ -254,7 +254,7 @@ $mutations = @(
   @{
     Name = "retiring-daemon-leaves-at-once"
     What = "exit the moment retirement is asked for, taking the live shells"
-    File = "src-tauri/src/mux.rs"
+    File = "src-tauri/core/src/mux.rs"
     Find = '    let done = if state.retiring {' + "`n" + '        state.live.is_empty()'
     With = '    let done = if state.retiring {' + "`n" + '        true'
     Check = "lifecycle"
@@ -262,7 +262,7 @@ $mutations = @(
   @{
     Name = "shutdown-acknowledges-but-stays"
     What = "answer a shutdown request and then keep running"
-    File = "src-tauri/src/mux.rs"
+    File = "src-tauri/core/src/mux.rs"
     Find = '                    std::thread::sleep(Duration::from_millis(200));' + "`n" + '                    std::process::exit(0);'
     With = '                    std::thread::sleep(Duration::from_millis(200));'
     Check = "lifecycle"
@@ -409,7 +409,7 @@ function Invoke-Check {
         return @{ Failed = ($LASTEXITCODE -ne 0); Output = $out }
       }
       '^rust$' {
-        & cargo test --manifest-path src-tauri/Cargo.toml --lib 2>&1 | Out-String -OutVariable out | Out-Null
+        & cargo test --manifest-path src-tauri/Cargo.toml --workspace --lib 2>&1 | Out-String -OutVariable out | Out-Null
         return @{ Failed = ($LASTEXITCODE -ne 0); Output = $out }
       }
       '^bundle$' {

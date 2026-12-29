@@ -1464,6 +1464,7 @@ name = "gterminal"
 version = "0.2.0"
 dependencies = [
  "chrono",
+ "gterminal-core",
  "portable-pty",
  "rcgen",
  "rustls",
@@ -1481,6 +1482,16 @@ dependencies = [
  "ureq",
  "webview2-com",
  "windows",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "gterminal-core"
+version = "0.1.0"
+dependencies = [
+ "portable-pty",
+ "serde",
+ "serde_json",
  "windows-sys 0.61.2",
 ]
 
