@@ -32,6 +32,7 @@ mod links;
 mod notify;
 mod restore;
 mod shortcuts;
+mod sidebar;
 mod summon;
 mod tabs;
 mod term;
@@ -318,6 +319,10 @@ struct Workspace {
     renaming: Option<(u32, String)>,
     /// Start-up's "Restore N terminals?", while it waits for an answer.
     prompt: Option<Prompt>,
+    /// Ctrl+Shift+B: the session sidebar is showing.
+    sidebar_on: bool,
+    /// The daemon's last list, for the sidebar.
+    sessions: Vec<Value>,
     /// The window's own focus, for when no terminal can have it - the
     /// prompt, before any tab exists - or keys would go nowhere.
     focus: gpui::FocusHandle,
@@ -630,6 +635,11 @@ impl Workspace {
     /// The daemon's list, applied: what each pane runs, and so its name.
     fn apply_list(&mut self, list: &Value, cx: &mut Context<Self>) {
         let config = mux::read_config();
+        let now: Vec<Value> = list["sessions"].as_array().cloned().unwrap_or_default();
+        if self.sidebar_on && now != self.sessions {
+            cx.notify();
+        }
+        self.sessions = now;
         for v in list["sessions"].as_array().into_iter().flatten() {
             let Some(id) = v["id"].as_u64().map(|i| i as u32) else { continue };
             let Some(p) = self.panes.get_mut(&id) else { continue };
@@ -1277,6 +1287,13 @@ impl Workspace {
                 self.open_restore_menu(cx);
                 true
             }
+            "b" if ctrl && shift && !alt && !e.is_held => {
+                self.sidebar_on = !self.sidebar_on;
+                restore::set_flag(&restore::order_path(&state_dir()), "sidebar", self.sidebar_on);
+                trace(&format!("sidebar: {}", if self.sidebar_on { "on" } else { "off" }));
+                cx.notify();
+                true
+            }
             "a" if ctrl && shift && !alt && split_tab => {
                 self.arranging = true;
                 self.numbers = false;
@@ -1445,6 +1462,81 @@ impl Workspace {
                             .child(button("prompt-go", format!("Restore {picked}").into()).on_click(cx.listener(|ws, _e, _w, cx| ws.finish_prompt(true, cx)))),
                     ),
             )
+            .into_any_element()
+    }
+
+    /// What a session is called in the sidebar: its pane's name here, its
+    /// kept title, or what the daemon says it is.
+    fn session_name(&self, id: u32, v: &Value) -> String {
+        if let Some(n) = self.names.get(&id) {
+            return n.clone();
+        }
+        if let Some(p) = self.panes.get(&id) {
+            return p.title.to_string();
+        }
+        if let Some(t) = self.titles.get(&id) {
+            return t.clone();
+        }
+        if v.is_null() { format!("session {id}") } else { restore::session_label(v) }
+    }
+
+    /// A sidebar row clicked: its tab, its pill, or a tab for it.
+    fn sidebar_pick(&mut self, id: u32, state: sidebar::State, cx: &mut Context<Self>) {
+        trace(&format!("sidebar: picked {id} {state:?}"));
+        match state {
+            sidebar::State::Open => {
+                if let Some(i) = self.tab_of(id) {
+                    self.activate(i, cx);
+                }
+            }
+            _ => self.restore_pick(id, cx),
+        }
+    }
+
+    fn sidebar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let fg = self.theme.fg;
+        let open: Vec<u32> = self.tabs.iter().flat_map(|t| layout::leaves(&t.layout)).collect();
+        let parked: Vec<u32> = self.parked.iter().flat_map(|p| layout::leaves(&p.tree)).collect();
+        let active: Vec<u32> = self.tabs.get(self.active).map(|t| layout::leaves(&t.layout)).unwrap_or_default();
+        let sections = sidebar::sections(&self.sessions, &open, &parked, &|id, v| self.session_name(id, v), now_ms());
+        let mut n: usize = 0;
+        div()
+            .id("sidebar")
+            .role(Role::List)
+            .aria_label("Sessions")
+            .w(px(230.0))
+            .flex_shrink_0()
+            .h_full()
+            .overflow_y_scroll()
+            .py(px(6.0))
+            .bg(alpha(self.theme.bg, self.theme.chrome))
+            .border_r_1()
+            .border_color(alpha(fg, 0.12))
+            .text_size(px(12.0))
+            .text_color(alpha(fg, 0.9))
+            .children(sections.into_iter().map(|s| {
+                div()
+                    .children(s.header.map(|h| div().px(px(10.0)).pt(px(10.0)).pb(px(4.0)).text_color(alpha(fg, 0.5)).child(h)))
+                    .children(s.rows.into_iter().map(|r| {
+                        n += 1;
+                        let (id, state) = (r.id, r.state);
+                        let lit = active.contains(&id);
+                        div()
+                            .id(("side-row", n))
+                            .role(Role::ListItem)
+                            .aria_label(SharedString::from(format!("{} — {}", r.label, r.why)))
+                            .flex()
+                            .flex_row()
+                            .gap(px(6.0))
+                            .px(px(10.0))
+                            .py(px(3.0))
+                            .when(lit, |d| d.bg(alpha(fg, 0.1)))
+                            .cursor_pointer()
+                            .child(div().text_color(alpha(fg, 0.6)).child(r.dot))
+                            .child(div().flex_1().overflow_hidden().child(r.label))
+                            .on_click(cx.listener(move |ws, _e, _w, cx| ws.sidebar_pick(id, state, cx)))
+                    }))
+            }))
             .into_any_element()
     }
 
@@ -1798,7 +1890,8 @@ impl Render for Workspace {
                     }))
             }));
         let content = self.tabs.get(self.active).map(|t| (t.id, t.focused, t.layout.clone()));
-        let body = div().flex_1().min_h_0().children(content.map(|(id, focused, tree)| {
+        let side = (self.sidebar_on && !self.zen).then(|| self.sidebar(cx));
+        let body = div().flex_1().min_h_0().min_w_0().children(content.map(|(id, focused, tree)| {
             let many = layout::leaves(&tree).len() > 1;
             self.pane_tree(id, focused, many, &tree, Vec::new(), cx)
         }));
@@ -1869,7 +1962,7 @@ impl Render for Workspace {
             }))
             .when(!self.zen, |r| r.child(strip))
             .children(arrange)
-            .child(body)
+            .child(div().flex_1().min_h_0().flex().flex_row().children(side).child(body))
             .children(overlay)
     }
 }
@@ -1926,6 +2019,8 @@ fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut 
                 renaming: None,
                 prompt: ask.map(|rows| Prompt { ticked: vec![true; rows.len()], rows, sel: 0, close_rest: true, never: false }),
                 focus: cx.focus_handle(),
+                sidebar_on: restore::load_flag(&restore::order_path(&state_dir()), "sidebar"),
+                sessions: Vec::new(),
             };
             trace(&format!("window number {number}"));
             // Parked sessions the daemon still has come back as pills.

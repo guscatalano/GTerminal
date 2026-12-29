@@ -1036,6 +1036,54 @@ $(Text $s)" }
   elseif ($unknown -notmatch 'theme one-dark \(One Dark\)') { Fail "themes: an unknown theme came up as '$unknown'" }
   else { Pass "themes: the app's definitions, its see-through defaults and the user's override, custom themes on a base, and One Dark for a name it does not have" }
 
+  # 31. The session sidebar. With a detached session and one closed (in its
+  # grace window) in the daemon, Ctrl+Shift+B lists each in its section; a
+  # click on the detached one opens it; the sidebar is still there after a
+  # restart; Ctrl+Shift+B puts it away.
+  $loose = (Send-Daemon '{"cmd":"create","cols":80,"rows":24,"shell":"cmd"}').id
+  Set-Content (Join-Path $state "config.json") '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":5}'
+  $doomed = (Send-Daemon '{"cmd":"create","cols":80,"rows":24,"shell":"cmd"}').id
+  $null = Send-Daemon ('{"cmd":"kill","id":' + $doomed + '}')
+  Set-Content (Join-Path $state "config.json") '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0}'
+  $items = { param($h) @($A::FromHandle($h).FindAll([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ControlTypeProperty), ([System.Windows.Automation.ControlType]::ListItem))) | Where-Object { $_.Current.Name -match ' — ' }) }
+  $sideList = { param($h) $A::FromHandle($h).FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition($A::NameProperty, 'Sessions'))) }
+  $mark = (Get-Content $trace).Count
+  Press 0x42 @(0x11, 0x10)    # Ctrl+Shift+B
+  $on = & $waitSince 'sidebar: on'
+  $deadline = (Get-Date).AddSeconds(6)
+  do { Start-Sleep -Milliseconds 300; $rows = & $items $script:hwnd } until ((@($rows | Where-Object { $_.Current.Name -match 'You closed this' }).Count -ge 1 -and @($rows | Where-Object { $_.Current.Name -match 'Detached and still running' }).Count -ge 1) -or (Get-Date) -gt $deadline)
+  $closingRow = @($rows | Where-Object { $_.Current.Name -match 'You closed this' }).Count
+  $detachedRows = @($rows | Where-Object { $_.Current.Name -match 'Detached and still running' })
+  $picked = ''
+  if ($detachedRows.Count) {
+    $r = $detachedRows[-1].Current.BoundingRectangle
+    $o = New-Object Chk.W+POINT; [void][Chk.W]::ClientToScreen($script:hwnd, [ref]$o)
+    $at = LParam ([int]($r.X + $r.Width / 2 - $o.X)) ([int]($r.Y + $r.Height / 2 - $o.Y))
+    [void][Chk.W]::PostMessage($script:hwnd, 0x201, [IntPtr]1, $at); Start-Sleep -Milliseconds 50
+    [void][Chk.W]::PostMessage($script:hwnd, 0x202, [IntPtr]0, $at)
+    $picked = & $waitSince 'sidebar: picked \d+ Detached'
+  }
+  $pickedId = if ($picked -match 'picked (\d+) ') { [int]$Matches[1] } else { -1 }
+  Start-Sleep -Milliseconds 600
+  $nowOpen = & $sessionOf $pickedId
+  & $restart
+  $null = & $waitSince 'window open, tabs' 10000
+  $deadline = (Get-Date).AddSeconds(3)
+  do { Start-Sleep -Milliseconds 200; $kept = [bool](& $sideList $script:hwnd) } until ($kept -or (Get-Date) -gt $deadline)
+  $flag = [string]((Get-Content (Join-Path $state 'gpui-ui.json') -Raw | ConvertFrom-Json).sidebar)
+  $mark = (Get-Content $trace).Count
+  Press 0x42 @(0x11, 0x10)
+  $offed = & $waitSince 'sidebar: off'
+  Start-Sleep -Milliseconds 500
+  $gone = -not (& $sideList $script:hwnd)
+  if (-not $on) { Fail "sidebar: Ctrl+Shift+B did not open it" }
+  elseif ($closingRow -lt 1) { Fail "sidebar: the closed session $doomed is not under Closing soon: $(@($rows | ForEach-Object { $_.Current.Name }) -join ' | ')" }
+  elseif ($detachedRows.Count -lt 1) { Fail "sidebar: no detached session listed (made $loose)" }
+  elseif ($pickedId -lt 0 -or -not $nowOpen.attached) { Fail "sidebar: clicking a detached row did not open it ('$picked')" }
+  elseif (-not $kept) { Fail "sidebar: it was not there after a restart (saved sidebar: '$flag')" }
+  elseif (-not $offed -or -not $gone) { Fail "sidebar: Ctrl+Shift+B did not put it away ('$offed', gone $gone)" }
+  else { Pass "sidebar: sessions in their sections, a click opens a detached one, it stays across a restart, and Ctrl+Shift+B puts it away" }
+
   # 27. The summon hotkey and the tray. A window with a hotkey set (one
   # nobody uses) registers it and puts up a tray icon that names it.
   # Closing the last window hides it to the tray, keeping its sessions; the

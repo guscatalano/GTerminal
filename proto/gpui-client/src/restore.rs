@@ -142,6 +142,18 @@ fn load_strings(path: &Path, key: &str) -> HashMap<u32, String> {
     read_state(path)[key].as_object().map(|o| o.iter().filter_map(|(k, v)| Some((k.parse().ok()?, v.as_str()?.to_string()))).collect()).unwrap_or_default()
 }
 
+/// A switch kept in the state file (the sidebar, as the app's
+/// gterm-sidebar).
+pub fn load_flag(path: &Path, key: &str) -> bool {
+    read_state(path)[key].as_bool().unwrap_or(false)
+}
+
+pub fn set_flag(path: &Path, key: &str, on: bool) {
+    let mut v = read_state(path);
+    v[key] = json!(on);
+    write_state(path, &v);
+}
+
 /// Names the user gave tabs (Rename tab), by the tab's session, as the
 /// app's gterm-names. They win over any automatic title.
 pub fn load_names(path: &Path) -> HashMap<u32, String> {

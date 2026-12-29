@@ -71,12 +71,13 @@ pub const BOUND: &[&str] = &[
     "Ctrl+Shift+/",
     "Ctrl+Shift+H",
     "Ctrl+Shift+Z",
+    "Ctrl+Shift+B",
 ];
 
 /// Rows the prototype does not bind yet, and why.
 pub const PENDING: &[(&str, &str)] = &[
 
-    ("Ctrl+Shift+B", "the sidebar is Phase 2"),
+
     ("Ctrl+Shift+S", "the status bar is Phase 2"),
 ];
 
