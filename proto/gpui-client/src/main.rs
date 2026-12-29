@@ -36,6 +36,7 @@ mod summon;
 mod tabs;
 mod term;
 mod theme;
+mod themes;
 mod titles;
 mod vendor;
 
@@ -203,7 +204,7 @@ fn term_style(theme: &Theme) -> term::Style {
         line_height: theme.line_height,
         palette: theme.palette.clone(),
         cursor: theme.cursor,
-        transparent: theme.art.is_some(),
+        cell_veil: theme.cell_veil,
         // The app's setting, read where the app keeps it.
         ctrl_v_paste: mux::read_config()["ctrl_v_paste"].as_bool().unwrap_or(true),
         ctrl_f_find: mux::read_config()["ctrl_f_find"].as_bool().unwrap_or(true),
@@ -1721,7 +1722,7 @@ impl Render for Workspace {
         // at 80%, so its small text stays legible over any picture. The
         // active tab is see-through like the terminal it belongs to.
         let (strip_bg, tab_bg, active_bg) = if art {
-            (alpha(theme.bg, 0.8), alpha(theme.bg, 0.0), alpha(theme.bg, 0.0))
+            (alpha(theme.bg, theme.chrome), alpha(theme.bg, 0.0), alpha(theme.bg, 0.0))
         } else {
             (rgb(0x1b1b1b).into(), rgb(0x1b1b1b).into(), alpha(theme.bg, 1.0))
         };
@@ -1901,7 +1902,7 @@ fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut 
         });
         cx.new(|cx| {
             let theme = Rc::new(theme::from_config(&state_dir()));
-            trace(&format!("theme {}", theme.name));
+            trace(&format!("theme {} ({}), font {}, art {}, veil {:.2}, chrome {:.2}", theme.name, theme.label, theme.font_family, if theme.art.is_some() { "yes" } else { "no" }, theme.cell_veil, theme.chrome));
             let mut ws = Workspace {
                 tabs: Vec::new(),
                 panes: HashMap::new(),

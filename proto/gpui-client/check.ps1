@@ -1014,6 +1014,28 @@ $(Text $s)" }
   elseif ($off -ne $false) { Fail "prompt: Don't ask again did not turn restore_prompt off ($off)" }
   else { Pass "prompt: start-up asks past the threshold; Enter restores the ticked and ends the rest, Esc restores none and ends none, and Don't ask again sticks" }
 
+  # 30. Themes, read from the app's own definitions. Each start reads
+  # config.json's theme: Matrix comes with its art and its own 80%
+  # see-through (a 0.20 veil); bg_transparency overrides that; a custom
+  # theme on Nord takes its name and keeps Nord's art; an unknown name is
+  # One Dark, as in the app.
+  $themeRun = {
+    param($json)
+    Set-Content (Join-Path $state "config.json") $json
+    & $restart
+    & $waitSince 'theme \S+ \(' 10000
+  }
+  $matrix = & $themeRun '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0,"theme":"matrix"}'
+  $override = & $themeRun '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0,"theme":"matrix","bg_transparency":30}'
+  $customT = & $themeRun '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0,"theme":"custom-0","custom_themes":[{"name":"GT30 mine","base":"nord","fg":"#ffeedd"}]}'
+  $unknown = & $themeRun '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0,"theme":"no-such-theme"}'
+  Set-Content (Join-Path $state "config.json") '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0}'
+  if ($matrix -notmatch 'theme matrix \(Matrix\).*art yes, veil 0\.20, chrome 0\.84') { Fail "themes: Matrix came up as '$matrix'" }
+  elseif ($override -notmatch 'art yes, veil 0\.70, chrome 0\.94') { Fail "themes: bg_transparency 30 gave '$override'" }
+  elseif ($customT -notmatch 'theme custom-0 \(GT30 mine\).*art yes') { Fail "themes: the custom theme came up as '$customT'" }
+  elseif ($unknown -notmatch 'theme one-dark \(One Dark\)') { Fail "themes: an unknown theme came up as '$unknown'" }
+  else { Pass "themes: the app's definitions, its see-through defaults and the user's override, custom themes on a base, and One Dark for a name it does not have" }
+
   # 27. The summon hotkey and the tray. A window with a hotkey set (one
   # nobody uses) registers it and puts up a tray icon that names it.
   # Closing the last window hides it to the tray, keeping its sessions; the

@@ -114,7 +114,7 @@ pub struct TermView {
     focus: FocusHandle,
     palette: ColorPalette,
     /// Leave the default background unpainted, for art behind the window.
-    transparent: bool,
+    cell_veil: f32,
     ctrl_v_paste: bool,
     font: Font,
     font_size: Pixels,
@@ -180,7 +180,9 @@ pub struct Style {
     pub cursor: CursorShape,
     /// Leave cells with the default background unpainted, so whatever is
     /// behind the view (a theme's art) shows through them.
-    pub transparent: bool,
+    /// The theme background's opacity under the text: 1 solid, 0 lets
+    /// the art behind the window through.
+    pub cell_veil: f32,
     /// The `ctrl_v_paste` setting: plain Ctrl+V pastes (outside full-screen
     /// programs). Ctrl+Shift+V always does.
     pub ctrl_v_paste: bool,
@@ -243,7 +245,7 @@ impl TermView {
             ui_rx,
             focus: cx.focus_handle(),
             palette: style.palette,
-            transparent: style.transparent,
+            cell_veil: style.cell_veil,
             ctrl_v_paste: style.ctrl_v_paste,
             ctrl_f_find: style.ctrl_f_find,
             right_click_paste: style.right_click_paste,
@@ -1132,7 +1134,7 @@ impl Render for TermView {
         let term = self.term.clone();
         let daemon = self.daemon.clone();
         let palette = self.palette.clone();
-        let transparent = self.transparent;
+        let cell_veil = self.cell_veil;
         let font = self.font.clone();
         let font_size = self.font_size;
         let geometry = self.geometry.clone();
@@ -1197,7 +1199,7 @@ impl Render for TermView {
                         // Text input (typed characters, IME, emoji panel) goes to
                         // this view while it has focus.
                         window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
-                        paint_grid(bounds, &term.lock(), &palette, transparent, &font, font_size, cell_w, cell_h, focused, finding.as_ref(), link.as_ref(), belled, window, cx);
+                        paint_grid(bounds, &term.lock(), &palette, cell_veil, &font, font_size, cell_w, cell_h, focused, finding.as_ref(), link.as_ref(), belled, window, cx);
                         if let Some(m) = marked.as_deref() {
                             paint_marked(m, &term.lock(), bounds, &palette, &font, font_size, cell_w, cell_h, window, cx);
                         }
@@ -1312,7 +1314,7 @@ fn paint_grid(
     bounds: Bounds<Pixels>,
     term: &Term<Listener>,
     palette: &ColorPalette,
-    transparent: bool,
+    cell_veil: f32,
     font: &Font,
     font_size: Pixels,
     cell_w: Pixels,
@@ -1332,8 +1334,8 @@ fn paint_grid(
     let default_fg = palette.resolve(Color::Named(NamedColor::Foreground), colors);
     let cursor_color = palette.resolve(Color::Named(NamedColor::Cursor), colors);
     let sel_bg = Hsla { a: 0.35, ..default_fg };
-    if !transparent {
-        window.paint_quad(fill(bounds, default_bg));
+    if cell_veil > 0.0 {
+        window.paint_quad(fill(bounds, Hsla { a: default_bg.a * cell_veil, ..default_bg }));
     }
 
     let origin = bounds.origin + Point::new(px(PAD), px(PAD));

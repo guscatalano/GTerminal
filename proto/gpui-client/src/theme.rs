@@ -1,23 +1,23 @@
-//! Themes: what the prototype looks like, read from the app's own
-//! config.json ("theme"), so one setting drives both clients and a
-//! benchmark compares the same look.
+//! The look, as the app's applyTheme and applyBackground make it, from the
+//! same config.json and the same theme definitions (themes.rs reads them
+//! out of src/main.ts):
 //!
-//! Two so far. "plain" is the prototype's original flat look. "catppuccin"
-//! is a whole art theme, copied from the app's THEMES.catppuccin
-//! (src/main.ts): its palette, font, line height and bar cursor, and its
-//! picture behind the whole window under the same veil - the theme
-//! background from 52% at the top to 66% at the bottom. Cells with the
-//! default background are not painted at all, so the art shows through
-//! them, as it does with the app's default see-through setting.
+//! - the theme config names ("plain" when none, "one-dark" when unknown),
+//!   built-in or custom;
+//! - its art behind the whole window under its veil, or a picture of the
+//!   user's (bg_style "custom", bg_image) under the bg_dim overlay, or none;
+//! - how see-through the terminal is over it: bg_transparency, else the
+//!   theme's own default, else fully - the cells carry the theme background
+//!   at (100 - transparency)%, and the tab strip a firmer wash so its small
+//!   text stays legible.
 
+use crate::themes::{self, Def};
 use crate::vendor::colors::ColorPalette;
 use alacritty_terminal::vte::ansi::CursorShape;
 use gpui::{Image, ImageFormat, SharedString};
-use std::path::Path;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-/// The same file the app ships in public/backgrounds.
-static CATPPUCCIN_ART: &[u8] = include_bytes!("../../../public/backgrounds/catppuccin.png");
 
 pub struct Art {
     pub image: Arc<Image>,
@@ -27,15 +27,28 @@ pub struct Art {
     pub veil_bottom: f32,
 }
 
+// The label, accent and danger colour are the chrome's, for the sidebar and
+// status bar to come.
+#[allow(dead_code)]
 pub struct Theme {
-    pub name: &'static str,
+    pub name: String,
+    pub label: String,
     pub font_family: SharedString,
     pub line_height: f32,
     pub cursor: CursorShape,
     pub bg: u32,
     pub fg: u32,
+    /// The theme's accent (its blue) and its danger colour (its red), as
+    /// the app's --accent and --danger.
+    pub accent: u32,
+    pub danger: u32,
     pub palette: ColorPalette,
     pub art: Option<Art>,
+    /// The theme background's opacity over the art in the terminal: 1 is
+    /// solid, 0 lets the art through whole.
+    pub cell_veil: f32,
+    /// The same for the tab strip and other chrome.
+    pub chrome: f32,
 }
 
 fn rgb3(c: u32) -> (u8, u8, u8) {
@@ -57,49 +70,130 @@ fn palette(bg: u32, fg: u32, ansi: [u32; 16]) -> ColorPalette {
     b.build()
 }
 
-pub fn plain() -> Theme {
-    let (bg, fg) = (0x0c0c0c, 0xcccccc);
-    Theme {
-        name: "plain",
-        font_family: "Cascadia Mono".into(),
-        line_height: 1.2,
-        cursor: CursorShape::Block,
-        bg,
-        fg,
-        palette: ColorPalette::builder().background(0x0c, 0x0c, 0x0c).foreground(0xcc, 0xcc, 0xcc).cursor(0xcc, 0xcc, 0xcc).build(),
-        art: None,
+/// Where the app's public/ folder is: the art the app serves from
+/// /backgrounds. GTPROTO_ASSETS overrides it; a packaged build will carry
+/// its own copy.
+pub fn assets_dir() -> PathBuf {
+    std::env::var_os("GTPROTO_ASSETS").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../public"))
+}
+
+fn load_image(path: &Path) -> Option<Arc<Image>> {
+    let format = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => ImageFormat::Png,
+        "jpg" | "jpeg" => ImageFormat::Jpeg,
+        "webp" => ImageFormat::Webp,
+        "gif" => ImageFormat::Gif,
+        "bmp" => ImageFormat::Bmp,
+        _ => return None,
+    };
+    let bytes = std::fs::read(path).ok()?;
+    Some(Arc::new(Image::from_bytes(format, bytes)))
+}
+
+/// What the Background setting says is behind the window.
+pub enum Backdrop {
+    /// The theme's own art, palette-matched and veiled by the theme.
+    Theme { url: String, veil_top: f32, veil_bottom: f32 },
+    /// A picture of the user's, under the bg_dim overlay.
+    Picture { path: PathBuf, dim: f32 },
+    None,
+}
+
+/// The app's resolvedBgCss and its dim, for the settings it can follow.
+/// The CSS gradient presets (aurora, nebula, grid) are not drawn yet.
+pub fn backdrop(def: &Def, config: &Value) -> Backdrop {
+    let dim = (config["bg_dim"].as_f64().unwrap_or(50.0) / 100.0).clamp(0.0, 0.95) as f32;
+    match config["bg_style"].as_str().unwrap_or("theme") {
+        "theme" => match def.art() {
+            Some(a) => Backdrop::Theme { url: a.url, veil_top: a.veil_top, veil_bottom: a.veil_bottom },
+            None => Backdrop::None,
+        },
+        "custom" => match config["bg_image"].as_str().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with("http")) {
+            Some(p) => Backdrop::Picture { path: PathBuf::from(p), dim },
+            None => Backdrop::None,
+        },
+        _ => Backdrop::None,
     }
 }
 
-pub fn catppuccin() -> Theme {
-    let (bg, fg) = (0x1e1e2e, 0xcdd6f4);
+/// The see-through amount, 0-100: the user's, else the theme's, else all.
+pub fn transparency(def: &Def, config: &Value) -> u32 {
+    config["bg_transparency"].as_u64().map(|v| v as u32).or(def.transparency).unwrap_or(100).min(100)
+}
+
+pub fn build(def: &Def, config: &Value) -> Theme {
+    let art = match backdrop(def, config) {
+        Backdrop::Theme { url, veil_top, veil_bottom } => {
+            load_image(&assets_dir().join(url.trim_start_matches('/'))).map(|image| Art { image, veil_top, veil_bottom })
+        }
+        Backdrop::Picture { path, dim } => load_image(&path).map(|image| Art { image, veil_top: dim, veil_bottom: dim }),
+        Backdrop::None => None,
+    };
+    let t = transparency(def, config) as f32;
+    let (cell_veil, chrome) = if art.is_some() { ((100.0 - t) / 100.0, (80.0 + (100.0 - t) * 0.2) / 100.0) } else { (1.0, 1.0) };
     Theme {
-        name: "catppuccin",
-        font_family: "Cascadia Mono".into(),
-        line_height: 1.2,
-        cursor: CursorShape::Beam,
-        bg,
-        fg,
-        palette: palette(bg, fg, [
-            0x45475a, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xbac2de,
-            0x7f849c, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xa6adc8,
-        ]),
-        art: Some(Art {
-            image: Arc::new(Image::from_bytes(ImageFormat::Png, CATPPUCCIN_ART.to_vec())),
-            veil_top: 0.52,
-            veil_bottom: 0.66,
-        }),
+        name: def.key.clone(),
+        label: def.label.clone(),
+        font_family: def.font_family().into(),
+        line_height: def.line_height,
+        cursor: match def.cursor.as_str() {
+            "block" => CursorShape::Block,
+            "underline" => CursorShape::Underline,
+            _ => CursorShape::Beam,
+        },
+        bg: def.bg,
+        fg: def.fg,
+        accent: def.ansi[4],
+        danger: def.ansi[1],
+        palette: palette(def.bg, def.fg, def.ansi),
+        art,
+        cell_veil,
+        chrome,
     }
 }
 
-/// The theme config.json names, or plain for anything this does not have.
+/// The theme config.json names.
 pub fn from_config(state_dir: &Path) -> Theme {
-    let name = std::fs::read_to_string(state_dir.join("config.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v["theme"].as_str().map(str::to_owned));
-    match name.as_deref() {
-        Some("catppuccin") => catppuccin(),
-        _ => plain(),
+    let config = std::fs::read_to_string(state_dir.join("config.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(Value::Null);
+    build(&themes::chosen(&config), &config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn def(key: &str) -> Def {
+        themes::builtin().iter().find(|d| d.key == key).cloned().unwrap()
+    }
+
+    #[test]
+    fn see_through_follows_the_app() {
+        assert_eq!(transparency(&def("matrix"), &json!({})), 80, "the theme's own default");
+        assert_eq!(transparency(&def("matrix"), &json!({"bg_transparency": 30})), 30, "the user's wins");
+        assert_eq!(transparency(&def("dracula"), &json!({})), 100, "none is fully see-through");
+        assert_eq!(transparency(&def("dracula"), &json!({"bg_transparency": 400})), 100);
+    }
+
+    #[test]
+    fn the_background_setting_picks_the_art() {
+        assert!(matches!(backdrop(&def("catppuccin"), &json!({})), Backdrop::Theme { .. }));
+        assert!(matches!(backdrop(&def("plain"), &json!({})), Backdrop::None), "plain has no art");
+        assert!(matches!(backdrop(&def("catppuccin"), &json!({"bg_style": "none"})), Backdrop::None));
+        match backdrop(&def("plain"), &json!({"bg_style": "custom", "bg_image": "C:\\pics\\a.png", "bg_dim": 99})) {
+            Backdrop::Picture { path, dim } => assert_eq!((path, dim), (PathBuf::from("C:\\pics\\a.png"), 0.95), "dim is capped as the app caps it"),
+            _ => panic!("a custom picture"),
+        }
+        assert!(matches!(backdrop(&def("plain"), &json!({"bg_style": "custom", "bg_image": " "})), Backdrop::None));
+    }
+
+    #[test]
+    fn every_theme_art_is_where_the_app_serves_it() {
+        for d in themes::builtin() {
+            if let Some(a) = d.art() {
+                let p = assets_dir().join(a.url.trim_start_matches('/'));
+                assert!(p.exists(), "{}: {} is missing", d.key, p.display());
+            }
+        }
     }
 }
