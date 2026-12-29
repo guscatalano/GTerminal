@@ -27,6 +27,7 @@ mod contrast;
 mod find;
 mod keys;
 mod restore;
+mod tabs;
 mod term;
 mod theme;
 mod vendor;
@@ -34,7 +35,7 @@ mod vendor;
 use anyhow::{anyhow, Context as _, Result};
 use gterminal_core::mux::{self, Request};
 use gpui::{
-    div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, App, Context, Entity, Hsla, KeyDownEvent,
+    div, img, linear_color_stop, DragMoveEvent, linear_gradient, prelude::*, px, rgb, App, Context, Entity, Hsla, KeyDownEvent,
     ObjectFit, Role, SharedString, Subscription, Window, WindowOptions,
 };
 use serde_json::Value;
@@ -192,6 +193,33 @@ struct Workspace {
     zen: bool,
     /// Its last tab has gone; the window removes itself at the next frame.
     closing: bool,
+    /// While a tab is dragged: where it would land.
+    drop_spot: Option<tabs::Spot>,
+}
+
+/// What a tab drag carries.
+struct DraggedTab {
+    from: usize,
+    title: SharedString,
+}
+
+/// The tab under the pointer while it is dragged.
+struct TabGhost(SharedString);
+
+impl Render for TabGhost {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded_md()
+            .bg(rgb(0x2a2a2a))
+            .border_1()
+            .border_color(rgb(0x5a5a5a))
+            .text_color(rgb(0xe8e8e8))
+            .text_size(px(12.0))
+            .opacity(0.9)
+            .child(self.0.clone())
+    }
 }
 
 impl Workspace {
@@ -235,6 +263,18 @@ impl Workspace {
             self.active = self.active.saturating_sub(1).min(self.tabs.len() - 1);
         }
         self.refocus = true;
+        cx.notify();
+    }
+
+    /// A dragged tab dropped on the strip: next to the tab it was over, or
+    /// at the end. The tab in front stays in front, wherever it went.
+    fn move_tab(&mut self, from: usize, cx: &mut Context<Self>) {
+        let spot = self.drop_spot.take().unwrap_or(tabs::Spot { target: None, before: false });
+        let active = self.tabs.get(self.active).map(|t| t.id);
+        tabs::reorder(&mut self.tabs, from, spot);
+        self.active = self.tabs.iter().position(|t| Some(t.id) == active).unwrap_or(0);
+        self.save_order();
+        trace(&format!("tabs: moved {from} to {spot:?}, now {:?}", self.tabs.iter().map(|t| t.id).collect::<Vec<_>>()));
         cx.notify();
     }
 
@@ -347,6 +387,8 @@ impl Render for Workspace {
         // The tab one Ctrl+Shift+W has armed says so, in words a screen reader
         // reads too: the second press is what closes it.
         let armed = self.close_keys.armed(Instant::now());
+        let spot = if cx.has_active_drag() { self.drop_spot } else { None };
+        let marker = alpha(theme.fg, 0.8);
         let strip = div()
             .id("tabs")
             .role(Role::TabList)
@@ -356,6 +398,7 @@ impl Render for Workspace {
             .h(px(30.0))
             .bg(strip_bg)
             .text_size(px(12.0))
+            .on_drop(cx.listener(|ws, d: &DraggedTab, _w, cx| ws.move_tab(d.from, cx)))
             .children(self.tabs.iter().enumerate().map(|(i, t)| {
                 let active = i == self.active;
                 let label: SharedString = if armed == Some(t.id) {
@@ -380,8 +423,27 @@ impl Render for Workspace {
                     .text_color(if active { alpha(theme.fg, 1.0) } else { alpha(theme.fg, 0.55) })
                     .border_r_1()
                     .border_color(alpha(theme.fg, 0.12))
+                    .when(spot == Some(tabs::Spot { target: Some(i), before: true }), |d| d.border_l_2().border_color(marker))
+                    .when(spot == Some(tabs::Spot { target: Some(i), before: false }), |d| d.border_r_2().border_color(marker))
                     .child(label)
                     .on_click(cx.listener(move |ws, _e, _w, cx| ws.activate(i, cx)))
+                    .on_drag(DraggedTab { from: i, title: t.title.clone() }, |d, _at, _w, cx| cx.new(|_| TabGhost(d.title.clone())))
+                    .on_drag_move(cx.listener(move |ws, e: &DragMoveEvent<DraggedTab>, _w, cx| {
+                        // Every tab hears every move, with its own bounds: the
+                        // one under the pointer sets the spot, and the one it
+                        // has just left clears it.
+                        let (b, at) = (e.bounds, e.event.position);
+                        let over = b.contains(&at).then(|| tabs::spot_over(i, f32::from(at.x), f32::from(b.left()), f32::from(b.right())));
+                        let next = match over {
+                            Some(s) => Some(s),
+                            None if ws.drop_spot.is_some_and(|s| s.target == Some(i)) => None,
+                            None => return,
+                        };
+                        if ws.drop_spot != next {
+                            ws.drop_spot = next;
+                            cx.notify();
+                        }
+                    }))
             }));
         let body = div().flex_1().min_h_0().children(self.tabs.get(self.active).map(|t| t.view.clone()));
         // The art theme, as the app paints it on the whole window: the
@@ -424,6 +486,7 @@ fn open_workspace(ids: Vec<u32>, cx: &mut App) -> Result<()> {
                 close_keys: Default::default(),
                 zen: false,
                 closing: false,
+                drop_spot: None,
             };
             for id in &ids {
                 if let Err(e) = ws.open_tab(*id, cx) {

@@ -504,6 +504,39 @@ $(Text $s)" }
   elseif (($opened -join ',') -ne ($want -join ',')) { Fail "restore: opened tabs [$($opened -join ',')], wanted [$($want -join ',')] (closing: [$($closing -join ',')])" }
   elseif (($saved -join ',') -ne ($want -join ',')) { Fail "restore: the order file says [$($saved -join ',')] after opening, wanted [$($want -join ',')]" }
   else { Pass "restore on start: $($want.Count) sessions back in the saved order, the closed one left closed" }
+
+  # 18. Dragging a tab, in the window #17 opened: the first tab, dropped
+  # over the right half of the last, goes after it, and the order is saved.
+  # Tab bounds come from UI Automation (screen pixels); the posted mouse
+  # messages take client pixels.
+  $script:hwnd = [IntPtr]::Zero
+  foreach ($i in 1..50) { $script:hwnd = [Chk.W]::Find($p.Id); if ($script:hwnd -ne [IntPtr]::Zero) { break }; Start-Sleep -Milliseconds 100 }
+  $null = Wait-Tabs { param($n) $n.Count -eq $want.Count } 5000
+  $cond = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ControlTypeProperty), ([System.Windows.Automation.ControlType]::TabItem)
+  $rects = @($A::FromHandle($script:hwnd).FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond) | ForEach-Object { $_.Current.BoundingRectangle })
+  $o = New-Object Chk.W+POINT; [void][Chk.W]::ClientToScreen($script:hwnd, [ref]$o)
+  $client = { param($r, [double] $fx) @([int]($r.X + $r.Width * $fx - $o.X), [int]($r.Y + $r.Height / 2 - $o.Y)) }
+  if ($rects.Count -ne $want.Count -or $rects[0].Width -le 0) { Fail "tab drag: UI Automation gave $($rects.Count) tab bounds ($($rects -join '; ')), wanted $($want.Count)" }
+  else {
+    $from = & $client $rects[0] 0.5
+    $to = & $client $rects[-1] 0.8
+    [void][Chk.W]::PostMessage($script:hwnd, 0x201, [IntPtr]1, (LParam $from[0] $from[1]))
+    Start-Sleep -Milliseconds 60
+    foreach ($k in 1..12) {
+      $x = [int]($from[0] + ($to[0] - $from[0]) * $k / 12)
+      [void][Chk.W]::PostMessage($script:hwnd, 0x200, [IntPtr]1, (LParam $x $to[1]))
+      Start-Sleep -Milliseconds 30
+    }
+    Start-Sleep -Milliseconds 150
+    [void][Chk.W]::PostMessage($script:hwnd, 0x202, [IntPtr]0, (LParam $to[0] $to[1]))
+    $moved = @($want[1..($want.Count - 1)]) + $want[0]
+    $deadline = (Get-Date).AddSeconds(3)
+    do { Start-Sleep -Milliseconds 100; $saved = @((Get-Content $orderFile -Raw | ConvertFrom-Json).order) } until (($saved -join ',') -eq ($moved -join ',') -or (Get-Date) -gt $deadline)
+    $said = Get-Content $trace | Where-Object { $_ -match 'tabs: moved' } | Select-Object -Last 1
+    if (($saved -join ',') -ne ($moved -join ',')) { Fail "tab drag: order is [$($saved -join ',')], wanted [$($moved -join ',')]. trace: $said" }
+    elseif ($said -notmatch [regex]::Escape("now [$($moved -join ', ')]")) { Fail "tab drag: the window's tabs are not in the saved order: $said" }
+    else { Pass "tab drag: the first tab, dropped on the last one's right half, went after it, and the order was saved" }
+  }
 } finally {
   foreach ($id in $started) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
   if ($null -ne $savedClip) { Set-Clipboard -Value $savedClip }
