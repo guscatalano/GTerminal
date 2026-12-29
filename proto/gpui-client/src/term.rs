@@ -13,6 +13,7 @@
 //! row is a handful of shaping calls rather than one per character and the
 //! grid cannot drift. Backgrounds, selection and cursor are quads.
 
+use crate::blocks;
 use crate::keys;
 use crate::vendor::colors::ColorPalette;
 use crate::vendor::input::keystroke_to_bytes;
@@ -105,6 +106,11 @@ pub struct TermView {
     /// Text an input method is still composing (IME), drawn at the cursor
     /// and not yet sent: the shell gets it only once it is committed.
     marked: Option<String>,
+    marks: blocks::Scanner,
+    blocks: blocks::Tracker,
+    /// Rows trimmed off the top of the history since the start, so a row's
+    /// number (`Rows`) stays the same while it scrolls.
+    dropped: u64,
     _reader: Task<()>,
 }
 
@@ -138,7 +144,7 @@ impl TermView {
         let (ui_tx, ui_rx) = flume::unbounded();
         let listener = Listener { daemon: daemon.clone(), ui: ui_tx };
         let config = Config {
-            scrolling_history: 10_000,
+            scrolling_history: HISTORY + SLACK,
             default_cursor_style: alacritty_terminal::vte::ansi::CursorStyle { shape: style.cursor, blinking: false },
             ..Config::default()
         };
@@ -185,6 +191,9 @@ impl TermView {
             selecting: false,
             scroll_acc: 0.0,
             marked: None,
+            marks: Default::default(),
+            blocks: Default::default(),
+            dropped: 0,
             _reader: reader,
         }
     }
@@ -195,8 +204,23 @@ impl TermView {
 
     fn feed(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         {
-            let mut t = self.term.lock();
-            self.parser.advance(&mut *t, bytes);
+            // Command marks are read in step with the parsing: the terminal
+            // takes everything up to a mark, and the mark belongs to the row
+            // the cursor is on then. On the alternate screen there are no
+            // prompts and no history to number, so marks there are ignored.
+            let term = self.term.clone();
+            let mut t = term.lock();
+            let mut at = 0;
+            for mark in self.marks.scan(bytes) {
+                advance(&mut self.parser, &mut t, &bytes[at..mark.end], &mut self.dropped);
+                at = mark.end;
+                if !t.mode().contains(TermMode::ALT_SCREEN) {
+                    let row = cursor_row(&t, self.dropped);
+                    self.blocks.feed(&mark.payload, row);
+                }
+            }
+            advance(&mut self.parser, &mut t, &bytes[at..], &mut self.dropped);
+            self.blocks.forget_before(self.dropped);
         }
         while let Ok(ev) = self.ui_rx.try_recv() {
             match ev {
@@ -243,6 +267,10 @@ impl TermView {
                 self.term.lock().scroll_display(dir);
                 cx.notify();
             }
+            keys::Action::PromptUp | keys::Action::PromptDown | keys::Action::FailureBack => {
+                self.jump(action);
+                cx.notify();
+            }
             keys::Action::Swallow => {}
             keys::Action::Pass => {}
         }
@@ -264,6 +292,29 @@ impl TermView {
             self.type_text(&String::from_utf8_lossy(&bytes), cx);
             cx.stop_propagation();
         }
+    }
+
+    /// Scroll so a prompt is at the top of the view: the one above or below
+    /// the top of what is on screen, or the newest failed command above it
+    /// (wrapping to the newest one of all). Measured from the view, not the
+    /// cursor, so it walks the scrollback being looked at.
+    fn jump(&mut self, action: keys::Action) {
+        let mut t = self.term.lock();
+        let (history, offset) = (t.grid().history_size() as u64, t.grid().display_offset() as u64);
+        let bottom = self.dropped + history; // the row at the top when not scrolled back
+        let top = bottom - offset;
+        let target = match action {
+            keys::Action::PromptUp => self.blocks.prev_prompt(top),
+            keys::Action::PromptDown => self.blocks.next_prompt(top),
+            _ => self.blocks.prev_failure(top).or_else(|| self.blocks.last_failure()).map(|b| b.prompt),
+        };
+        let Some(row) = target.filter(|&r| r >= self.dropped) else {
+            crate::trace("jump: nothing there");
+            return;
+        };
+        let want = bottom.saturating_sub(row).min(history);
+        t.scroll_display(Scroll::Delta(want as i32 - offset as i32));
+        crate::trace(&format!("jump: row {row}, offset {want}"));
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
@@ -875,8 +926,94 @@ fn paint_grid(
     }
 }
 
+/// The history the view keeps, and how far past it the grid may run before
+/// it is trimmed back. Trimming is done here rather than left to the grid,
+/// because the grid does not say how many lines it dropped - and that count
+/// is what keeps a row's number fixed while it scrolls (see `cursor_row`).
+const HISTORY: usize = 10_000;
+const SLACK: usize = 2_000;
+
+/// Feed output to the terminal, counting the history lines that go.
+///
+/// In pieces of at most SLACK bytes: a piece cannot push more than that many
+/// lines into the history, so the grid never reaches its own limit and
+/// drops lines uncounted.
+fn advance<L: EventListener>(parser: &mut Processor, t: &mut Term<L>, bytes: &[u8], dropped: &mut u64) {
+    for piece in bytes.chunks(SLACK) {
+        // The alternate screen has a history of its own (none); what it
+        // reports says nothing about the primary screen's rows.
+        let alt_before = t.mode().contains(TermMode::ALT_SCREEN);
+        let before = t.grid().history_size();
+        parser.advance(t, piece);
+        if alt_before || t.mode().contains(TermMode::ALT_SCREEN) {
+            continue;
+        }
+        let after = t.grid().history_size();
+        if after < before {
+            // Cleared (ESC[3J): the rows that were history are gone.
+            *dropped += (before - after) as u64;
+        }
+        if after > HISTORY {
+            let g = t.grid_mut();
+            g.update_history(HISTORY);
+            g.update_history(HISTORY + SLACK);
+            *dropped += (after - HISTORY) as u64;
+        }
+    }
+}
+
+/// The cursor's row, counted from the first row the terminal ever had.
+fn cursor_row<L: EventListener>(t: &Term<L>, dropped: u64) -> u64 {
+    let line = t.grid().cursor.point.line.0.max(0) as u64;
+    dropped + t.grid().history_size() as u64 + line
+}
 #[cfg(test)]
 mod tests {
+    fn big_term() -> Term<VoidListener> {
+        Term::new(Config { scrolling_history: HISTORY + SLACK, ..Config::default() }, &TermSize::new(20, 10), VoidListener)
+    }
+
+    #[test]
+    fn row_numbers_stay_exact_past_the_history_limit() {
+        let mut t = big_term();
+        let mut p = Processor::new();
+        let mut dropped = 0;
+        let start = cursor_row(&t, dropped);
+        // In one read and in many, well past HISTORY + SLACK.
+        advance(&mut p, &mut t, "line\r\n".repeat(25_000).as_bytes(), &mut dropped);
+        assert_eq!(cursor_row(&t, dropped), start + 25_000);
+        for _ in 0..3_000 {
+            advance(&mut p, &mut t, b"x\r\n", &mut dropped);
+        }
+        assert_eq!(cursor_row(&t, dropped), start + 28_000);
+        assert!(t.grid().history_size() <= HISTORY + SLACK);
+        assert!(dropped > 0);
+    }
+
+    #[test]
+    fn row_numbers_survive_clearing_the_history() {
+        let mut t = big_term();
+        let mut p = Processor::new();
+        let mut dropped = 0;
+        advance(&mut p, &mut t, "line\r\n".repeat(500).as_bytes(), &mut dropped);
+        let before = cursor_row(&t, dropped);
+        advance(&mut p, &mut t, b"\x1b[3J", &mut dropped);
+        assert_eq!(t.grid().history_size(), 0);
+        assert_eq!(cursor_row(&t, dropped), before);
+    }
+
+    #[test]
+    fn the_alternate_screen_does_not_renumber_rows() {
+        let mut t = big_term();
+        let mut p = Processor::new();
+        let mut dropped = 0;
+        advance(&mut p, &mut t, "line\r\n".repeat(500).as_bytes(), &mut dropped);
+        let before = dropped;
+        advance(&mut p, &mut t, b"\x1b[?1049h", &mut dropped);
+        advance(&mut p, &mut t, "full\r\n".repeat(50).as_bytes(), &mut dropped);
+        advance(&mut p, &mut t, b"\x1b[?1049l", &mut dropped);
+        assert_eq!(dropped, before);
+    }
     use super::*;
     use alacritty_terminal::event::VoidListener;
 

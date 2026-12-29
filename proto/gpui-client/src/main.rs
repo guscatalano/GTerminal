@@ -22,6 +22,7 @@
 //! benchmark that points LOCALAPPDATA somewhere else isolates both alike.
 #![windows_subsystem = "windows"]
 
+mod blocks;
 mod contrast;
 mod keys;
 mod term;

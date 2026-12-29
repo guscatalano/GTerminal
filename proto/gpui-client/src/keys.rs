@@ -34,6 +34,11 @@ pub enum Action {
     Paste,
     ScrollUp,
     ScrollDown,
+    /// Ctrl+Shift+Up / Down: the prompt above or below the top of the view.
+    PromptUp,
+    PromptDown,
+    /// Ctrl+Shift+E: back through the commands that failed.
+    FailureBack,
     /// Claimed, and nothing happens: the repeats of a held key whose first
     /// press already acted. The shell must not see them either.
     Swallow,
@@ -55,6 +60,11 @@ pub fn route(p: Press, cx: Context) -> Action {
         // Shift alone: Ctrl+Shift+PageUp and friends belong to programs.
         "pageup" if p.shift && !p.ctrl && !p.alt => Action::ScrollUp,
         "pagedown" if p.shift && !p.ctrl && !p.alt => Action::ScrollDown,
+        // Prompts are a shell's, so over a full-screen program these are
+        // its keys: there is no scrollback of commands to walk there.
+        "up" if ctrl_shift && !cx.alternate => Action::PromptUp,
+        "down" if ctrl_shift && !cx.alternate => Action::PromptDown,
+        "e" if ctrl_shift && !cx.alternate => Action::FailureBack,
         _ => Action::Pass,
     };
     // Windows repeats a held key every few tens of milliseconds. Pasting and
@@ -175,6 +185,26 @@ mod tests {
         assert_eq!(route(ctrl_shift("pageup"), SHELL), Action::Pass);
         let alt = Press { key: "pagedown", shift: true, alt: true, ..Default::default() };
         assert_eq!(route(alt, SHELL), Action::Pass);
+    }
+
+    #[test]
+    fn prompt_and_failure_keys() {
+        assert_eq!(route(ctrl_shift("up"), SHELL), Action::PromptUp);
+        assert_eq!(route(ctrl_shift("down"), SHELL), Action::PromptDown);
+        assert_eq!(route(ctrl_shift("e"), SHELL), Action::FailureBack);
+        // Held, they keep walking.
+        assert_eq!(route(Press { held: true, ..ctrl_shift("up") }, SHELL), Action::PromptUp);
+        // Plain Ctrl+Up is word movement in a shell; Ctrl+E is end of line.
+        assert_eq!(route(ctrl("up"), SHELL), Action::Pass);
+        assert_eq!(route(ctrl("e"), SHELL), Action::Pass);
+    }
+
+    #[test]
+    fn prompt_keys_belong_to_full_screen_programs() {
+        let vim = Context { alternate: true, ..SHELL };
+        for key in ["up", "down", "e"] {
+            assert_eq!(route(ctrl_shift(key), vim), Action::Pass, "{key}");
+        }
     }
 
     #[test]

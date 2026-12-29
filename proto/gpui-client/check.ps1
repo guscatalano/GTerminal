@@ -368,6 +368,52 @@ $(Text $s)" }
       if (@($s.lines | Where-Object { $_ -eq 'still-here' }).Count -ge 1) { Pass "Ctrl+Shift+N: a second window with its own tab; closing it left this one working" }
       else { Fail "after the second window closed, this one stopped answering" }
     }
+  }  # 15. Prompt to prompt (Ctrl+Shift+Up/Down) and back through failures
+  # (Ctrl+Shift+E), from the shell's command marks - in PowerShell, since
+  # cmd sends none. 13,000 lines between the two failures push the history
+  # past what it keeps, so the first failure is trimmed away and every row
+  # number has to have survived the trimming for the jumps to land.
+  # The dump file is per process; this window takes it over.
+  Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+  Remove-Item $dump -ErrorAction SilentlyContinue
+  $psid = (Send-Daemon '{"cmd":"create","cols":120,"rows":32,"shell":"powershell"}').id
+  $p = Start-Process -FilePath $Proto -ArgumentList "--id", $psid -PassThru; $started += $p.Id
+  $script:hwnd = [IntPtr]::Zero
+  foreach ($i in 1..100) { Start-Sleep -Milliseconds 100; $script:hwnd = [Chk.W]::Find($p.Id); if ($script:hwnd -ne [IntPtr]::Zero) { break } }
+  $s = Wait-Screen { param($s) (Text $s) -match 'PS [A-Z]:\\[^>]*>' } 20000
+  if (-not ((Text $s) -match 'PS [A-Z]:\\[^>]*>')) { Fail "PowerShell never drew its prompt`n$(Text $s)" }
+  else {
+    Type-Line "cmd /c exit 3"
+    Type-Line '1..13000 | % { "fill $_" }'
+    Type-Line "cmd /c exit 4"
+    Type-Line '1..300 | % { "tail $_" }'
+    Type-Line ('"done-" + "marker"')
+    $s = Wait-Screen { param($s) @($s.lines | Where-Object { $_ -eq 'done-marker' }).Count -ge 1 } 90000
+    $top = { param($s) "$($s.lines[0])" }
+    Press 0x45 @(0x11, 0x10)    # Ctrl+Shift+E
+    $s = Wait-Screen { param($s) (& $top $s) -match 'exit 4' } 3000
+    $failTop = & $top $s
+    Press 0x45 @(0x11, 0x10)    # again: the exit 3 is trimmed away, so it wraps to the same one
+    Start-Sleep -Milliseconds 400; $s = Screen
+    $wrapTop = & $top $s
+    Press 0x26 @(0x11, 0x10)    # Ctrl+Shift+Up: nothing above - that prompt went with the history
+    Start-Sleep -Milliseconds 400; $s = Screen
+    $upTop = & $top $s
+    Press 0x28 @(0x11, 0x10)    # Ctrl+Shift+Down: the 300-line command
+    $s = Wait-Screen { param($s) (& $top $s) -match '1\.\.300' } 3000
+    $downTop = & $top $s
+    Press 0x28 @(0x11, 0x10)    # Down again: the last prompt is in the live view, so that is where it stops
+    $s = Wait-Screen { param($s) $s.display_offset -eq 0 } 3000
+    $down2Top = & $top $s; $down2Live = $s.display_offset -eq 0
+    Press 0x26 @(0x11, 0x10)    # and Up: back to the 300-line one
+    $s = Wait-Screen { param($s) (& $top $s) -match '1\.\.300' } 3000
+    $backTop = & $top $s
+    if ($failTop -notmatch 'exit 4') { Fail "Ctrl+Shift+E: top row is '$failTop', wanted the 'exit 4' prompt" }
+    elseif ($wrapTop -notmatch 'exit 4') { Fail "Ctrl+Shift+E again: top row is '$wrapTop', wanted the 'exit 4' prompt once more" }
+    elseif ($upTop -notmatch 'exit 4') { Fail "Ctrl+Shift+Up with no prompt left above moved to '$upTop'" }
+    elseif ($downTop -notmatch '1\.\.300') { Fail "Ctrl+Shift+Down: top row is '$downTop', wanted the 300-line command's prompt" }
+    elseif (-not $down2Live) { Fail "Ctrl+Shift+Down toward the last prompt stopped short of the live view at '$down2Top'" }
+    elseif ($backTop -notmatch '1\.\.300') { Fail "Ctrl+Shift+Up: top row is '$backTop', wanted the 300-line command's prompt" }    else { Pass "command marks: Ctrl+Shift+E, Up and Down land on the right prompts after 13,000 lines trimmed the history" }
   }} finally {
   foreach ($id in $started) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
   if ($null -ne $savedClip) { Set-Clipboard -Value $savedClip }
