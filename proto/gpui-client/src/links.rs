@@ -116,6 +116,12 @@ pub fn file_link_at<T>(term: &Term<T>, at: Point, cwd: &str, mut exists: impl Fn
     exists(&full).then(|| Link { url: full, file: Some((f.line, f.col)), start: points[f.start], end: points[f.end - 1] })
 }
 
+/// The line a click landed on, whole: its wrapped rows joined, only the
+/// last row's padding dropped (the app's copyline.ts).
+pub fn line_text<T>(term: &Term<T>, line: Line) -> String {
+    logical_line(term, line).0.trim_end().to_string()
+}
+
 /// The text of the line `line` is part of, and the cell each char is in.
 /// A wide character's spacer cell is not a char of its own.
 fn logical_line<T>(term: &Term<T>, line: Line) -> (String, Vec<Point>) {

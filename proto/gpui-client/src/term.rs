@@ -51,6 +51,21 @@ pub enum TermEvent {
     Exited,
     /// Clicked into: the pane a split tab's keys now go to.
     Focused,
+    /// The right button, for the menu: what was under it.
+    Menu(MenuAsk),
+}
+
+/// What a right-click found, for the window's menu to offer.
+#[derive(Clone, Debug)]
+pub struct MenuAsk {
+    /// Where, in window coordinates.
+    pub at: Point<Pixels>,
+    pub selection: Option<String>,
+    /// The whole line clicked on (copyline).
+    pub line: Option<String>,
+    /// The command clicked on: its exit, its output, and command with output.
+    pub block: Option<(Option<i32>, String, String)>,
+    pub cwd: String,
 }
 
 /// Where the terminal's own output goes: replies (cursor position, device
@@ -117,6 +132,7 @@ pub struct TermView {
     /// number (`Rows`) stays the same while it scrolls.
     dropped: u64,
     ctrl_f_find: bool,
+    right_click_paste: bool,
     /// The find bar, while it is open.
     find: Option<find::Find>,
     /// When the match count was last brought up to date with new output:
@@ -170,6 +186,8 @@ pub struct Style {
     pub ctrl_v_paste: bool,
     /// The `ctrl_f_find` setting: plain Ctrl+F opens find.
     pub ctrl_f_find: bool,
+    /// The `right_click` setting is "paste": the console's right button.
+    pub right_click_paste: bool,
     /// The `clickable_links` setting: a click opens a link.
     pub clickable_links: bool,
     /// The `file_links` setting, and `editor_command` (empty: VS Code).
@@ -228,6 +246,7 @@ impl TermView {
             transparent: style.transparent,
             ctrl_v_paste: style.ctrl_v_paste,
             ctrl_f_find: style.ctrl_f_find,
+            right_click_paste: style.right_click_paste,
             find: None,
             clickable_links: style.clickable_links,
             file_links: style.file_links,
@@ -767,13 +786,94 @@ impl TermView {
 
     /// Right click: copy if something is selected, paste otherwise - the
     /// Windows console's habit, and what hands reach for.
-    fn on_right_down(&mut self, _e: &MouseDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+    /// The app's right button: a menu, unless right_click is "paste" - the
+    /// console's own, copy a selection or else paste - with Shift for the
+    /// menu either way.
+    fn on_right_down(&mut self, e: &MouseDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
         let has_selection = self.term.lock().selection.as_ref().is_some_and(|s| !s.is_empty());
-        if has_selection {
-            self.copy(cx);
-        } else {
-            self.paste(cx);
+        if self.right_click_paste && !e.modifiers.shift {
+            if has_selection {
+                self.copy(cx);
+            } else {
+                self.paste(cx);
+            }
+            return;
         }
+        let Some((point, ..)) = self.point_at(e.position) else { return };
+        let (selection, line, row) = {
+            let t = self.term.lock();
+            let sel = t.selection_to_string().filter(|s| !s.is_empty());
+            let line = Some(links::line_text(&*t, point.line)).filter(|l| !l.is_empty());
+            let row = (self.dropped + t.grid().history_size() as u64) as i64 + point.line.0 as i64;
+            (sel, line, row.max(0) as u64)
+        };
+        let block = self.block_texts(row);
+        cx.emit(TermEvent::Menu(MenuAsk { at: e.position, selection, line, block, cwd: self.cwd.clone() }));
+    }
+
+    /// The command whose rows include `row`: its exit, output alone, and
+    /// command with output, as the app's blockText.
+    fn block_texts(&self, row: u64) -> Option<(Option<i32>, String, String)> {
+        let all = self.blocks.all();
+        let i = all.iter().rposition(|b| b.prompt <= row)?;
+        let b = &all[i];
+        let t = self.term.lock();
+        let base = self.dropped + t.grid().history_size() as u64;
+        let cursor = cursor_row(&t, self.dropped);
+        let last = all.get(i + 1).map(|n| n.prompt.saturating_sub(1)).unwrap_or(cursor);
+        let wraps = |r: u64| {
+            r >= self.dropped && {
+                let l = Line(r as i32 - base as i32);
+                t.grid()[GridPoint::new(l, t.last_column())].flags.contains(Flags::WRAPLINE)
+            }
+        };
+        // Rows as lines: a wrapped row runs on into the next, unbroken and
+        // untrimmed (it is full to the edge); a line's last row loses its
+        // padding and ends the line.
+        let text = |from: u64| {
+            let mut out = String::new();
+            for r in (from..=last).filter(|r| *r >= self.dropped) {
+                let l = Line(r as i32 - base as i32);
+                let row: String = (0..t.columns())
+                    .filter(|c| !t.grid()[GridPoint::new(l, Column(*c))].flags.contains(Flags::WIDE_CHAR_SPACER))
+                    .map(|c| t.grid()[GridPoint::new(l, Column(c))].c)
+                    .collect();
+                if wraps(r) {
+                    out.push_str(&row);
+                } else {
+                    out.push_str(row.trim_end());
+                    out.push('\n');
+                }
+            }
+            out.trim_end().to_string()
+        };
+        // Output starts after the command's whole line: a long command
+        // wraps, and its second row is not output.
+        let mut command_end = b.input.unwrap_or(b.prompt);
+        while command_end < last && wraps(command_end) {
+            command_end += 1;
+        }
+        let output_from = command_end + 1;
+        if output_from > last + 1 {
+            return None;
+        }
+        Some((b.exit, text(output_from), text(b.prompt)))
+    }
+
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        let mut t = self.term.lock();
+        let top = t.topmost_line();
+        let bottom = t.bottommost_line();
+        let last = t.last_column();
+        let mut s = Selection::new(SelectionType::Simple, GridPoint::new(top, Column(0)), Side::Left);
+        s.update(GridPoint::new(bottom, last), Side::Right);
+        t.selection = Some(s);
+        drop(t);
+        cx.notify();
+    }
+
+    pub fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        self.paste(cx);
     }
 
     fn on_scroll(&mut self, e: &ScrollEvent, _w: &mut Window, cx: &mut Context<Self>) {

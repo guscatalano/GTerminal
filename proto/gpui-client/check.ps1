@@ -846,6 +846,43 @@ $(Text $s)" }
   elseif (@($named | Where-Object { $_ -match '^ping' }).Count -lt 1) { Fail "titles: the strip did not say it: $($named -join ', ')" }
   elseif (-not $back) { Fail "titles: the tab did not go back to the folder when ping ended: $(& $lastTrace 'title:')" }
   else { Pass "titles: the folder names a tab, a running program comes first, and the name goes back when it ends" }
+
+  # 26. The right button's menu, the app's default. A line long enough to
+  # wrap, right-clicked on its second row: "Copy this line" copies all of
+  # it, joined, and "Copy output" copies what the command printed.
+  $long = 'gt26-' + ('0123456789' * 40)
+  Type-Line ('echo ' + $long)
+  $s = Wait-Screen { param($s) @($s.lines | Where-Object { $_ -like 'gt26-*' }).Count -ge 1 } 5000
+  $row = -1; for ($i = 0; $i -lt $s.lines.Count; $i++) { if ($s.lines[$i] -like 'gt26-*') { $row = $i } }
+  $rightClick = {
+    param($r)
+    $xy = CellXY (Screen) 3 $r
+    [void][Chk.W]::PostMessage($script:hwnd, 0x204, [IntPtr]2, (LParam $xy[0] $xy[1])); Start-Sleep -Milliseconds 40
+    [void][Chk.W]::PostMessage($script:hwnd, 0x205, [IntPtr]0, (LParam $xy[0] $xy[1]))
+  }
+  $choose = {
+    param($pat)
+    $mark = (Get-Content $trace).Count
+    & $rightClick ($row + 1)
+    $menu = & $waitSince 'menu: \['
+    $items = if ($menu -match 'menu: \[(.*)\]$') { @([regex]::Matches($Matches[1], '"([^"]*)"') | ForEach-Object { $_.Groups[1].Value }) } else { @() }
+    $at = -1; for ($i = 0; $i -lt $items.Count; $i++) { if ($items[$i] -match $pat) { $at = $i; break } }
+    if ($at -lt 0) { Press 0x1B; return @{ menu = $menu; clip = $null } }
+    Set-Clipboard -Value 'gt26-before'
+    for ($i = 0; $i -lt $at; $i++) { Press 0x28; Start-Sleep -Milliseconds 40 }
+    Press 0x0D
+    $null = & $waitSince 'menu: chose'
+    Start-Sleep -Milliseconds 300
+    @{ menu = $menu; clip = ([string](Get-Clipboard -Raw)).TrimEnd() }
+  }
+  $line = if ($row -ge 0) { & $choose '^Copy this line$' } else { @{} }
+  $out = if ($row -ge 0) { & $choose '^Copy output' } else { @{} }
+  if ($row -lt 0) { Fail "menu: the long line never showed" }
+  elseif ($line.menu -notmatch 'Copy this line') { Fail "menu: no 'Copy this line' in $($line.menu)" }
+  elseif ($line.clip -ne $long) { Fail "menu: Copy this line gave '$($line.clip)', wanted the whole $($long.Length)-char line" }
+  elseif ($out.menu -notmatch 'Copy output') { Fail "menu: no 'Copy output' in $($out.menu)" }
+  elseif ($out.clip -ne $long) { Fail "menu: Copy output gave '$($out.clip)'" }
+  else { Pass "menu: the right button's menu copies a wrapped line whole, and a command's output" }
 } finally {
   foreach ($id in $started) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
   if ($null -ne $savedClip) { Set-Clipboard -Value $savedClip }

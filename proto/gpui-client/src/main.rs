@@ -50,7 +50,7 @@ use std::net::TcpStream;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use term::{TermEvent, TermView};
+use term::{MenuAsk, TermEvent, TermView};
 use std::rc::Rc;
 use theme::Theme;
 use std::time::Instant;
@@ -179,6 +179,7 @@ fn term_style(theme: &Theme) -> term::Style {
         // The app's setting, read where the app keeps it.
         ctrl_v_paste: mux::read_config()["ctrl_v_paste"].as_bool().unwrap_or(true),
         ctrl_f_find: mux::read_config()["ctrl_f_find"].as_bool().unwrap_or(true),
+        right_click_paste: mux::read_config()["right_click"].as_str() == Some("paste"),
         clickable_links: mux::read_config()["clickable_links"].as_bool().unwrap_or(true),
         file_links: mux::read_config()["file_links"].as_bool().unwrap_or(true),
         editor_command: mux::read_config()["editor_command"].as_str().unwrap_or_default().to_string(),
@@ -257,6 +258,62 @@ struct Workspace {
     /// What each pane's shell calls it, kept for the menu and the pills.
     titles: HashMap<u32, String>,
     titles_saved: Instant,
+    /// The terminal's right-click menu.
+    menu: Option<Menu>,
+}
+
+struct Menu {
+    pane: u32,
+    at: gpui::Point<gpui::Pixels>,
+    items: Vec<(String, MenuAction)>,
+    sel: usize,
+}
+
+#[derive(Clone)]
+enum MenuAction {
+    Copy(String),
+    Paste,
+    SelectAll,
+    OpenFolder(String),
+    Arrange,
+    Zoom,
+    OwnTab,
+    ClosePane,
+}
+
+/// The app's terminal menu, in its order: Copy then Paste on top (hands,
+/// and the visual scenes, find them by position), then Select all, the
+/// line clicked on, the folder, the command clicked on, and the pane's own
+/// rows when the tab is split.
+fn menu_items(ask: &MenuAsk, split: bool) -> Vec<(String, MenuAction)> {
+    let mut items = Vec::new();
+    if let Some(s) = &ask.selection {
+        items.push(("Copy".to_string(), MenuAction::Copy(s.clone())));
+    }
+    items.push(("Paste".into(), MenuAction::Paste));
+    items.push(("Select all".into(), MenuAction::SelectAll));
+    if let Some(l) = &ask.line {
+        items.push(("Copy this line".into(), MenuAction::Copy(l.clone())));
+    }
+    if !ask.cwd.is_empty() {
+        items.push(("Open folder in Explorer".into(), MenuAction::OpenFolder(ask.cwd.clone())));
+    }
+    if let Some((exit, output, both)) = &ask.block {
+        let status = match exit {
+            None => String::new(),
+            Some(0) => " (succeeded)".into(),
+            Some(n) => format!(" (exit {n})"),
+        };
+        items.push((format!("Copy output{status}"), MenuAction::Copy(output.clone())));
+        items.push(("Copy command and output".into(), MenuAction::Copy(both.clone())));
+    }
+    if split {
+        items.push(("Arrange panes… (Ctrl+Shift+A)".into(), MenuAction::Arrange));
+        items.push(("Zoom pane (Ctrl+Shift+M)".into(), MenuAction::Zoom));
+        items.push(("Move pane to its own tab".into(), MenuAction::OwnTab));
+        items.push(("Close pane".into(), MenuAction::ClosePane));
+    }
+    items
 }
 
 struct RestoreMenu {
@@ -336,6 +393,13 @@ impl Workspace {
                 ws.relabel(id, &mux::read_config(), cx);
             }
             TermEvent::Exited => ws.pane_gone(id, cx),
+            TermEvent::Menu(ask) => {
+                let split = ws.tab_of(id).is_some_and(|i| layout::leaves(&ws.tabs[i].layout).len() > 1);
+                let items = menu_items(ask, split);
+                trace(&format!("menu: {:?}", items.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>()));
+                ws.menu = Some(Menu { pane: id, at: ask.at, items, sel: 0 });
+                cx.notify();
+            }
             TermEvent::Focused => {
                 if let Some(i) = ws.tab_of(id) {
                     if ws.tabs[i].focused != id {
@@ -698,6 +762,68 @@ impl Workspace {
         }
     }
 
+    fn menu_choose(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(m) = self.menu.take() else { return };
+        let Some((label, action)) = m.items.get(i).cloned() else { return };
+        trace(&format!("menu: chose {label}"));
+        let view = self.panes.get(&m.pane).map(|p| p.view.clone());
+        match action {
+            MenuAction::Copy(text) => cx.write_to_clipboard(gpui::ClipboardItem::new_string(text)),
+            MenuAction::Paste => {
+                if let Some(v) = view {
+                    v.update(cx, |v, cx| v.paste_clipboard(cx));
+                }
+            }
+            MenuAction::SelectAll => {
+                if let Some(v) = view {
+                    v.update(cx, |v, cx| v.select_all(cx));
+                }
+            }
+            MenuAction::OpenFolder(path) => {
+                if std::env::var_os("GTPROTO_NO_OPEN").is_some() {
+                    trace(&format!("folder: open {path} (not, GTPROTO_NO_OPEN)"));
+                } else {
+                    let _ = std::process::Command::new("explorer.exe").arg(&path).spawn();
+                }
+            }
+            MenuAction::Arrange => {
+                self.arranging = true;
+                trace("overlay: arrange");
+            }
+            MenuAction::Zoom => self.toggle_zoom(cx),
+            MenuAction::OwnTab => self.promote(m.pane, cx),
+            MenuAction::ClosePane => {
+                let _ = control(Request::Kill { id: m.pane });
+            }
+        }
+        self.refocus = true;
+        cx.notify();
+    }
+
+    /// Take a pane out of its split into a tab of its own, as the app's
+    /// promotePane.
+    fn promote(&mut self, id: u32, cx: &mut Context<Self>) {
+        let Some(i) = self.tab_of(id) else { return };
+        let t = &mut self.tabs[i];
+        if let Some(full) = t.zoomed.take() {
+            t.layout = full;
+        }
+        let Some(rest) = layout::drop_leaf(&t.layout, id) else { return };
+        t.layout = rest;
+        let first = layout::leaves(&t.layout)[0];
+        if t.focused == id {
+            t.focused = first;
+        }
+        // The tab keeps its identity unless the pane leaving carried it.
+        if t.id == id {
+            t.id = first;
+        }
+        self.tabs.insert(i + 1, Tab { id, layout: layout::leaf(id), focused: id, zoomed: None });
+        trace(&format!("panes: {id} to its own tab"));
+        self.save_state();
+        self.activate(i + 1, cx);
+    }
+
     fn close_overlays(&mut self, cx: &mut Context<Self>) {
         if self.arranging || self.shortcuts_open {
             trace(&format!("overlay: closed{}", if self.arranging { " arrange" } else { " shortcuts" }));
@@ -746,6 +872,31 @@ impl Workspace {
             "down" => Some(layout::Towards::Down),
             _ => None,
         };
+        if let Some(m) = self.menu.as_mut() {
+            let count = m.items.len();
+            match k.key.as_str() {
+                "escape" => {
+                    self.menu = None;
+                    self.refocus = true;
+                    cx.notify();
+                }
+                "up" if count > 0 => {
+                    m.sel = (m.sel + count - 1) % count;
+                    cx.notify();
+                }
+                "down" if count > 0 => {
+                    m.sel = (m.sel + 1) % count;
+                    cx.notify();
+                }
+                "enter" => {
+                    let i = m.sel;
+                    self.menu_choose(i, cx);
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
         if let Some(m) = self.restore_menu.as_mut() {
             let count = m.entries.len();
             match k.key.as_str() {
@@ -941,6 +1092,62 @@ impl Workspace {
             }))
             .child(div().flex_1())
             .child(button("arrange-done".into(), "Done (Esc)".into()).on_click(cx.listener(|ws, _e, _w, cx| ws.close_overlays(cx))))
+            .into_any_element()
+    }
+
+    /// The right-click menu, at the pointer.
+    fn context_menu(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let fg = self.theme.fg;
+        let Some(m) = self.menu.as_ref() else { return div().into_any_element() };
+        let count = m.items.len();
+        let rows = m.items.iter().enumerate().map(|(i, (label, action))| {
+            let danger = matches!(action, MenuAction::ClosePane);
+            let label: SharedString = label.clone().into();
+            div()
+                .id(("menu-row", i))
+                .role(Role::MenuItem)
+                .aria_label(label.clone())
+                .aria_position_in_set(i + 1)
+                .aria_size_of_set(count)
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded_sm()
+                .when(i == m.sel, |d| d.bg(alpha(fg, 0.12)))
+                .when(danger, |d| d.text_color(rgb(0xe06c75)))
+                .cursor_pointer()
+                .child(label)
+                .on_click(cx.listener(move |ws, _e, _w, cx| ws.menu_choose(i, cx)))
+        });
+        div()
+            .id("menu-veil")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|ws, _e, _w, cx| {
+                ws.menu = None;
+                ws.refocus = true;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("context-menu")
+                    .role(Role::Menu)
+                    .aria_label("Terminal menu")
+                    .absolute()
+                    .left(m.at.x)
+                    .top(m.at.y)
+                    .min_w(px(220.0))
+                    .p(px(4.0))
+                    .rounded_md()
+                    .bg(alpha(self.theme.bg, 1.0))
+                    .border_1()
+                    .border_color(alpha(fg, 0.25))
+                    .text_color(alpha(fg, 0.95))
+                    .text_size(px(12.0))
+                    .on_mouse_down(gpui::MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
+                    .children(rows),
+            )
             .into_any_element()
     }
 
@@ -1250,7 +1457,13 @@ impl Render for Workspace {
             None => root = root.bg(rgb(theme.bg)),
         }
         let arrange = self.arranging.then(|| self.arrange_bar(cx));
-        let overlay = if self.restore_menu.is_some() { Some(self.restore_list(cx)) } else { self.shortcuts_open.then(|| self.shortcut_list(cx)) };
+        let overlay = if self.menu.is_some() {
+            Some(self.context_menu(cx))
+        } else if self.restore_menu.is_some() {
+            Some(self.restore_list(cx))
+        } else {
+            self.shortcuts_open.then(|| self.shortcut_list(cx))
+        };
         let pills: Vec<SharedString> = self.parked.iter().map(|p| p.title.clone()).collect();
         let strip = strip.child(div().flex_1()).children(pills.into_iter().enumerate().map(|(i, title)| {
             div()
@@ -1320,6 +1533,7 @@ fn open_workspace(ids: Vec<u32>, cx: &mut App) -> Result<()> {
                 parked: Vec::new(),
                 titles: HashMap::new(),
                 titles_saved: Instant::now(),
+                menu: None,
             };
             // Parked sessions the daemon still has come back as pills.
             let path = restore::order_path(&state_dir());
