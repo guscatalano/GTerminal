@@ -50,7 +50,9 @@ public static IntPtr Find(int pid) {
   return found;
 }
 [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
-[DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool attach);
+[DllImport("user32.dll", SetLastError = true)] static extern bool AttachThreadInput(uint a, uint b, bool attach);
+// What the last chords did, for a check that saw one lose its modifiers.
+public static System.Collections.Generic.List<string> ChordLog = new System.Collections.Generic.List<string>();
 [DllImport("user32.dll")] static extern bool GetKeyboardState(byte[] s);
 [DllImport("user32.dll")] static extern bool SetKeyboardState(byte[] s);
 [DllImport("user32.dll")] static extern uint MapVirtualKey(uint c, uint t);
@@ -61,7 +63,8 @@ public static IntPtr Find(int pid) {
 // back after. Only the window's own thread is touched.
 public static void Chord(IntPtr h, uint vk, uint[] mods) {
   uint pid; uint target = GetWindowThreadProcessId(h, out pid); uint me = GetCurrentThreadId();
-  AttachThreadInput(me, target, true);
+  bool attached = AttachThreadInput(me, target, true);
+  int attachErr = attached ? 0 : Marshal.GetLastWin32Error();
   try {
     var saved = new byte[256]; GetKeyboardState(saved);
     var st = (byte[])saved.Clone(); foreach (var m in mods) st[m] = 0x80; SetKeyboardState(st);
@@ -83,12 +86,18 @@ public static void Chord(IntPtr h, uint vk, uint[] mods) {
     // window reads that state when it gets to the key, not when it was
     // posted. Right after a start it is busy for longer than a fixed 20 ms,
     // and a Ctrl+4 arrived as a plain 4 and was typed into the shell. So
-    // wait until it is taking messages again (a sent message is answered
-    // when it next pumps), and give the posted ones a moment after that.
-    IntPtr res; SendMessageTimeout(h, 0, IntPtr.Zero, IntPtr.Zero, 0x0002, 3000, out res);
-    System.Threading.Thread.Sleep(40);
+    // wait for the window to have read them. A sent message is answered
+    // when the window next asks for a message - before it is handed the
+    // posted ones waiting - so one answer only says it pumped, and the key
+    // could still be in the queue (a Ctrl+Shift+M was read as a plain m
+    // that way). Three answers in a row mean it has come back for more
+    // after taking the key and its release.
+    IntPtr res;
+    for (int i = 0; i < 3; i++) { SendMessageTimeout(h, 0, IntPtr.Zero, IntPtr.Zero, 0x0002, 3000, out res); System.Threading.Thread.Sleep(15); }
     foreach (var m in mods) PostMessage(h, m == 0x12u ? up : 0x0101u, new IntPtr(m), new IntPtr(unchecked((int)(1 | (MapVirtualKey(m, 0) << 16) | 0xC0000000u))));
     SetKeyboardState(saved);
+    ChordLog.Add(string.Format("vk {0:X} mods {1} attached {2} err {3}", vk, string.Join("+", System.Array.ConvertAll(mods, x => x.ToString("X"))), attached, attachErr));
+    if (ChordLog.Count > 40) ChordLog.RemoveAt(0);
   } finally { AttachThreadInput(me, target, false); }
 }
 // Characters as text input delivers them - the emoji panel, an IME's
@@ -742,7 +751,7 @@ $(Text $s)" }
   else { Pass "panes: split right in the same folder, Alt+arrows, split below, zoom, back as three panes in a new window, and a pane that exits collapses" }
   # An intermittent failure here once had Ctrl+Shift+M log nothing. If it
   # comes back, the keys gpui saw say whether the chord lost its modifiers.
-  if (-not $zoomIn) { Write-Host "  zoom keys: $(@(Get-Content $trace | Where-Object { $_ -match 'key "m"' } | Select-Object -Last 2) -join ' / ')" }
+  if (-not $zoomIn) { Write-Host "  zoom keys: $(@(Get-Content $trace | Where-Object { $_ -match 'key "m"' } | Select-Object -Last 2) -join ' / '); chords: $(@([Chk.W]::ChordLog | Select-Object -Last 6) -join ' / ')" }
 
   # 23. The rest of the app's pane and window keys, on #22's tab of two.
   # Ctrl+1 then Ctrl+9 lands on the last tab, whatever the count; Alt
@@ -1458,6 +1467,178 @@ $(Text $s)" }
   elseif (-not $quiet -or -not $gearAfter.Count) { Fail "update: a cleared version came back after a restart ('$quiet', plain gear $($gearAfter.Count)); config $cfg" }
   elseif (-not $openedTop -or $jumpedAgain) { Fail "update: without the dot the gear should open at the top ('$openedTop', '$jumpedAgain')" }
   else { Pass "update: a newer release puts a dot on the gear, which opens at Updates with its release page; clearing it keeps it cleared for that version" }
+
+  # 38. AI titles. A stand-in endpoint on this machine (Anthropic's shape)
+  # answers with five titles. The tab menu's "Suggest title…" lists the
+  # local guesses and "Ask AI"; asking sends the app's prompt and request
+  # and shows the five; picking one names the tab. With auto-titles on, an
+  # unnamed tab is named on its own, and a named one is left alone.
+  $aiPort = Get-Random -Minimum 20000 -Maximum 40000
+  $aiLog = Join-Path $Scratch "ai-requests.log"
+  Remove-Item $aiLog -ErrorAction SilentlyContinue
+  $aiJob = Start-Job -ArgumentList $aiPort, $aiLog -ScriptBlock {
+    param($port, $log)
+    $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $port); $l.Start()
+    while ($true) {
+      $c = $l.AcceptTcpClient()
+      try {
+        $s = $c.GetStream(); $s.ReadTimeout = 3000
+        $r = [System.IO.StreamReader]::new($s, [Text.Encoding]::UTF8)
+        $headers = @(); while ($null -ne ($line = $r.ReadLine()) -and $line -ne '') { $headers += $line }
+        $len = 0; foreach ($h in $headers) { if ($h -match '^content-length:\s*(\d+)') { $len = [int]$Matches[1] } }
+        $sb = [Text.StringBuilder]::new()
+        try { while ($sb.Length -lt $len) { $ch = $r.Read(); if ($ch -lt 0) { break }; [void]$sb.Append([char]$ch); if ([Text.Encoding]::UTF8.GetByteCount($sb.ToString()) -ge $len) { break } } } catch {}
+        Add-Content $log (($headers -join "`n") + "`n`n" + $sb.ToString() + "`n=====")
+        $body = '{"content":[{"type":"text","text":"1. Build server\n2. Logs\n3. Deploy\n4. Tests\n5. Notes"}],"stop_reason":"end_turn"}'
+        $bytes = [Text.Encoding]::UTF8.GetBytes($body)
+        $head = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nContent-Length: $($bytes.Length)`r`nConnection: close`r`n`r`n")
+        $s.Write($head, 0, $head.Length); $s.Write($bytes, 0, $bytes.Length); $s.Flush()
+      } catch {} finally { $c.Close() }
+    }
+  }
+  Start-Sleep -Milliseconds 2500
+  $aiCfg = '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0,"ai_base_url":"http://127.0.0.1:' + $aiPort + '"}'
+  Set-Content (Join-Path $state "config.json") $aiCfg
+  & $restart
+  $null = & $waitSince 'window open, tabs' 10000
+  Start-Sleep -Milliseconds 1200
+  $deadline = (Get-Date).AddSeconds(5)
+  do { Start-Sleep -Milliseconds 200; $tabRect0 = & $tabRect $script:hwnd 0 } until ($tabRect0 -or (Get-Date) -gt $deadline)
+  $menuSeen = [string](& $tabMenu $script:hwnd 0 '^Suggest title')
+  $sugg = [string](& $waitSince 'titles: suggested \[')
+  $items = if ($sugg -match 'suggested \[(.*)\]$') { @([regex]::Matches($Matches[1], '"([^"]*)"') | ForEach-Object { $_.Groups[1].Value }) } else { @() }
+  $askAt = -1; for ($k = 0; $k -lt $items.Count; $k++) { if ($items[$k] -match 'Ask AI for titles') { $askAt = $k; break } }
+  $mark = (Get-Content $trace).Count
+  if ($askAt -ge 0) {
+    for ($k = 0; $k -lt $askAt; $k++) { [Chk.W]::Chord($script:hwnd, 0x28, @()); Start-Sleep -Milliseconds 40 }
+    [Chk.W]::Chord($script:hwnd, 0x0D, @())
+  }
+  $gave = [string](& $waitSince 'titles: the model gave \[' 10000)
+  Start-Sleep -Milliseconds 300
+  [Chk.W]::Chord($script:hwnd, 0x0D, @())    # the first: Build server
+  $named = [string](& $waitSince 'titles: tab \d+ named "Build server"')
+  $namedId = if ($named -match 'tab (\d+) named') { [int]$Matches[1] } else { -1 }
+  $deadline = (Get-Date).AddSeconds(3)
+  do { Start-Sleep -Milliseconds 200; $onTab = (& $tabRect $script:hwnd 0).name } until ($onTab -eq 'Build server' -or (Get-Date) -gt $deadline)
+  $req = if (Test-Path $aiLog) { Get-Content $aiLog -Raw } else { '' }
+  # Auto-titles: a second tab with something in it, unnamed.
+  Press 0x54 @(0x11, 0x10)    # Ctrl+Shift+T
+  Start-Sleep -Milliseconds 1500
+  Type-Line "echo gt38-auto"
+  Start-Sleep -Milliseconds 800
+  Set-Content (Join-Path $state "config.json") ($aiCfg.TrimEnd('}') + ',"ai_auto_titles":true}')
+  $env:GTPROTO_AI_TICK_MS = "1000"
+  & $restart
+  $env:GTPROTO_AI_TICK_MS = $null
+  $auto = [string](& $waitSince 'titles: auto, tab \d+' 10000)
+  $autoId = if ($auto -match 'auto, tab (\d+)') { [int]$Matches[1] } else { -1 }
+  $autoNamed = [string](& $waitSince "titles: tab $autoId named `"Build server`"" 8000)
+  Start-Sleep -Milliseconds 2500
+  # Every unnamed tab once, one a tick; never twice, never the named one.
+  $autoIds = @(Get-Content $trace | Select-Object -Skip $mark | Where-Object { $_ -match 'titles: auto, tab (\d+)' } | ForEach-Object { [int]($_ -replace '.*auto, tab (\d+).*', '$1') })
+  Stop-Job $aiJob -ErrorAction SilentlyContinue; Remove-Job $aiJob -Force -ErrorAction SilentlyContinue
+  Set-Content (Join-Path $state "config.json") $std
+  if ($askAt -lt 0) { Fail "titles: Suggest title… had no Ask AI with an endpoint set: '$sugg'; tab menu '$menuSeen', tab $($tabRect0.name) of $($tabRect0.count); $(@(Get-Content $trace | Select-Object -Last 6) -join ' / ')" }
+  elseif (-not $gave) { Fail "titles: asking the model gave nothing: $(& $lastTrace 'titles: ')" }
+  elseif ($req -notmatch 'POST /v1/messages' -or $req -notmatch 'x-api-key: none' -or $req -notmatch 'anthropic-version: 2023-06-01' -or $req -notmatch 'You name terminal tabs' -or $req -notmatch 'Working directory: ') { Fail "titles: the request is not the app's: $($req.Substring(0, [math]::Min(600, $req.Length)))" }
+  elseif (-not $named -or $onTab -ne 'Build server') { Fail "titles: picking 'Build server' did not name the tab ('$named', tab says '$onTab')" }
+  elseif ($autoId -lt 0 -or $autoId -eq $namedId -or -not $autoNamed) { Fail "titles: auto-titles should name the unnamed tab only ('$auto', named before $namedId, '$autoNamed')" }
+  elseif (@($autoIds | Select-Object -Unique).Count -ne $autoIds.Count -or $autoIds -contains $namedId) { Fail "titles: auto-titles came back to a named tab: passes on [$($autoIds -join ', ')], named by hand $namedId" }
+  else { Pass "titles: Suggest title… with its guesses and Ask AI, the app's request, a pick names the tab, and auto-titles names only an unnamed tab" }
+
+  # 39. Remote control and pairing, against the app's own server. Settings'
+  # On starts it (a token made on the way in), on this machine only; the
+  # strip's badge says it is on. A device asking to pair is listed with its
+  # code; Allow hands it the token, and not before. Off closes the port.
+  $rport = Get-Random -Minimum 41000 -Maximum 50000
+  Set-Content (Join-Path $state "config.json") ('{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0,"remote_pairing":true,"remote_tls":false,"remote_port":' + $rport + '}')
+  & $restart
+  $null = & $waitSince 'window open, tabs' 10000
+  Start-Sleep -Milliseconds 800
+  $gear = & $waitEl '^Settings$'
+  if ($gear.Count) { & $clickEl $gear[0] }
+  $null = & $waitSince 'settings: open'
+  [Chk.W]::Text($script:hwnd, "remote control")
+  Start-Sleep -Milliseconds 600
+  $onBtn = & $waitEl '^On$'
+  $mark = (Get-Content $trace).Count
+  if ($onBtn.Count) { & $clickEl $onBtn[0] }
+  $listening = [string](& $waitSince "remote: remote_enabled = true; Listening on 127\.0\.0\.1 only, port $rport\." 5000)
+  $tok = [string]((Get-Content (Join-Path $state "config.json") -Raw | ConvertFrom-Json).remote_token)
+  $badge = & $waitEl '^Remote on$'
+  $start = $null; try { $start = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$rport/pair/start" -UserAgent 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)' -TimeoutSec 5 } catch { $startErr = $_.Exception.Message }
+  $timeline = @(); $waiting = @()
+  if ($start) {
+    foreach ($k in 1..16) {
+      Start-Sleep -Milliseconds 500
+      $all = @(& $byName $script:hwnd '.')
+      $waiting = @($all | Where-Object { $_.Current.Name -match ('^iPhone wants to connect\. Code on it: ' + $start.code + '$') })
+      $timeline += "$($k * 500)ms: $($all.Count) el, waiting $($waiting.Count), allow $(@($all | Where-Object { $_.Current.Name -eq 'Allow' }).Count), pairing row $(@($all | Where-Object { $_.Current.Name -eq 'Pairing from a device' }).Count)"
+      if ($waiting.Count) { break }
+    }
+  }
+  $treeAt = @(& $byName $script:hwnd '.')
+  $before = $null; if ($start) { try { $before = Invoke-RestMethod -Uri "http://127.0.0.1:$rport/pair/status?id=$($start.id)" -TimeoutSec 5 } catch {} }
+  $allow = & $waitEl '^Allow$'
+  $mark = (Get-Content $trace).Count
+  if ($allow.Count) { & $clickEl $allow[0] }
+  $allowed = [string](& $waitSince 'remote: allowed a device \(true\)')
+  $after = $null; if ($start) { try { $after = Invoke-RestMethod -Uri "http://127.0.0.1:$rport/pair/status?id=$($start.id)" -TimeoutSec 5 } catch {} }
+  $offBtn = & $waitEl '^Off$'
+  $mark = (Get-Content $trace).Count
+  if ($offBtn.Count) { & $clickEl $offBtn[0] }
+  $off = [string](& $waitSince 'remote: remote_enabled = false; Off\.')
+  Start-Sleep -Milliseconds 500
+  # A fresh TCP connection, not HTTP: a pooled keep-alive connection from
+  # the requests above says nothing about whether the port is still open.
+  $tcp = [System.Net.Sockets.TcpClient]::new()
+  try { $stillUp = $tcp.ConnectAsync("127.0.0.1", $rport).Wait(1500); $offSaid = if ($stillUp) { 'connected' } else { 'no answer' } } catch { $stillUp = $false; $offSaid = $_.Exception.InnerException.Message } finally { $tcp.Dispose() }
+  $badgeGone = -not @(& $byName $script:hwnd '^Remote on$').Count
+  [Chk.W]::Chord($script:hwnd, 0x1B, @()); Start-Sleep -Milliseconds 200; [Chk.W]::Chord($script:hwnd, 0x1B, @())
+  Set-Content (Join-Path $state "config.json") $std
+  if (-not $onBtn.Count -or -not $listening) { Fail "remote: On did not start the server on 127.0.0.1:$rport ('$listening'): $(& $lastTrace 'remote: ')" }
+  elseif ($tok.Length -lt 20) { Fail "remote: turning it on made no token ('$tok')" }
+  elseif (-not $badge.Count) { Fail "remote: the strip has no badge while it is on" }
+  elseif (-not $start -or -not $start.code) { Fail "remote: the device could not ask to pair: $startErr" }
+  elseif (-not $waiting.Count) { Fail "remote: the waiting device is not listed with its code $($start.code): $($timeline -join ' | '); $($treeAt.Count) elements, $((@($treeAt | Where-Object { $_.Current.Name } | Select-Object -Last 25 | ForEach-Object { '[' + $_.Current.Name + ']' })) -join ' '); trace $(& $lastTrace 'remote: ')" }
+  elseif ($before.state -ne 'waiting' -or $before.token) { Fail "remote: before Allow the device got '$($before.state)' $(if ($before.token) { 'and a token' })" }
+  elseif (-not $allowed -or $after.state -ne 'approved' -or $after.token -ne $tok) { Fail "remote: Allow did not hand over the token ('$allowed', state '$($after.state)')" }
+  elseif (-not $off -or $stillUp -or -not $badgeGone) { Fail "remote: Off did not close the port and drop the badge ('$off', still up $stillUp ($offSaid), badge gone $badgeGone)" }
+  else { Pass "remote: On starts the app's server with a new token on this machine only, the badge says so, a pairing device is listed with its code and gets the token only on Allow, and Off closes the port" }
+
+  # 40. The predictor's setting. "Smart dropdown" in settings is written as
+  # the app writes it, and the daemon's predictor takes it up in the next
+  # PowerShell it starts: a new tab's PSReadLine shows its list view.
+  Set-Content (Join-Path $state "config.json") '{"default_shell":"pwsh","restore_prompt":false,"grace_minutes":0}'
+  & $restart
+  $null = & $waitSince 'window open, tabs' 10000
+  Start-Sleep -Milliseconds 800
+  $gear = & $waitEl '^Settings$'
+  if ($gear.Count) { & $clickEl $gear[0] }
+  $null = & $waitSince 'settings: open'
+  [Chk.W]::Text($script:hwnd, "autocomplete")
+  Start-Sleep -Milliseconds 600
+  # Six choices: a dropdown, opened from its current value.
+  $opener = & $waitEl '^Autocomplete suggestions: Shell default$'
+  if ($opener.Count) { & $clickEl $opener[0] }
+  $listPill = & $waitEl '^Autocomplete suggestions: Smart dropdown \(history \+ GTerminal\)$'
+  $mark = (Get-Content $trace).Count
+  if ($listPill.Count) { & $clickEl $listPill[0] }
+  $setTo = [string](& $waitSince 'settings: prediction = "list"')
+  $saved = [string]((Get-Content (Join-Path $state "config.json") -Raw | ConvertFrom-Json).prediction)
+  [Chk.W]::Chord($script:hwnd, 0x1B, @()); Start-Sleep -Milliseconds 200; [Chk.W]::Chord($script:hwnd, 0x1B, @())
+  Start-Sleep -Milliseconds 400
+  Press 0x54 @(0x11, 0x10)    # Ctrl+Shift+T: a new PowerShell
+  Start-Sleep -Milliseconds 3500
+  Type-Line '"view=" + (Get-PSReadLineOption).PredictionViewStyle'
+  $s = Wait-Screen { param($s) (Text $s) -match 'view=\w+' } 8000
+  $view = if ((Text $s) -match 'view=(\w+)') { $Matches[1] } else { '' }
+  Type-Line "exit"
+  Start-Sleep -Milliseconds 800
+  Set-Content (Join-Path $state "config.json") $std
+  if (-not $listPill.Count -or -not $setTo -or $saved -ne 'list') { Fail "predictor: the setting did not take 'Smart dropdown' (pill $($listPill.Count), '$setTo', saved '$saved')" }
+  elseif ($view -ne 'ListView') { Fail "predictor: a new PowerShell has view '$view', wanted ListView. Screen: $((@((Screen).lines) | Where-Object { $_ } | Select-Object -Last 3) -join ' | ')" }
+  else { Pass "predictor: Smart dropdown is saved as the app saves it, and the next PowerShell the daemon starts shows its suggestions as a list" }
 
   # 27. The summon hotkey and the tray. A window with a hotkey set (one
   # nobody uses) registers it and puts up a tray icon that names it.

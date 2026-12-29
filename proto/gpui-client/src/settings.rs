@@ -153,6 +153,11 @@ pub const ROWS: &[Row] = &[
         ),
     },
     Row { section: "Tab titles", title: "Custom template", key: "title_template", kind: Kind::Text { placeholder: "{program} · {folder}" } },
+    Row { section: "AI titles", title: "API endpoint", key: "ai_base_url", kind: Kind::Text { placeholder: "blank = disabled" } },
+    Row { section: "AI titles", title: "API flavor", key: "ai_flavor", kind: Kind::Choice(&[("anthropic", "Anthropic-compatible"), ("openai", "OpenAI-compatible")], Store::Str { unset: "anthropic" }) },
+    Row { section: "AI titles", title: "API key", key: "ai_api_key", kind: Kind::Text { placeholder: "optional" } },
+    Row { section: "AI titles", title: "Model", key: "ai_model", kind: Kind::Text { placeholder: "claude-opus-5" } },
+    Row { section: "AI titles", title: "Auto-titles", key: "ai_auto_titles", kind: Kind::Choice(&[("off", "Off"), ("on", "On")], Store::Bool { on: "on", default: false }) },
     Row {
         section: "Sessions",
         title: "Default shell",
@@ -168,13 +173,45 @@ pub const ROWS: &[Row] = &[
             Store::Str { unset: "auto" },
         ),
     },
+    // The predictor itself is the daemon's (gterminal-core): it reads this
+    // when it starts a PowerShell, so a new tab takes the change.
+    Row {
+        section: "Sessions",
+        title: "Autocomplete suggestions",
+        key: "prediction",
+        kind: Kind::Choice(
+            &[
+                ("shell", "Shell default"),
+                ("inline", "Smart inline (history + GTerminal)"),
+                ("list", "Smart dropdown (history + GTerminal)"),
+                ("plugin-inline", "GTerminal only — inline"),
+                ("plugin-list", "GTerminal only — dropdown"),
+                ("off", "Off"),
+            ],
+            Store::Str { unset: "shell" },
+        ),
+    },
     Row { section: "Sessions", title: "Undo window (minutes)", key: "grace_minutes", kind: Kind::Number { min: 0, max: 120, default: 5 } },
 ];
 
 /// Rows the window draws itself, in the Updates section, being status
 /// rather than a setting.
 #[allow(dead_code)]
-pub const DRAWN: &[&str] = &["This build", "Update reminder", "Updating"];
+pub const DRAWN: &[&str] = &[
+    "This build",
+    "Update reminder",
+    "Updating",
+    "Remote control",
+    "Reachable from",
+    "Port",
+    "Address to open",
+    "Access token",
+    "Typing from the page",
+    "Encryption",
+    "Pairing from a device",
+    "Devices waiting to connect",
+    "Connected now",
+];
 
 /// The app's rows the prototype does not have yet, and why: the checklist.
 #[allow(dead_code)]
@@ -183,16 +220,7 @@ pub const PENDING: &[(&str, &str)] = &[
     ("Postcode", "weather is not in the status bar yet"),
     ("Country", "weather is not in the status bar yet"),
     ("Units", "weather is not in the status bar yet"),
-    ("Remote control", "remote control is later in Phase 3"),
-    ("Reachable from", "remote control is later in Phase 3"),
-    ("Port", "remote control is later in Phase 3"),
-    ("Address to open", "remote control is later in Phase 3"),
-    ("Access token", "remote control is later in Phase 3"),
-    ("Typing from the page", "remote control is later in Phase 3"),
-    ("Encryption", "remote control is later in Phase 3"),
-    ("Pairing from a device", "remote control is later in Phase 3"),
-    ("Devices waiting to connect", "remote control is later in Phase 3"),
-    ("Connected now", "remote control is later in Phase 3"),
+
     ("Update automatically", "installing stays the app's: the prototype only tells"),
     ("Versions", "installing stays the app's: the prototype only tells"),
     ("Custom themes", "an editor of its own; custom themes are read and drawn already"),
@@ -216,12 +244,8 @@ pub const PENDING: &[(&str, &str)] = &[
     ("Templates", "tab templates are not in the prototype"),
     ("Workspaces", "workspaces are not in the prototype"),
     ("Keep history (days)", "the history page is later in Phase 3"),
-    ("Autocomplete suggestions", "predictor hooks are later in Phase 3"),
-    ("API endpoint", "AI titles are later in Phase 3"),
-    ("API flavor", "AI titles are later in Phase 3"),
-    ("API key", "AI titles are later in Phase 3"),
-    ("Model", "AI titles are later in Phase 3"),
-    ("Auto-titles", "AI titles are later in Phase 3"),
+
+
     ("Log what this window does", "the prototype keeps its own trace, not ui.log"),
     ("Where the logs are", "the prototype keeps its own trace, not ui.log"),
     ("Rendering engine", "about the WebView2 engine, which the prototype does not use"),

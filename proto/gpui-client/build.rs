@@ -12,6 +12,16 @@ fn main() {
     copy("stats.rs");
     copy("nowplaying.rs");
     copy("update.rs");
+    // Remote control's server, with its page and the page's terminal
+    // engine, as the app's build.rs puts them beside it.
+    copy("remote.rs");
+    let out = Path::new(&std::env::var("OUT_DIR").unwrap()).to_path_buf();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for (from, to) in [("src-tauri/src/remote.html", "remote.html"), ("node_modules/@xterm/xterm/lib/xterm.js", "xterm.js"), ("node_modules/@xterm/xterm/css/xterm.css", "xterm.css")] {
+        let from = root.join(from);
+        println!("cargo:rerun-if-changed={}", from.display());
+        std::fs::copy(&from, out.join(to)).unwrap_or_else(|e| panic!("{}: {e}", from.display()));
+    }
     // The version the update check compares against: the app's, from
     // tauri.conf.json, as the app's own build.rs reads it.
     let conf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src-tauri/tauri.conf.json");
@@ -25,7 +35,7 @@ fn copy(name: &str) {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src-tauri/src").join(name);
     println!("cargo:rerun-if-changed={}", src.display());
     let text = std::fs::read_to_string(&src).unwrap_or_else(|e| panic!("src-tauri/src/{name}: {e}"));
-    let text = text.replace("crate::mux::", "gterminal_core::mux::");
+    let text = text.replace("crate::mux::", "gterminal_core::mux::").replace("use crate::mux;", "use gterminal_core::mux;").replace("include_str!(\"remote.html\")", "include_str!(concat!(env!(\"OUT_DIR\"), \"/remote.html\"))");
     // include! takes items only: the module's own //! doc becomes a plain
     // comment.
     let kept: Vec<String> = text

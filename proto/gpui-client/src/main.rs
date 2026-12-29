@@ -22,6 +22,7 @@
 //! benchmark that points LOCALAPPDATA somewhere else isolates both alike.
 #![windows_subsystem = "windows"]
 
+mod aititles;
 mod blocks;
 mod contrast;
 mod filelinks;
@@ -35,6 +36,7 @@ mod shortcuts;
 mod sidebar;
 mod status;
 mod playing;
+mod remotectl;
 mod settings;
 mod history;
 mod hints;
@@ -410,16 +412,19 @@ fn self_row(
         }
         settings::Kind::Text { placeholder } => {
             let typing = editing.filter(|(k, _)| *k == row.key).map(|(_, t)| t.clone());
+            // A key is shown as dots, as the app's password field shows it.
+            let secret = row.key == "ai_api_key";
+            let hide = |s: &str| if secret { "•".repeat(s.chars().count()) } else { s.to_string() };
             let shown = match &typing {
-                Some(t) => format!("{t}▏"),
+                Some(t) => format!("{}▏", hide(t)),
                 None if current.is_empty() => placeholder.to_string(),
-                None => current.clone(),
+                None => hide(&current),
             };
             let start = current.clone();
             pill(format!("set-{}-text", row.key), shown, typing.is_some())
                 .min_w(px(260.0))
                 .text_color(if current.is_empty() && typing.is_none() { alpha(fg, 0.4) } else { rgb(fg).into() })
-                .aria_label(SharedString::from(format!("{}: {}", row.title, typing.clone().unwrap_or(current.clone()))))
+                .aria_label(SharedString::from(format!("{}: {}", row.title, hide(&typing.clone().unwrap_or(current.clone())))))
                 .on_click(cx.listener(move |ws, _e, _w, cx| {
                     if let Some(p) = ws.settings.as_mut() {
                         p.editing = Some((row.key, start.clone()));
@@ -594,6 +599,12 @@ struct Workspace {
     /// Updates about it.
     update: Option<updates::Version>,
     update_note: SharedString,
+    /// AI titles: the tabs being asked about, and when each was last
+    /// looked at by auto-titles and what it showed then.
+    /// Remote control's last status, as the server reports it.
+    remote_status: Value,
+    ai_in_flight: std::collections::HashSet<u32>,
+    ai_last: HashMap<u32, (Instant, String)>,
     /// The window's own focus, for when no terminal can have it - the
     /// prompt, before any tab exists - or keys would go nowhere.
     focus: gpui::FocusHandle,
@@ -623,6 +634,10 @@ enum MenuAction {
     Unsplit(u32),
     Park(u32),
     CloseTab(u32),
+    /// "Suggest title…": the guesses for a tab, a guess picked, the model asked.
+    SuggestTitles(u32),
+    PickTitle(u32, String),
+    AskAi(u32),
 }
 
 /// The app's terminal menu, in its order: Copy then Paste on top (hands,
@@ -741,7 +756,7 @@ impl Workspace {
     fn open_tab_menu(&mut self, i: usize, at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
         let Some(t) = self.tabs.get(i) else { return };
         let (id, focused, panes) = (t.id, t.focused, layout::leaves(&t.layout).len());
-        let mut items = vec![("Rename tab".to_string(), MenuAction::Rename(id))];
+        let mut items = vec![("Rename tab".to_string(), MenuAction::Rename(id)), ("Suggest title…".to_string(), MenuAction::SuggestTitles(id))];
         if let Some(pid) = self.panes.get(&focused).and_then(|p| p.info.as_ref()).and_then(|i| i.pid) {
             items.push((format!("Shell PID {pid} — copy"), MenuAction::Copy(pid.to_string())));
         }
@@ -826,6 +841,95 @@ impl Workspace {
         self.active = 0;
         self.refocus = true;
         cx.notify();
+    }
+
+    /// What a tab's focused pane is doing, for titles: its folder, its
+    /// programs, the last of its output, and the title its shell set.
+    fn title_inputs(&self, id: u32, lines: usize, cx: &App) -> Option<(String, Vec<String>, String, String)> {
+        let t = self.tabs.iter().find(|t| t.id == id)?;
+        let p = self.panes.get(&t.focused)?;
+        let (cwd, running) = p.info.as_ref().map(|i| (i.cwd.clone(), i.running.clone())).unwrap_or_default();
+        Some((cwd, running, aititles::tail(&p.view.read(cx).all_text(), lines), p.raw.clone()))
+    }
+
+    /// The app's picker: guesses at once, and "Ask AI" when an endpoint is set.
+    fn suggest_titles(&mut self, id: u32, at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        let Some((cwd, running, tail, raw)) = self.title_inputs(id, 30, cx) else { return };
+        let mut items: Vec<(String, MenuAction)> = aititles::heuristic(&cwd, &running, &tail, &raw).into_iter().map(|t| (t.clone(), MenuAction::PickTitle(id, t))).collect();
+        if aititles::endpoint(&mux::read_config()).is_some() {
+            items.push(("✨ Ask AI for titles…".into(), MenuAction::AskAi(id)));
+        }
+        trace(&format!("titles: suggested {:?}", items.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>()));
+        if !items.is_empty() {
+            let pane = self.tabs.iter().find(|t| t.id == id).map(|t| t.focused).unwrap_or(id);
+            self.menu = Some(Menu { pane, at, items, sel: 0, note: None });
+        }
+        cx.notify();
+    }
+
+    /// A picked title is a name given by hand, as a rename is.
+    fn pick_title(&mut self, id: u32, title: &str, cx: &mut Context<Self>) {
+        restore::set_name(&restore::order_path(&state_dir()), id, title);
+        self.names.insert(id, title.to_string());
+        trace(&format!("titles: tab {id} named {title:?}"));
+        cx.notify();
+    }
+
+    /// Ask the model, off the UI thread. Asked from the menu, its five come
+    /// back as a menu; asked by auto-titles, the first is taken.
+    fn ask_ai(&mut self, id: u32, at: gpui::Point<gpui::Pixels>, auto: bool, cx: &mut Context<Self>) {
+        let Some(e) = aititles::endpoint(&mux::read_config()) else { return };
+        if !self.ai_in_flight.insert(id) {
+            return;
+        }
+        let Some((cwd, running, tail, _)) = self.title_inputs(id, 30, cx) else {
+            self.ai_in_flight.remove(&id);
+            return;
+        };
+        let context = aititles::context(&cwd, &running, &tail);
+        cx.spawn(async move |this, cx| {
+            let got = cx.background_executor().spawn(async move { aititles::fetch(&e, &context) }).await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.ai_in_flight.remove(&id);
+                match got {
+                    Ok(titles) if titles.is_empty() => trace("titles: the model gave none"),
+                    Ok(titles) => {
+                        trace(&format!("titles: the model gave {titles:?}"));
+                        if auto {
+                            ws.pick_title(id, &titles[0], cx);
+                        } else {
+                            let pane = ws.tabs.iter().find(|t| t.id == id).map(|t| t.focused).unwrap_or(id);
+                            let items = titles.into_iter().map(|t| (t.clone(), MenuAction::PickTitle(id, t))).collect();
+                            ws.menu = Some(Menu { pane, at, items, sel: 0, note: None });
+                            cx.notify();
+                        }
+                    }
+                    Err(err) => trace(&format!("titles: AI titles failed: {err}")),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Auto-titles: at most one tab a tick, never one named by hand, and
+    /// only one whose output changed since it was last looked at.
+    fn auto_title_tick(&mut self, cx: &mut Context<Self>) {
+        if !aititles::auto_on(&mux::read_config()) {
+            return;
+        }
+        let now = Instant::now();
+        let ids: Vec<u32> = self.tabs.iter().map(|t| t.id).collect();
+        for id in ids {
+            let Some((_, _, tail, _)) = self.title_inputs(id, 10, cx) else { continue };
+            let last = self.ai_last.get(&id).map(|(at, t)| (*at, t.as_str()));
+            if !aititles::auto_due(self.names.contains_key(&id), &tail, last, now) {
+                continue;
+            }
+            self.ai_last.insert(id, (now, tail));
+            trace(&format!("titles: auto, tab {id}"));
+            self.ask_ai(id, gpui::point(px(0.0), px(0.0)), true, cx);
+            return;
+        }
     }
 
     fn commit_rename(&mut self, cx: &mut Context<Self>) {
@@ -1272,6 +1376,9 @@ impl Workspace {
                 self.renaming = Some((id, now));
             }
             MenuAction::MoveTo(id, n) => self.move_tab_to(id, n, cx),
+            MenuAction::SuggestTitles(id) => self.suggest_titles(id, m.at, cx),
+            MenuAction::PickTitle(id, title) => self.pick_title(id, &title, cx),
+            MenuAction::AskAi(id) => self.ask_ai(id, m.at, false, cx),
             MenuAction::Unsplit(id) => {
                 let others: Vec<u32> = self.tabs.iter().find(|t| t.id == id).map(|t| layout::leaves(&t.layout).into_iter().filter(|l| *l != id).collect()).unwrap_or_default();
                 for o in others {
@@ -2416,6 +2523,211 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Change a remote setting: written, then the server put in step with
+    /// it at once, as the app's apply() does.
+    fn remote_set(&mut self, key: &str, value: Value, cx: &mut Context<Self>) {
+        let mut config = mux::read_config();
+        if !config.is_object() {
+            config = serde_json::json!({});
+        }
+        config[key] = value;
+        // Turned on with no token: one is made on the way in, rather than
+        // a switch that turns nothing on until another button is found.
+        if remotectl::on(&config) && remotectl::token(&config).is_empty() {
+            config["remote_token"] = remotectl::server::new_token().into();
+        }
+        if let Err(e) = mux::write_config(&config) {
+            trace(&format!("remote: could not save: {e}"));
+            return;
+        }
+        self.remote_status = remotectl::server::sync(&config);
+        trace(&format!("remote: {key} = {}; {}", config[key], remotectl::status_line(&config, &self.remote_status)));
+        cx.notify();
+    }
+
+    /// The Remote control section, the app's rows in its order.
+    fn remote_rows(&self, query: &str, fg: u32, accent: u32, cx: &mut Context<Self>) -> Vec<(&'static str, gpui::AnyElement)> {
+        let config = mux::read_config();
+        let st = self.remote_status.clone();
+        let q = query.trim().to_lowercase();
+        let on = remotectl::on(&config);
+        let row = |title: &'static str, desc: String, control: gpui::AnyElement| {
+            div()
+                .id(SharedString::from(format!("set-row-{title}")))
+                .role(Role::Group)
+                .aria_label(title)
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(16.0))
+                .py(px(8.0))
+                .border_b_1()
+                .border_color(alpha(fg, 0.06))
+                .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).child(div().child(title)).when(!desc.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(alpha(fg, 0.55)).child(desc))))
+                .child(div().w(px(330.0)).flex_shrink_0().flex().flex_col().gap(px(4.0)).child(control))
+                .into_any_element()
+        };
+        let button = move |id: SharedString, label: SharedString, lit: bool| {
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(label.clone())
+                .px(px(9.0))
+                .py(px(3.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(if lit { alpha(accent, 0.9) } else { alpha(fg, 0.15) })
+                .bg(if lit { alpha(accent, 0.25) } else { alpha(fg, 0.04) })
+                .cursor_pointer()
+                .child(label)
+        };
+        let note = |text: String| div().text_size(px(11.5)).text_color(alpha(fg, 0.6)).child(text).into_any_element();
+        let choice = |key: &'static str, opts: &'static [(&'static str, &'static str, bool)], now: bool, cx: &mut Context<Self>| {
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(4.0))
+                .children(opts.iter().map(|(label, _, value)| {
+                    let value = *value;
+                    button(SharedString::from(format!("remote-{key}-{label}")), SharedString::from(*label), now == value).on_click(cx.listener(move |ws, _e, _w, cx| ws.remote_set(key, value.into(), cx)))
+                }))
+                .into_any_element()
+        };
+        let mut out: Vec<(&'static str, gpui::AnyElement)> = Vec::new();
+
+        let c = div().flex().flex_col().gap(px(4.0)).child(choice("remote_enabled", &[("Off", "", false), ("On", "", true)], on, cx)).child(note(remotectl::status_line(&config, &st)));
+        out.push(("Remote control", row("Remote control", remotectl::remote_description(), c.into_any_element())));
+
+        let lan = remotectl::bind(&config) == "lan";
+        let c = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(button("remote-bind-local".into(), "This machine only (127.0.0.1)".into(), !lan).on_click(cx.listener(|ws, _e, _w, cx| ws.remote_set("remote_bind", "local".into(), cx))))
+                    .child(button("remote-bind-lan".into(), "Every address on this machine (0.0.0.0)".into(), lan).on_click(cx.listener(|ws, _e, _w, cx| ws.remote_set("remote_bind", "lan".into(), cx)))),
+            )
+            .child(note(remotectl::bind_consequence(remotectl::bind(&config)).into()));
+        out.push(("Reachable from", row("Reachable from", remotectl::BIND_DESCRIPTION.into(), c.into_any_element())));
+
+        let port = remotectl::port(&config);
+        let c = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(button("remote-port-less".into(), "−".into(), false).aria_label("Port: less").on_click(cx.listener(move |ws, _e, _w, cx| ws.remote_set("remote_port", (port.saturating_sub(1).max(1024) as u64).into(), cx))))
+            .child(div().id("remote-port").role(Role::Label).aria_label(SharedString::from(format!("Port: {port}"))).child(port.to_string()))
+            .child(button("remote-port-more".into(), "+".into(), false).aria_label("Port: more").on_click(cx.listener(move |ws, _e, _w, cx| ws.remote_set("remote_port", (port.saturating_add(1) as u64).into(), cx))));
+        out.push(("Port", row("Port", remotectl::PORT_DESCRIPTION.into(), c.into_any_element())));
+
+        let token = remotectl::token(&config).to_string();
+        let addresses = if on && st["running"] == true { remotectl::addresses(&st, &token) } else { Vec::new() };
+        let c = if addresses.is_empty() {
+            div().child(note("Nothing is being served.".into()))
+        } else {
+            let first = addresses[0].clone();
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .children(addresses.iter().map(|a| div().text_size(px(11.5)).font_family(self.theme.font_family.clone()).child(a.clone())))
+                .child(button("remote-copy-address".into(), "Copy address".into(), false).on_click(cx.listener(move |_ws, _e, _w, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(first.clone()));
+                    trace("remote: address copied");
+                })))
+        };
+        out.push(("Address to open", row("Address to open", settings::description("Address to open").to_string(), c.into_any_element())));
+
+        let c = if token.is_empty() {
+            div().child(note("None yet - turning this on generates one.".into()))
+        } else {
+            let t = token.clone();
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(div().font_family(self.theme.font_family.clone()).child(remotectl::mask(&token)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(4.0))
+                        .child(button("remote-copy-token".into(), "Copy".into(), false).on_click(cx.listener(move |_ws, _e, _w, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(t.clone()));
+                            trace("remote: token copied");
+                        })))
+                        // Every page open on the old token loses its access at once.
+                        .child(button("remote-regenerate".into(), "Regenerate".into(), false).on_click(cx.listener(|ws, _e, _w, cx| ws.remote_set("remote_token", remotectl::server::new_token().into(), cx)))),
+                )
+        };
+        out.push(("Access token", row("Access token", settings::description("Access token").to_string(), c.into_any_element())));
+
+        let c = choice("remote_input", &[("Read-only", "", false), ("Allow typing", "", true)], remotectl::input(&config), cx);
+        out.push(("Typing from the page", row("Typing from the page", settings::description("Typing from the page").to_string(), c)));
+        let c = choice("remote_tls", &[("Encrypt with HTTPS", "", true), ("Serve in the clear (HTTP)", "", false)], remotectl::tls(&config), cx);
+        out.push(("Encryption", row("Encryption", settings::description("Encryption").to_string(), c)));
+        let pairing = remotectl::pairing(&config);
+        let c = div().flex().flex_col().gap(px(4.0)).child(choice("remote_pairing", &[("Off", "", false), ("Allow devices to ask", "", true)], pairing, cx)).child(note(remotectl::pairing_consequence(pairing).into()));
+        out.push(("Pairing from a device", row("Pairing from a device", settings::description("Pairing from a device").to_string(), c.into_any_element())));
+
+        let pending = if on && pairing { remotectl::server::pending_pairs() } else { Vec::new() };
+        let c = if !on {
+            div().child(note("Remote control is off, so nothing can ask to connect.".into()))
+        } else if !pairing {
+            div().child(note("Pairing is off, so no device can ask to connect.".into()))
+        } else if pending.is_empty() {
+            div().child(note("No device is waiting.".into()))
+        } else {
+            div().flex().flex_col().gap(px(6.0)).children(pending.iter().enumerate().map(|(i, p)| {
+                let (a, d) = (p["id"].as_str().unwrap_or("").to_string(), p["id"].as_str().unwrap_or("").to_string());
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(div().id(("remote-pending", i)).role(Role::Group).aria_label(SharedString::from(remotectl::describe_pending(p))).child(remotectl::describe_pending(p)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(4.0))
+                            .child(button(SharedString::from(format!("remote-allow-{i}")), "Allow".into(), true).on_click(cx.listener(move |_ws, _e, _w, cx| {
+                                let ok = remotectl::server::approve_pair(&a);
+                                trace(&format!("remote: allowed a device ({ok})"));
+                                cx.notify();
+                            })))
+                            .child(button(SharedString::from(format!("remote-deny-{i}")), "Deny".into(), false).on_click(cx.listener(move |_ws, _e, _w, cx| {
+                                let ok = remotectl::server::reject_pair(&d);
+                                trace(&format!("remote: denied a device ({ok})"));
+                                cx.notify();
+                            }))),
+                    )
+            }))
+        };
+        out.push(("Devices waiting to connect", row("Devices waiting to connect", settings::description("Devices waiting to connect").to_string(), c.into_any_element())));
+
+        let now = remotectl::now_ms();
+        let who: Vec<String> = st["who"].as_array().map(|w| w.iter().map(|v| remotectl::describe_viewer(v, now)).collect()).unwrap_or_default();
+        let refused = remotectl::describe_refused(&st["refused"], now);
+        let c = div()
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .when(!on, |d| d.child(note("Nothing can connect while this is off.".into())))
+            .when(on && who.is_empty(), |d| d.child(note("Nobody is connected.".into())))
+            .children(who.into_iter().map(|w| div().text_size(px(11.5)).child(w)))
+            .when(!refused.is_empty(), |d| d.child(note(refused)));
+        out.push(("Connected now", row("Connected now", settings::description("Connected now").to_string(), c.into_any_element())));
+
+        out.retain(|(t, _)| q.is_empty() || t.to_lowercase().contains(&q) || "remote control".contains(&q));
+        out
+    }
+
     /// The Updates section: what this is, the reminder's off switch while
     /// the dot shows, and what the check found, with its release page.
     fn update_rows(&self, query: &str, fg: u32, cx: &mut Context<Self>) -> Vec<(&'static str, gpui::AnyElement)> {
@@ -2503,7 +2815,11 @@ impl Workspace {
                     .iter()
                     .filter(|r| r.section == *section && settings::shown(r, &config) && settings::matches(r, &query, &settings::labels(r, &themes)))
                     .collect();
-                let drawn = if *section == "Updates" { self.update_rows(&query, fg, cx) } else { Vec::new() };
+                let drawn = match *section {
+                    "Updates" => self.update_rows(&query, fg, cx),
+                    "Remote control" => self.remote_rows(&query, fg, accent, cx),
+                    _ => Vec::new(),
+                };
                 if rows.is_empty() && drawn.is_empty() {
                     continue;
                 }
@@ -3312,6 +3628,39 @@ impl Render for Workspace {
                 .child(title)
                 .on_click(cx.listener(move |ws, _e, _w, cx| ws.unpark(i, cx)))
         }));
+        // While remote control is on, the strip says so: the badge is the
+        // warning that a port onto these shells is open. A click opens its
+        // setting.
+        let strip = strip.children(remotectl::badge(&mux::read_config(), &self.remote_status).map(|(text, level, title)| {
+            let color = match level {
+                "watched" => rgb(0xe06c75),
+                "wide" => rgb(0xd19a66),
+                _ => rgb(theme.accent),
+            };
+            div()
+                .id("remote-badge")
+                .role(Role::Button)
+                .aria_label(SharedString::from(text.clone()))
+                .tooltip(move |_w, cx| cx.new(|_| TabGhost(title.clone().into())).into())
+                .flex()
+                .items_center()
+                .my(px(6.0))
+                .mr(px(6.0))
+                .px(px(8.0))
+                .rounded_full()
+                .border_1()
+                .border_color(color)
+                .text_color(color)
+                .text_size(px(11.0))
+                .cursor_pointer()
+                .child(text)
+                .on_click(cx.listener(|ws, _e, window, cx| {
+                    ws.open_settings(window, cx);
+                    if let Some(p) = ws.settings.as_mut() {
+                        p.jump = Some("Remote control");
+                    }
+                }))
+        }));
         // The shortcuts button, History and the gear, as the app's
         // title-bar buttons.
         let strip = strip.child(
@@ -3461,6 +3810,8 @@ fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut 
                 if let Some(h) = hwnd_of(window) {
                     summon::hide(h);
                     trace("close: hidden to the tray");
+                    // No window, no warning on screen: the server pauses.
+                    remotectl::server::set_windows(0);
                     return false;
                 }
             }
@@ -3505,12 +3856,45 @@ fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut 
                 shortcuts_bubble: false,
                 update: None,
                 update_note: "Checking for a newer version…".into(),
+                remote_status: Value::Null,
+                ai_in_flight: Default::default(),
+                ai_last: HashMap::new(),
                 track: None,
                 track_fetched: false,
                 cover: None,
             };
             trace(&format!("window number {number}"));
             ws.first_run(cx);
+            // Remote control, if it is on: the server runs while a window
+            // shows, as the app's does. While settings is open its rows
+            // are kept current (a device asking, someone connecting).
+            remotectl::server::set_windows(1);
+            ws.remote_status = remotectl::server::status();
+            if remotectl::on(&mux::read_config()) {
+                trace(&format!("remote: {}", remotectl::status_line(&mux::read_config(), &ws.remote_status)));
+            }
+            cx.spawn(async move |this, cx| loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(1000)).await;
+                let ok = this.update(cx, |ws, cx| {
+                    if remotectl::on(&mux::read_config()) {
+                        ws.remote_status = remotectl::server::status();
+                        cx.notify();
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            })
+            .detach();
+            // Auto-titles, every two minutes (GTPROTO_AI_TICK_MS for checks).
+            cx.spawn(async move |this, cx| loop {
+                let every = std::env::var("GTPROTO_AI_TICK_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(aititles::AUTO_TICK_SECS * 1000);
+                cx.background_executor().timer(std::time::Duration::from_millis(every)).await;
+                if this.update(cx, |ws, cx| ws.auto_title_tick(cx)).is_err() {
+                    break;
+                }
+            })
+            .detach();
             // Is a newer one out? After the window has settled (restoring
             // sessions matters more), off the UI thread, and never
             // installing anything: the dot on the gear says it.
@@ -3691,9 +4075,11 @@ fn on_summon(ask: summon::Ask, cx: &mut App) {
             if ask == summon::Ask::Toggle && summon::visible(h) && summon::in_front(h) {
                 summon::hide(h);
                 trace("summon: hid the window");
+                remotectl::server::set_windows(0);
             } else {
                 summon::show(h);
                 trace("summon: showed the window");
+                remotectl::server::set_windows(1);
             }
         }
     }
