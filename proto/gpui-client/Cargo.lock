@@ -1963,6 +1963,7 @@ dependencies = [
  "gpui_platform",
  "gterminal-core",
  "parking_lot",
+ "regex",
  "serde_json",
 ]
 

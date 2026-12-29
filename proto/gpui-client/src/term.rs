@@ -121,6 +121,16 @@ pub struct TermView {
     find_counted: std::time::Instant,
     /// The `clickable_links` setting.
     clickable_links: bool,
+    /// The `file_links` setting, and the editor that opens them.
+    file_links: bool,
+    editor_command: String,
+    /// The shell's folder, from its prompt's OSC 9;9, for relative paths.
+    cwd: String,
+    /// The end of the last read, in case an OSC 9;9 was split across two.
+    cwd_tail: Vec<u8>,
+    /// Whether a path is a file, as asked while hovering: the pointer
+    /// crossing a row asks again on every move otherwise.
+    exists: std::collections::HashMap<String, bool>,
     /// The link under the pointer, underlined, and opened by a click.
     hover_link: Option<links::Link>,
     /// Of the last press: only a single click opens a link, so a double
@@ -147,6 +157,9 @@ pub struct Style {
     pub ctrl_f_find: bool,
     /// The `clickable_links` setting: a click opens a link.
     pub clickable_links: bool,
+    /// The `file_links` setting, and `editor_command` (empty: VS Code).
+    pub file_links: bool,
+    pub editor_command: String,
     pub cols: usize,
     pub rows: usize,
 }
@@ -199,6 +212,11 @@ impl TermView {
             ctrl_f_find: style.ctrl_f_find,
             find: None,
             clickable_links: style.clickable_links,
+            file_links: style.file_links,
+            editor_command: style.editor_command,
+            cwd: String::new(),
+            cwd_tail: Vec::new(),
+            exists: Default::default(),
             hover_link: None,
             clicks: 0,
             find_counted: std::time::Instant::now(),
@@ -228,6 +246,18 @@ impl TermView {
     }
 
     fn feed(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        if self.file_links {
+            let mut seen = std::mem::take(&mut self.cwd_tail);
+            seen.extend_from_slice(bytes);
+            if let Some(dir) = crate::filelinks::parse_cwd(&String::from_utf8_lossy(&seen)) {
+                if dir != self.cwd {
+                    crate::trace(&format!("cwd: {dir}"));
+                    self.cwd = dir;
+                    self.exists.clear();
+                }
+            }
+            self.cwd_tail = seen[seen.len().saturating_sub(512)..].to_vec();
+        }
         {
             // Command marks are read in step with the parsing: the terminal
             // takes everything up to a mark, and the mark belongs to the row
@@ -620,7 +650,10 @@ impl TermView {
         if self.clicks == 1 && !dragged {
             if let Some(link) = self.link_under(e.position, e.modifiers.shift) {
                 self.term.lock().selection = None;
-                open_link(&link.url, cx);
+                match link.file {
+                    Some((line, col)) => open_file(&self.editor_command, &link.url, line, col),
+                    None => open_link(&link.url, cx),
+                }
                 cx.notify();
             }
         }
@@ -628,12 +661,25 @@ impl TermView {
 
     /// The link at a point of the view, when links are on and the mouse is
     /// not the program's.
-    fn link_under(&self, pos: Point<Pixels>, shift: bool) -> Option<links::Link> {
-        if !self.clickable_links || self.reporting(shift) {
+    fn link_under(&mut self, pos: Point<Pixels>, shift: bool) -> Option<links::Link> {
+        if self.reporting(shift) {
             return None;
         }
         let (point, ..) = self.point_at(pos)?;
-        links::link_at(&self.term.lock(), point)
+        let term = self.term.lock();
+        if self.clickable_links {
+            if let Some(l) = links::link_at(&term, point) {
+                return Some(l);
+            }
+        }
+        if !self.file_links {
+            return None;
+        }
+        if self.exists.len() > 256 {
+            self.exists.clear();
+        }
+        let exists = &mut self.exists;
+        links::file_link_at(&term, point, &self.cwd, |p| *exists.entry(p.to_string()).or_insert_with(|| std::path::Path::new(p).is_file()))
     }
 
     /// Right click: copy if something is selected, paste otherwise - the
@@ -982,6 +1028,26 @@ fn open_link(url: &str, cx: &mut Context<TermView>) {
     }
     crate::trace(&format!("link: open {url}"));
     cx.open_url(url);
+}
+
+/// Open a file at a line in the editor: the program run directly, with no
+/// shell between, so a path with spaces needs no quoting. With
+/// GTPROTO_NO_OPEN it is only logged.
+fn open_file(template: &str, file: &str, line: u32, col: Option<u32>) {
+    let Some((program, args)) = crate::filelinks::editor_argv(template, file, line, col) else { return };
+    if std::env::var_os("GTPROTO_NO_OPEN").is_some() {
+        crate::trace(&format!("file: open {program} {args:?} (not, GTPROTO_NO_OPEN)"));
+        return;
+    }
+    if !std::path::Path::new(file).is_file() {
+        crate::trace(&format!("file: {file} is not a file"));
+        return;
+    }
+    use std::os::windows::process::CommandExt;
+    match std::process::Command::new(&program).args(&args).creation_flags(0x0800_0000).spawn() {
+        Ok(_) => crate::trace(&format!("file: opened {file}:{line}")),
+        Err(e) => crate::trace(&format!("file: could not run {program}: {e}")),
+    }
 }
 
 /// The find bar, over the top right of the terminal: the query with a

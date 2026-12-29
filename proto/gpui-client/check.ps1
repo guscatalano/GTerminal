@@ -581,6 +581,36 @@ $(Text $s)" }
     elseif (-not $selected -or $afterDrag -ne 1) { Fail "links: a drag selected '$selected' and opens went to $afterDrag; wanted a selection and no open" }
     else { Pass "links: hover finds the URL and only the URL, a click opens it, a drag selects it instead" }
   }
+
+  # 20. File links. In a folder with src\demo.ts in it, a relative
+  # `src/demo.ts:7:3` is a link to that file (resolved against the folder
+  # the prompt reported), `src/missing.ts:4` is not, and a click runs the
+  # editor at the line (logged, not run).
+  $proj = Join-Path $Scratch "proj"; New-Item -ItemType Directory -Force (Join-Path $proj "src") | Out-Null
+  Set-Content (Join-Path $proj "src\demo.ts") "// a file for check 20"
+  $full = Join-Path $proj "src\demo.ts"
+  Type-Line "cd '$proj'"
+  Type-Line ('"error at src/de' + 'mo.ts:7:3 and src/mis' + 'sing.ts:4"')
+  $want = "error at src/demo.ts:7:3 and src/missing.ts:4"
+  $s = Wait-Screen { param($s) @($s.lines | Where-Object { $_ -eq $want }).Count -ge 1 } 5000
+  $row = [array]::IndexOf([string[]]$s.lines, $want)
+  if ($row -lt 0) { Fail "file links: the line never drew`n$(Text $s)" }
+  else {
+    $on = CellXY $s 14 $row; $off = CellXY $s 34 $row
+    [void][Chk.W]::PostMessage($script:hwnd, 0x200, [IntPtr]0, (LParam $on[0] $on[1]))
+    $deadline = (Get-Date).AddSeconds(2); do { Start-Sleep -Milliseconds 100; $hovered = & $found $on } until ($hovered -or (Get-Date) -gt $deadline)
+    [void][Chk.W]::PostMessage($script:hwnd, 0x200, [IntPtr]0, (LParam $off[0] $off[1]))
+    $deadline = (Get-Date).AddSeconds(2); do { Start-Sleep -Milliseconds 100; $missing = & $found $off } until ($missing -or (Get-Date) -gt $deadline)
+    Start-Sleep -Milliseconds 600
+    [void][Chk.W]::PostMessage($script:hwnd, 0x201, [IntPtr]1, (LParam $on[0] $on[1]))
+    Start-Sleep -Milliseconds 60
+    [void][Chk.W]::PostMessage($script:hwnd, 0x202, [IntPtr]0, (LParam $on[0] $on[1]))
+    $deadline = (Get-Date).AddSeconds(2); do { Start-Sleep -Milliseconds 100; $ran = Get-Content $trace | Where-Object { $_ -match 'file: open' } | Select-Object -Last 1 } until ($ran -or (Get-Date) -gt $deadline)
+    if ($hovered -ne $full) { Fail "file links: hovering src/demo.ts found '$hovered', wanted $full. $(Get-Content $trace | Where-Object { $_ -match 'cwd:' } | Select-Object -Last 1)" }
+    elseif ($missing -ne 'none') { Fail "file links: a file that is not there was offered: '$missing'" }
+    elseif ($ran -notmatch [regex]::Escape("code [`"-g`", `"$($full.Replace('\','\\')):7:3`"]")) { Fail "file links: the click ran '$ran', wanted code -g $($full):7:3" }
+    else { Pass "file links: a path that is there opens at its line in the editor, one that is not is plain text" }
+  }
 } finally {
   foreach ($id in $started) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
   if ($null -ne $savedClip) { Set-Clipboard -Value $savedClip }

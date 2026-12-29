@@ -13,7 +13,10 @@ use alacritty_terminal::term::Term;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Link {
+    /// A web link, or for a file link the resolved path.
     pub url: String,
+    /// A file link's place: opened in the editor, not the browser.
+    pub file: Option<(u32, Option<u32>)>,
     /// First and last cell, inclusive; across rows when it wraps.
     pub start: Point,
     pub end: Point,
@@ -89,13 +92,28 @@ pub fn link_at<T>(term: &Term<T>, at: Point) -> Option<Link> {
         let same = |p: &Point| grid[*p].hyperlink().is_some_and(|o| o.id() == h.id() && o.uri() == h.uri());
         let first = (0..=here).rev().take_while(|&k| same(&points[k])).last()?;
         let last = (here..points.len()).take_while(|&k| same(&points[k])).last()?;
-        return Some(Link { url: h.uri().to_string(), start: points[first], end: points[last] });
+        return Some(Link { url: h.uri().to_string(), file: None, start: points[first], end: points[last] });
     }
 
     urls(&text)
         .into_iter()
         .find(|&(s, e)| (s..e).contains(&here))
-        .map(|(s, e)| Link { url: text.chars().skip(s).take(e - s).collect(), start: points[s], end: points[e - 1] })
+        .map(|(s, e)| Link { url: text.chars().skip(s).take(e - s).collect(), file: None, start: points[s], end: points[e - 1] })
+}
+
+/// A `path:line` under `at`, resolved against `cwd`, when `exists` says
+/// the file is there: one that is not should not look clickable at all.
+pub fn file_link_at<T>(term: &Term<T>, at: Point, cwd: &str, mut exists: impl FnMut(&str) -> bool) -> Option<Link> {
+    let at = if term.grid()[at].flags.contains(Flags::WIDE_CHAR_SPACER) && at.column.0 > 0 {
+        Point::new(at.line, at.column - 1)
+    } else {
+        at
+    };
+    let (text, points) = logical_line(term, at.line);
+    let here = points.iter().position(|p| *p == at)?;
+    let f = crate::filelinks::find_file_links(&text).into_iter().find(|f| (f.start..f.end).contains(&here))?;
+    let full = crate::filelinks::resolve_link(cwd, &f.path);
+    exists(&full).then(|| Link { url: full, file: Some((f.line, f.col)), start: points[f.start], end: points[f.end - 1] })
 }
 
 /// The text of the line `line` is part of, and the cell each char is in.
@@ -214,5 +232,14 @@ mod tests {
         assert_eq!((l.url.as_str(), l.start, l.end), ("https://example.com/docs", at(0, 2), at(0, 9)));
         assert_eq!(link_at(&t, at(0, 0)), None);
         assert_eq!(link_at(&t, at(0, 11)), None);
+    }
+
+    #[test]
+    fn a_file_link_only_when_the_file_is_there() {
+        let t = term_with(60, "error at src/main.ts:12:5 here");
+        let l = file_link_at(&t, at(0, 12), r"C:\repo", |p| p == r"C:\repo\src\main.ts").unwrap();
+        assert_eq!((l.url.as_str(), l.file, l.start, l.end), (r"C:\repo\src\main.ts", Some((12, Some(5))), at(0, 9), at(0, 24)));
+        assert_eq!(file_link_at(&t, at(0, 12), r"C:\other", |p| p == r"C:\repo\src\main.ts"), None, "not there, not a link");
+        assert_eq!(file_link_at(&t, at(0, 2), r"C:\repo", |_| true), None, "not on 'error'");
     }
 }
