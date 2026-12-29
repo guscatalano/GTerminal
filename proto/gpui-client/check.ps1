@@ -823,6 +823,29 @@ $(Text $s)" }
   elseif (-not $killed -or ($s3 -and $s3.alive)) { Fail "restore menu: Delete twice did not end $victim ('$killed', daemon: $($s3 | ConvertTo-Json -Compress))" }
   elseif (@($pill3 | Where-Object { $_.Current.Name -like '*' }).Count -ne 0) { Fail "restore menu: the ended session's pill stayed: $(@($pill3 | ForEach-Object { $_.Current.Name }) -join ', ')" }
   else { Pass "park and restore: a parked tab is detached and kept as a pill across a restart, a click brings it back, and the restore menu ends one with Delete twice" }
+
+  # 25. Tab names, by the app's rules (titles.ts, smart mode): a folder
+  # names the tab, a program running in it comes first while it runs, and
+  # the tab goes back to the folder when it ends. The daemon is polled for
+  # what runs, so each step waits a few polls.
+  # Out of proj first, wherever the tab in front is: the name must change.
+  $parentName = Split-Path (Split-Path $proj -Parent) -Leaf
+  Type-Line "cd `"$(Split-Path $proj -Parent)`""
+  $null = & $waitTrace "title: \d+ `"$([regex]::Escape($parentName))`"" 6000
+  $mark = (Get-Content $trace).Count
+  Type-Line "cd `"$proj`""
+  $byFolder = & $waitSince 'title: \d+ "proj"' 6000
+  $tabId = if ($byFolder -match 'title: (\d+) ') { $Matches[1] } else { 'x' }
+  Type-Line "ping -n 6 127.0.0.1"
+  $byProgram = & $waitSince "title: $tabId `"ping[^`"]* · proj`"" 6000
+  $named = Wait-Tabs { param($n) @($n | Where-Object { $_ -match '^ping[^·]* · proj$' }).Count -ge 1 } 3000
+  $back = ''
+  if ($byProgram) { $mark = (Get-Content $trace).Count; $back = & $waitSince "title: $tabId `"proj`"" 12000 }
+  if (-not $byFolder) { Fail "titles: cd did not name the tab after the folder: $(& $lastTrace 'title:')" }
+  elseif (-not $byProgram) { Fail "titles: a running ping did not show on tab $tabId : $(& $lastTrace 'title:')" }
+  elseif (@($named | Where-Object { $_ -match '^ping' }).Count -lt 1) { Fail "titles: the strip did not say it: $($named -join ', ')" }
+  elseif (-not $back) { Fail "titles: the tab did not go back to the folder when ping ended: $(& $lastTrace 'title:')" }
+  else { Pass "titles: the folder names a tab, a running program comes first, and the name goes back when it ends" }
 } finally {
   foreach ($id in $started) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
   if ($null -ne $savedClip) { Set-Clipboard -Value $savedClip }

@@ -35,6 +35,7 @@ mod shortcuts;
 mod tabs;
 mod term;
 mod theme;
+mod titles;
 mod vendor;
 
 use anyhow::{anyhow, Context as _, Result};
@@ -195,10 +196,15 @@ fn alpha(c: u32, a: f32) -> Hsla {
     h
 }
 
-/// One terminal: a session's view and what its shell calls it.
+/// One terminal: a session's view and what its tab says about it.
 struct Pane {
     view: Entity<TermView>,
+    /// What the tab shows: titles.rs's verdict on the two below.
     title: SharedString,
+    /// The title the shell set for itself, if any.
+    raw: String,
+    /// The daemon's last word on the session: folder, programs, shell.
+    info: Option<Info>,
     _events: Subscription,
 }
 
@@ -211,6 +217,17 @@ struct Tab {
     /// Ctrl+Shift+M: the layout under a pane blown up to fill the tab.
     zoomed: Option<layout::Node>,
 }
+
+/// From the daemon's `list`, polled, as the app's lastInfo.
+#[derive(Clone, Default, PartialEq)]
+struct Info {
+    cwd: String,
+    running: Vec<String>,
+    shell: String,
+}
+
+/// How often the daemon is asked what each session is running.
+const POLL: std::time::Duration = std::time::Duration::from_millis(1500);
 
 struct Workspace {
     tabs: Vec<Tab>,
@@ -314,18 +331,9 @@ impl Workspace {
         let events = cx.subscribe(&view, move |ws, _view, ev: &TermEvent, cx| match ev {
             TermEvent::Title(t) => {
                 if let Some(p) = ws.panes.get_mut(&id) {
-                    p.title = if t.is_empty() { format!("session {id}").into() } else { t.clone().into() };
-                    if !t.is_empty() {
-                        ws.titles.insert(id, t.clone());
-                        // A shell retitles itself every command: written down
-                        // at most every two seconds, and whenever tabs change.
-                        if ws.titles_saved.elapsed() > std::time::Duration::from_secs(2) {
-                            ws.titles_saved = Instant::now();
-                            restore::save_titles(&restore::order_path(&state_dir()), &ws.titles, None);
-                        }
-                    }
-                    cx.notify();
+                    p.raw = t.clone();
                 }
+                ws.relabel(id, &mux::read_config(), cx);
             }
             TermEvent::Exited => ws.pane_gone(id, cx),
             TermEvent::Focused => {
@@ -338,8 +346,58 @@ impl Workspace {
                 }
             }
         });
-        self.panes.insert(id, Pane { view, title: format!("session {id}").into(), _events: events });
+        self.panes.insert(id, Pane { view, title: format!("session {id}").into(), raw: String::new(), info: None, _events: events });
+        self.relabel(id, &mux::read_config(), cx);
         Ok(())
+    }
+
+    /// Name a pane as the app names a tab (titles.rs, the "Title style"
+    /// setting), and keep the name for the restore menu and pills.
+    fn relabel(&mut self, id: u32, config: &Value, cx: &mut Context<Self>) {
+        let Some(p) = self.panes.get_mut(&id) else { return };
+        let info = p.info.clone().unwrap_or_default();
+        // The shell's own OSC 9;9 is fresher than the last poll.
+        let here = p.view.read(cx).cwd().to_string();
+        let cwd = if here.is_empty() { info.cwd.clone() } else { here };
+        let t = titles::auto_title(&titles::Inputs {
+            cwd: &cwd,
+            running: &info.running,
+            shell_title: &p.raw,
+            shell_name: titles::shell_name(&info.shell),
+            mode: config["title_mode"].as_str().unwrap_or("smart"),
+            template: config["title_template"].as_str(),
+        });
+        if p.title.as_ref() == t.text {
+            return;
+        }
+        trace(&format!("title: {id} {:?}", t.text));
+        p.title = t.text.clone().into();
+        self.titles.insert(id, t.text);
+        // A shell retitles itself every command: written down at most every
+        // two seconds, and whenever tabs change.
+        if self.titles_saved.elapsed() > std::time::Duration::from_secs(2) {
+            self.titles_saved = Instant::now();
+            restore::save_titles(&restore::order_path(&state_dir()), &self.titles, None);
+        }
+        cx.notify();
+    }
+
+    /// The daemon's list, applied: what each pane runs, and so its name.
+    fn apply_list(&mut self, list: &Value, cx: &mut Context<Self>) {
+        let config = mux::read_config();
+        for v in list["sessions"].as_array().into_iter().flatten() {
+            let Some(id) = v["id"].as_u64().map(|i| i as u32) else { continue };
+            let Some(p) = self.panes.get_mut(&id) else { continue };
+            let info = Info {
+                cwd: v["cwd"].as_str().unwrap_or_default().to_string(),
+                running: v["running"].as_array().into_iter().flatten().filter_map(|r| r.as_str().map(str::to_string)).collect(),
+                shell: v["shell"].as_str().unwrap_or_default().to_string(),
+            };
+            if p.info.as_ref() != Some(&info) {
+                p.info = Some(info);
+                self.relabel(id, &config, cx);
+            }
+        }
     }
 
     /// A tab of these panes. A pane that cannot be attached is left out,
@@ -1281,6 +1339,17 @@ fn open_workspace(ids: Vec<u32>, cx: &mut App) -> Result<()> {
                     trace(&format!("tab failed: {e}"));
                 }
             }
+            // What each session runs, asked of the daemon off the UI thread,
+            // until the window goes.
+            cx.spawn(async move |this, cx| loop {
+                cx.background_executor().timer(POLL).await;
+                let list = cx.background_executor().spawn(async { control(Request::List) }).await;
+                let Ok(list) = list else { continue };
+                if this.update(cx, |ws, cx| ws.apply_list(&list, cx)).is_err() {
+                    break;
+                }
+            })
+            .detach();
             trace(&format!("window open, tabs {:?}", ws.tabs.iter().map(|t| t.id).collect::<Vec<_>>()));
             for t in ws.tabs.iter().filter(|t| layout::leaves(&t.layout).len() > 1) {
                 trace(&format!("panes: restored tab {} as {}", t.id, serde_json::to_string(&t.layout).unwrap_or_default()));

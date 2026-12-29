@@ -1,0 +1,202 @@
+//! What a tab is called when nobody has named it: the app's src/titles.ts,
+//! ported with every case of tests/titles.mjs.
+
+use regex::Regex;
+use std::sync::OnceLock;
+
+fn shells() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"(?i)^(pwsh|powershell|cmd|conhost|wsl|bash)$").unwrap())
+}
+
+/// Titles a shell sets for itself that say nothing a user wants on a tab:
+/// its own name, or the path it is sitting in.
+fn boring() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(r"(?i)^(Administrator:\s*)?([A-Za-z]:\\[^|—-]*\\)?(pwsh|powershell|cmd)(\.exe)?$|^Windows PowerShell$|^Command Prompt$|^[A-Za-z]:\\\S*$").unwrap()
+    })
+}
+
+pub fn is_boring(title: &str) -> bool {
+    boring().is_match(title)
+}
+
+pub struct Inputs<'a> {
+    pub cwd: &'a str,
+    pub running: &'a [String],
+    pub shell_title: &'a str,
+    pub shell_name: &'a str,
+    pub mode: &'a str,
+    pub template: Option<&'a str>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Title {
+    pub text: String,
+    pub from_cwd: bool,
+}
+
+pub fn cwd_parts(cwd: &str) -> Vec<&str> {
+    cwd.trim_end_matches(['\\', '/']).split(['\\', '/']).filter(|p| !p.is_empty()).collect()
+}
+
+/// C:\Users\<name> exactly: its leaf is the username, no label at all.
+pub fn is_home_dir(parts: &[&str]) -> bool {
+    parts.len() == 3 && parts[1].eq_ignore_ascii_case("users")
+}
+
+/// The first running process that is not itself a shell.
+pub fn running_program(running: &[String]) -> Option<&str> {
+    running.iter().map(String::as_str).find(|n| !shells().is_match(n))
+}
+
+/// The app's shellDisplayName, from the daemon's shell kind.
+pub fn shell_name(kind: &str) -> &'static str {
+    match kind {
+        "cmd" => "Command Prompt",
+        "wsl" => "WSL",
+        "powershell" => "Windows PowerShell",
+        _ => "PowerShell",
+    }
+}
+
+pub fn auto_title(i: &Inputs) -> Title {
+    let parts = cwd_parts(i.cwd);
+    let tail = parts.last().copied();
+    let home = is_home_dir(&parts);
+    let prog = running_program(i.running);
+    let interesting = if !i.shell_title.is_empty() && !is_boring(i.shell_title) { i.shell_title } else { "" };
+    let shell = || Title { text: i.shell_name.to_string(), from_cwd: false };
+    let dir_label = || match tail {
+        Some(t) if !home => Title { text: t.to_string(), from_cwd: true },
+        _ => shell(),
+    };
+    match i.mode {
+        "dir" => dir_label(),
+        "program" => Title { text: prog.unwrap_or(i.shell_name).to_string(), from_cwd: false },
+        "shelltitle" if !interesting.is_empty() => Title { text: interesting.to_string(), from_cwd: false },
+        "shelltitle" => dir_label(),
+        "custom" => {
+            let folder = match tail {
+                Some(t) if !home => t,
+                _ => "",
+            };
+            let parent = if parts.len() >= 2 { parts[parts.len() - 2] } else { "" };
+            let field = |k: &str| match k {
+                "program" => prog.unwrap_or(""),
+                "folder" => folder,
+                "parent" => parent,
+                "path" => i.cwd,
+                "shell" => i.shell_name,
+                "title" => interesting,
+                _ => "",
+            };
+            let filled = Regex::new(r"\{(\w+)\}").unwrap().replace_all(i.template.unwrap_or("{program} · {folder}"), |c: &regex::Captures| field(&c[1]).to_string());
+            let joined = filled.split('·').map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ");
+            if joined.is_empty() { shell() } else { Title { text: joined.chars().take(60).collect(), from_cwd: false } }
+        }
+        // smart: the shell's own title if it said anything useful, else
+        // what is running and where, else just where.
+        _ => {
+            if !interesting.is_empty() {
+                return Title { text: interesting.to_string(), from_cwd: false };
+            }
+            if let Some(p) = prog {
+                let text = match tail {
+                    Some(t) if !home => format!("{p} · {t}"),
+                    _ => p.to_string(),
+                };
+                return Title { text, from_cwd: false };
+            }
+            dir_label()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(cwd: &str, running: &[&str], shell_title: &str, shell_name: &str, mode: &str, template: Option<&str>) -> Title {
+        let running: Vec<String> = running.iter().map(|s| s.to_string()).collect();
+        auto_title(&Inputs { cwd, running: &running, shell_title, shell_name, mode, template })
+    }
+    fn smart(cwd: &str, running: &[&str], title: &str) -> Title {
+        t(cwd, running, title, "PowerShell", "smart", None)
+    }
+    fn title(text: &str, from_cwd: bool) -> Title {
+        Title { text: text.into(), from_cwd }
+    }
+    const APP: &str = "C:\\repos\\app";
+
+    #[test]
+    fn paths() {
+        assert_eq!(cwd_parts("C:\\repos\\app"), ["C:", "repos", "app"]);
+        assert_eq!(cwd_parts("C:\\repos\\app\\"), ["C:", "repos", "app"], "a trailing slash is not a segment");
+        assert_eq!(cwd_parts("C:/repos/app"), ["C:", "repos", "app"]);
+        assert_eq!(cwd_parts("C:\\\\repos\\\\app"), ["C:", "repos", "app"], "doubled separators collapse");
+        assert!(cwd_parts("").is_empty());
+        assert!(is_home_dir(&["C:", "Users", "gus"]));
+        assert!(is_home_dir(&["C:", "users", "gus"]));
+        assert!(!is_home_dir(&["C:", "Users", "gus", "repos"]));
+        assert!(!is_home_dir(&["C:", "Users"]));
+    }
+
+    #[test]
+    fn which_process_counts_as_running() {
+        let r = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(running_program(&r(&["pwsh"])), None);
+        assert_eq!(running_program(&r(&["conhost", "powershell"])), None);
+        assert_eq!(running_program(&r(&["pwsh", "node"])), Some("node"));
+        assert_eq!(running_program(&r(&["pwsh", "node", "git"])), Some("node"));
+        assert_eq!(running_program(&[]), None);
+    }
+
+    #[test]
+    fn titles_a_shell_sets_for_itself() {
+        for b in ["Windows PowerShell", "Command Prompt", "C:\\Windows\\System32\\cmd.exe", "Administrator: cmd.exe", "C:\\repos\\app"] {
+            assert!(is_boring(b), "{b}");
+        }
+        assert!(!is_boring("npm run dev"));
+        assert!(!is_boring("deploy — staging"));
+    }
+
+    #[test]
+    fn smart_mode() {
+        assert_eq!(smart(APP, &[], ""), title("app", true));
+        assert_eq!(smart(APP, &["pwsh", "npm"], ""), title("npm · app", false));
+        assert_eq!(smart(APP, &["pwsh", "npm"], "deploying"), title("deploying", false));
+        assert_eq!(smart(APP, &[], "Windows PowerShell"), title("app", true));
+        assert_eq!(smart("C:\\Users\\gus", &[], ""), title("PowerShell", false), "home falls back to the shell name");
+        assert_eq!(smart("C:\\Users\\gus", &["pwsh", "vim"], ""), title("vim", false));
+        assert_eq!(smart("", &[], ""), title("PowerShell", false));
+        assert_eq!(t("", &[], "", "Command Prompt", "smart", None), title("Command Prompt", false));
+        assert_ne!(smart(APP, &[], "").text, smart(APP, &["pwsh", "npm"], "").text, "idle and busy differ by design");
+    }
+
+    #[test]
+    fn the_other_modes() {
+        let m = |mode: &str, running: &[&str], st: &str| t(APP, running, st, "PowerShell", mode, None);
+        assert_eq!(m("dir", &["pwsh", "npm"], ""), title("app", true));
+        assert_eq!(m("dir", &[], "deploying"), title("app", true));
+        assert_eq!(m("program", &["pwsh", "npm"], ""), title("npm", false));
+        assert_eq!(m("program", &[], ""), title("PowerShell", false));
+        assert_eq!(m("shelltitle", &[], "build"), title("build", false));
+        assert_eq!(m("shelltitle", &[], ""), title("app", true));
+    }
+
+    #[test]
+    fn custom_templates() {
+        let c = |cwd: &str, running: &[&str], tpl: Option<&str>| t(cwd, running, "", "PowerShell", "custom", tpl);
+        assert_eq!(c(APP, &["pwsh", "npm"], None), title("npm · app", false));
+        assert_eq!(c(APP, &[], None), title("app", false), "an empty field drops its separator");
+        assert_eq!(c("C:\\Users\\gus", &[], None), title("PowerShell", false));
+        assert_eq!(c(APP, &[], Some("{parent}/{folder}")), title("repos/app", false));
+        assert_eq!(c(APP, &[], Some("{path}")), title(APP, false));
+        assert_eq!(c(APP, &[], Some("{nope}{folder}")), title("app", false));
+        assert_eq!(c(APP, &[], Some("dev: {folder}")), title("dev: app", false));
+        let long = format!("C:\\{}", "x".repeat(200));
+        assert!(c(&long, &[], Some("{path}")).text.chars().count() <= 60, "a runaway template is truncated");
+    }
+}
