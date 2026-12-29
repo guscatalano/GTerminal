@@ -26,6 +26,7 @@ mod blocks;
 mod contrast;
 mod find;
 mod keys;
+mod restore;
 mod term;
 mod theme;
 mod vendor;
@@ -36,7 +37,7 @@ use gpui::{
     div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, App, Context, Entity, Hsla, KeyDownEvent,
     ObjectFit, Role, SharedString, Subscription, Window, WindowOptions,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -87,8 +88,8 @@ fn create_session() -> Result<u32> {
     made["id"].as_u64().map(|i| i as u32).ok_or(anyhow!("create gave no id"))
 }
 
-/// The sessions to open: those named with --id, else every live session no
-/// other window holds (what the app adopts), else a new one.
+/// The sessions to open: those named with --id, else what the app would
+/// restore (restore.rs) in the last tab order, else a new one.
 fn startup_sessions() -> Result<Vec<u32>> {
     let mut named = Vec::new();
     let mut args = std::env::args().skip(1);
@@ -101,14 +102,13 @@ fn startup_sessions() -> Result<Vec<u32>> {
         return Ok(named);
     }
     let list = control(Request::List)?;
-    let mut free: Vec<u32> = list["sessions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|s| s["alive"] == json!(true) && s["attached"] != json!(true) && s["expires_ms"].is_null())
-        .filter_map(|s| s["id"].as_u64().map(|i| i as u32))
-        .collect();
-    free.sort_unstable();
+    let sessions: Vec<restore::Restorable> =
+        list["sessions"].as_array().into_iter().flatten().filter_map(restore::Restorable::from_list).collect();
+    let saved = restore::load_order(&restore::order_path(&state_dir()));
+    // No parking in the prototype yet, so nothing is hidden.
+    let ordered = restore::in_saved_order(&restore::adoptable(&sessions, &[]), &saved);
+    let mut free: Vec<u32> = ordered.iter().map(|s| s.id).collect();
+    trace(&format!("restore: {} of {} sessions, saved order {:?}", free.len(), sessions.len(), saved));
     if free.is_empty() {
         free.push(create_session()?);
     }
@@ -208,12 +208,22 @@ impl Workspace {
             TermEvent::Exited => ws.drop_tab(id, cx),
         });
         self.tabs.push(Tab { id, title: format!("session {id}").into(), view, _events: events });
+        self.save_order();
         Ok(())
+    }
+
+    /// The tab order, for the next start. Saved when tabs come and go, not
+    /// when the window closes: closing the window is not closing its tabs.
+    fn save_order(&self) {
+        let path = restore::order_path(&state_dir());
+        let ids: Vec<u32> = self.tabs.iter().map(|t| t.id).collect();
+        restore::save_order(&path, &restore::merged_order(&restore::load_order(&path), &ids));
     }
 
     fn drop_tab(&mut self, id: u32, cx: &mut Context<Self>) {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
         self.tabs.remove(i);
+        self.save_order();
         if self.tabs.is_empty() {
             // The window goes with its last tab. The app goes with its last
             // window, which on_window_closed sees to.
@@ -420,7 +430,7 @@ fn open_workspace(ids: Vec<u32>, cx: &mut App) -> Result<()> {
                     trace(&format!("attach {id} failed: {e}"));
                 }
             }
-            trace(&format!("window open, {} tabs", ws.tabs.len()));
+            trace(&format!("window open, tabs {:?}", ws.tabs.iter().map(|t| t.id).collect::<Vec<_>>()));
             ws
         })
     });

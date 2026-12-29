@@ -468,7 +468,43 @@ $(Text $s)" }
     elseif (-not $closed) { Fail "Esc left the bar open or the view scrolled back" }
     elseif ($prompt -match 'needle|NEEDLE') { Fail "the shell got what was typed into the bar: '$prompt'" }
     else { Pass "find: typing, Enter up and around, case, and Esc, over a full history" }
-  }} finally {
+  }
+
+  # 17. Restore on start. Every window closed - which detaches, so the
+  # shells live on - and a start with no --id brings back what the app
+  # would: not a tab that was closed (it is in its grace window, so this
+  # turns the grace on and closes one), and in the saved tab order, written
+  # here backwards so age order cannot pass for it. Then the order file
+  # has the window's tabs in it.
+  foreach ($id in $started | Where-Object { $_ -ne $d.Id }) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }   # the windows, not the daemon
+  Start-Sleep -Milliseconds 800
+  Set-Content (Join-Path $state "config.json") '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":5}'
+  $closedId = (Send-Daemon '{"cmd":"create","cols":80,"rows":24,"shell":"cmd"}').id
+  $null = Send-Daemon ('{"cmd":"kill","id":' + $closedId + '}')
+  Set-Content (Join-Path $state "config.json") '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0}'
+  $listed = @((Send-Daemon '{"cmd":"list"}').sessions)
+  $want = @($listed | Where-Object { -not $_.expires_ms -and -not $_.attached } | ForEach-Object { [int]$_.id } | Sort-Object -Descending)
+  $closing = @($listed | Where-Object { $_.expires_ms } | ForEach-Object { [int]$_.id })
+  $orderFile = Join-Path $env:LOCALAPPDATA "GTerminal\gpui-ui.json"
+  Set-Content $orderFile (@{ order = $want } | ConvertTo-Json -Compress)
+  $trace = Join-Path $Scratch "trace-restore.log"; Remove-Item $trace -ErrorAction SilentlyContinue
+  $env:GTPROTO_TRACE = $trace
+  $p = Start-Process -FilePath $Proto -PassThru; $started += $p.Id
+  $env:GTPROTO_TRACE = $null
+  $opened = $null
+  foreach ($i in 1..100) {
+    Start-Sleep -Milliseconds 100
+    $line = Get-Content $trace -ErrorAction SilentlyContinue | Where-Object { $_ -match 'window open, tabs \[(.*)\]' } | Select-Object -First 1
+    if ($line) { $opened = @($Matches[1] -split ',\s*' | Where-Object { $_ } | ForEach-Object { [int]$_ }); break }
+  }
+  $saved = @((Get-Content $orderFile -Raw | ConvertFrom-Json).order)
+  if ($closing -notcontains $closedId) { Fail "restore: the closed session $closedId is not in its grace window: $($listed | ConvertTo-Json -Compress)" }
+  elseif ($want.Count -lt 2) { Fail "restore: wanted at least two sessions to order, the daemon had $($listed.Count): $($listed | ConvertTo-Json -Compress)" }
+  elseif ($null -eq $opened) { Fail "restore: the window never said which tabs it opened`n$(Get-Content $trace -Raw -ErrorAction SilentlyContinue)" }
+  elseif (($opened -join ',') -ne ($want -join ',')) { Fail "restore: opened tabs [$($opened -join ',')], wanted [$($want -join ',')] (closing: [$($closing -join ',')])" }
+  elseif (($saved -join ',') -ne ($want -join ',')) { Fail "restore: the order file says [$($saved -join ',')] after opening, wanted [$($want -join ',')]" }
+  else { Pass "restore on start: $($want.Count) sessions back in the saved order, the closed one left closed" }
+} finally {
   foreach ($id in $started) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
   if ($null -ne $savedClip) { Set-Clipboard -Value $savedClip }
 }
