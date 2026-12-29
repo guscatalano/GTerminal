@@ -49,6 +49,8 @@ pub enum TermEvent {
     /// The stream ended: the shell exited, the tab was closed, or another
     /// window took the session.
     Exited,
+    /// Clicked into: the pane a split tab's keys now go to.
+    Focused,
 }
 
 /// Where the terminal's own output goes: replies (cursor position, device
@@ -267,8 +269,15 @@ impl TermView {
         &self.focus
     }
 
+    /// The shell's folder, as its prompt last reported it: where a pane
+    /// split from this one starts.
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
     fn feed(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
-        if self.file_links {
+        // Always: file links resolve against it, and a split starts in it.
+        {
             let mut seen = std::mem::take(&mut self.cwd_tail);
             seen.extend_from_slice(bytes);
             if let Some(dir) = crate::filelinks::parse_cwd(&String::from_utf8_lossy(&seen)) {
@@ -643,6 +652,7 @@ impl TermView {
 
     fn on_mouse_down(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         w.focus(&self.focus, cx);
+        cx.emit(TermEvent::Focused);
         let Some((point, side, col, row)) = self.point_at(e.position) else { return };
         if self.reporting(e.modifiers.shift) {
             self.report(0, col, row, true, cx);
@@ -868,6 +878,9 @@ impl EntityInputHandler for TermView {
 
     /// Committed text: to the shell, as typing.
     fn replace_text_in_range(&mut self, _r: Option<std::ops::Range<usize>>, text: &str, _w: &mut Window, cx: &mut Context<Self>) {
+        if std::env::var_os("GTPROTO_TRACE_KEYS").is_some() {
+            crate::trace(&format!("text {text:?}"));
+        }
         self.marked = None;
         if let Some(f) = self.find.as_mut() {
             f.query.extend(text.chars().filter(|c| !c.is_control()));

@@ -70,8 +70,14 @@ public static void Chord(IntPtr h, uint vk, uint[] mods) {
     uint down = alt ? 0x0104u : 0x0100u, up = alt ? 0x0105u : 0x0101u, ctx = alt ? 0x20000000u : 0u;
     foreach (var m in mods) PostMessage(h, m == 0x12u ? down : 0x0100u, new IntPtr(m), new IntPtr(unchecked((int)(1 | (MapVirtualKey(m, 0) << 16) | (m == 0x12u ? ctx : 0u)))));
     uint scan = MapVirtualKey(vk, 0);
-    PostMessage(h, down, new IntPtr(vk), new IntPtr(unchecked((int)(1 | (scan << 16) | ctx))));
-    PostMessage(h, up, new IntPtr(vk), new IntPtr(unchecked((int)(1 | (scan << 16) | ctx | 0xC0000000u))));
+    // The arrows and their block (Insert, Delete, Home, End, PageUp/Down)
+    // are extended keys, flagged in bit 24. Without it they are the numpad's
+    // keys, and Alt with numpad 4 is the Alt code for char 4: Alt+Left
+    // typed a diamond into the shell.
+    bool extended = (vk >= 0x21 && vk <= 0x28) || vk == 0x2D || vk == 0x2E;
+    uint ext = extended ? 0x01000000u : 0u;
+    PostMessage(h, down, new IntPtr(vk), new IntPtr(unchecked((int)(1 | (scan << 16) | ctx | ext))));
+    PostMessage(h, up, new IntPtr(vk), new IntPtr(unchecked((int)(1 | (scan << 16) | ctx | ext | 0xC0000000u))));
     System.Threading.Thread.Sleep(20);
     foreach (var m in mods) PostMessage(h, m == 0x12u ? up : 0x0101u, new IntPtr(m), new IntPtr(unchecked((int)(1 | (MapVirtualKey(m, 0) << 16) | 0xC0000000u))));
     SetKeyboardState(saved);
@@ -105,6 +111,7 @@ $env:GTPROTO_NO_OPEN = "1"
 $env:GTPROTO_NO_TOAST = "1"
 # Each mouse move's finding, logged: #19 reads hover from there (see there).
 $env:GTPROTO_TRACE_MOVES = "1"
+$env:GTPROTO_TRACE_KEYS = "1"
 
 $failed = 0
 function Pass($m) { Write-Host "PASS $m" -ForegroundColor Green }
@@ -614,7 +621,7 @@ $(Text $s)" }
     else { Pass "file links: a path that is there opens at its line in the editor, one that is not is plain text" }
   }
 
-  # 21. Notifications and the bell, in a new tab (a tab reads the settings
+  # 21. Notifications and the bell, in a new tab - PowerShell, the daemon's default (a tab reads the settings
   # when it starts). notify_when_focused is on, so whether this window
   # happens to be in front does not decide it; the wait is the 5 s floor.
   # A 6 s command is said, a quick one is not; a BEL flashes, then stops.
@@ -636,6 +643,64 @@ $(Text $s)" }
   elseif (-not $flashed) { Fail "bell: a BEL did not flash the terminal. $(Get-Content $trace | Where-Object { $_ -match 'bell' } | Select-Object -Last 1)" }
   elseif (-not $stopped) { Fail "bell: the flash did not stop" }
   else { Pass "notify and bell: a long command is said with its time, a quick one is not, a BEL flashes and stops" }
+
+  # 22. Split panes, in #21's tab - PowerShell: a tab made without naming a shell gets the daemon's default, not the harness's cmd. Ctrl+Shift+D splits it side by side
+  # and the new pane starts in the folder the first one is in; Alt+Left goes
+  # back to the first; Alt+Shift+- splits that one below; Ctrl+Shift+M zooms
+  # and unzooms. A new window brings the tab back as the same three panes,
+  # and a pane whose shell exits collapses its split.
+  $lastTrace = { param($pat) [string](Get-Content $trace | Where-Object { $_ -match $pat } | Select-Object -Last 1) }
+  $waitTrace = { param($pat, $ms = 5000) $deadline = (Get-Date).AddMilliseconds($ms); do { Start-Sleep -Milliseconds 100; $l = & $lastTrace $pat } until ($l -or (Get-Date) -gt $deadline); $l }
+  Type-Line "cd `"$proj`""
+  $s = Wait-Screen { param($s) (Text $s) -match ([regex]::Escape($proj) + '>\s*$') } 5000
+  $splitCount = @(Get-Content $trace | Where-Object { $_ -match 'panes: split' }).Count
+  Press 0x44 @(0x11, 0x10)    # Ctrl+Shift+D
+  $split1 = & $waitTrace 'panes: split \d+ Row'
+  $s = Wait-Screen { param($s) (Text $s) -match ([regex]::Escape($proj) + '>\s*$') -and (Text $s) -notmatch 'cd "' } 10000
+  $newInProj = (Text $s) -match ([regex]::Escape($proj) + '>\s*$') -and (Text $s) -notmatch 'cd "'
+  Type-Line ('echo pane-' + 'two')
+  $s = Wait-Screen { param($s) @($s.lines | Where-Object { $_ -eq 'pane-two' }).Count -ge 1 } 5000
+  $typedInNew = @($s.lines | Where-Object { $_ -eq 'pane-two' }).Count -ge 1
+  $first = if ($split1 -match 'split (\d+) Row') { [int]$Matches[1] } else { -1 }
+  Press 0x25 @(0x12)          # Alt+Left
+  $back = & $waitTrace "panes: focused $first\b" 3000
+  $s = Wait-Screen { param($s) (Text $s) -match 'cd "' } 3000
+  $firstShown = (Text $s) -match 'cd "' -and @($s.lines | Where-Object { $_ -eq 'pane-two' }).Count -eq 0
+  Press 0xBD @(0x12, 0x10)    # Alt+Shift+-
+  $split2 = & $waitTrace "panes: split $first Col"
+  Press 0x4D @(0x11, 0x10)    # Ctrl+Shift+M
+  $zoomIn = & $waitTrace 'panes: zoomed true' 3000
+  Press 0x4D @(0x11, 0x10)
+  $zoomOut = & $waitTrace 'panes: zoomed false' 3000
+  $tree = if ($split2 -match 'now (\{.*\})$') { $Matches[1] | ConvertFrom-Json } else { $null }
+  $leafIds = { param($n) if ($n.kind -eq 'leaf') { @([int]$n.id) } else { @(& $leafIds $n.a) + @(& $leafIds $n.b) } }
+  $panes = if ($tree) { @(& $leafIds $tree) } else { @() }
+  # A new window, as after a restart: the tab comes back split.
+  Stop-Process -Id $p.Id -Force; Start-Sleep -Milliseconds 800
+  $env:GTPROTO_TRACE = $trace
+  $p = Start-Process -FilePath $Proto -PassThru; $started += $p.Id
+  $env:GTPROTO_TRACE = $null
+  $restored = & $waitTrace 'panes: restored tab' 10000
+  $script:hwnd = [IntPtr]::Zero
+  foreach ($i in 1..50) { $script:hwnd = [Chk.W]::Find($p.Id); if ($script:hwnd -ne [IntPtr]::Zero) { break }; Start-Sleep -Milliseconds 100 }
+  $restoredIds = if ($restored -match 'as (\{.*\})$') { @(& $leafIds ($Matches[1] | ConvertFrom-Json)) } else { @() }
+  # Its own tab in front? The restored window opens its first tab; go to the split one.
+  $tabIndex = if ($restored -match 'restored tab (\d+)') { $tabId = [int]$Matches[1]; $opened = & $lastTrace 'window open, tabs'; if ($opened -match '\[(.*)\]') { [array]::IndexOf([int[]]@($Matches[1] -split ',\s*'), $tabId) } else { -1 } } else { -1 }
+  if ($tabIndex -ge 0 -and $tabIndex -lt 9) { Press (0x31 + $tabIndex) @(0x11) }
+  Start-Sleep -Milliseconds 500
+  Type-Line "exit"
+  $gone = & $waitTrace 'panes: \d+ gone' 8000
+  $atExit = "daemon: $(@((Send-Daemon '{"cmd":"list"}').sessions | Where-Object { $restoredIds -contains $_.id } | ForEach-Object { "$($_.id) alive=$($_.alive) attached=$($_.attached)" }) -join '; '). screen: $((@((Screen).lines) | Where-Object { $_ } | Select-Object -Last 3) -join ' | ')"
+  if (-not $split1 -or $first -lt 0) { Fail "panes: Ctrl+Shift+D did not split: $(& $lastTrace 'panes|split')" }
+  elseif (-not $newInProj) { Fail "panes: the new pane did not start in $proj. cwd seen: $(& $lastTrace 'cwd:'). split: $split1. screen: $((@((Screen).lines) | Where-Object { $_ } | Select-Object -Last 3) -join ' | ')" }
+  elseif (-not $typedInNew) { Fail "panes: typing did not go to the new pane" }
+  elseif (-not $back -or -not $firstShown) { Fail "panes: Alt+Left did not go back to pane $first ('$back')" }
+  elseif (-not $split2) { Fail "panes: Alt+Shift+- did not split pane $first below: $(& $lastTrace 'panes')" }
+  elseif (-not $zoomIn -or -not $zoomOut) { Fail "panes: Ctrl+Shift+M zoom in '$zoomIn', out '$zoomOut'" }
+  elseif ($panes.Count -ne 3) { Fail "panes: wanted three panes after two splits, the layout was: $split2" }
+  elseif (($restoredIds -join ',') -ne ($panes -join ',')) { Fail "panes: the new window restored [$($restoredIds -join ',')], wanted [$($panes -join ',')]: $restored" }
+  elseif ($gone -notmatch 'now \[\d+, \d+\]') { Fail "panes: exit in a pane gave '$gone', wanted the tab down to two panes. $atExit" }
+  else { Pass "panes: split right in the same folder, Alt+arrows, split below, zoom, back as three panes in a new window, and a pane that exits collapses" }
 } finally {
   foreach ($id in $started) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
   if ($null -ne $savedClip) { Set-Clipboard -Value $savedClip }

@@ -1965,6 +1965,7 @@ dependencies = [
  "parking_lot",
  "raw-window-handle",
  "regex",
+ "serde",
  "serde_json",
  "tauri-winrt-notification 0.7.3",
 ]

@@ -27,6 +27,7 @@ mod contrast;
 mod filelinks;
 mod find;
 mod keys;
+mod layout;
 mod links;
 mod notify;
 mod restore;
@@ -44,6 +45,7 @@ use gpui::{
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use term::{TermEvent, TermView};
@@ -87,8 +89,9 @@ fn connect() -> Result<TcpStream> {
 fn control(req: Request) -> Result<Value> {
     mux::client::request(connect()?, &req).map_err(|e| anyhow!("daemon: {e}"))
 }
-fn create_session() -> Result<u32> {
-    let made = control(Request::Create { cols: COLS, rows: ROWS, shell: None, cwd: None, command: None })?;
+/// A new session; in `cwd` when given (a split starts where its pane is).
+fn create_session(cwd: Option<String>) -> Result<u32> {
+    let made = control(Request::Create { cols: COLS, rows: ROWS, shell: None, cwd, command: None })?;
     made["id"].as_u64().map(|i| i as u32).ok_or(anyhow!("create gave no id"))
 }
 
@@ -114,7 +117,7 @@ fn startup_sessions() -> Result<Vec<u32>> {
     let mut free: Vec<u32> = ordered.iter().map(|s| s.id).collect();
     trace(&format!("restore: {} of {} sessions, saved order {:?}", free.len(), sessions.len(), saved));
     if free.is_empty() {
-        free.push(create_session()?);
+        free.push(create_session(None)?);
     }
     Ok(free)
 }
@@ -182,15 +185,26 @@ fn alpha(c: u32, a: f32) -> Hsla {
     h
 }
 
+/// One terminal: a session's view and what its shell calls it.
+struct Pane {
+    view: Entity<TermView>,
+    title: SharedString,
+    _events: Subscription,
+}
+
+/// A tab: a tree of panes (layout.rs), one of them focused. Its id is the
+/// session it started with, as the app keys a tab by.
 struct Tab {
     id: u32,
-    title: SharedString,
-    view: Entity<TermView>,
-    _events: Subscription,
+    layout: layout::Node,
+    focused: u32,
+    /// Ctrl+Shift+M: the layout under a pane blown up to fill the tab.
+    zoomed: Option<layout::Node>,
 }
 
 struct Workspace {
     tabs: Vec<Tab>,
+    panes: HashMap<u32, Pane>,
     active: usize,
     /// Focus moves in render, where there is a window to move it in: tab
     /// changes come from callbacks that do not have one.
@@ -209,6 +223,12 @@ struct Workspace {
 struct DraggedTab {
     from: usize,
     title: SharedString,
+}
+
+/// What a divider drag carries: which split, by its path from the root.
+struct DraggedDivider {
+    tab: u32,
+    path: Vec<bool>,
 }
 
 /// The tab under the pointer while it is dragged.
@@ -230,36 +250,109 @@ impl Render for TabGhost {
     }
 }
 
+/// A divider drag draws nothing under the pointer: the divider moves.
+struct NoGhost;
+
+impl Render for NoGhost {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// Width of the line between panes, and of the strip that grabs it.
+const DIVIDER: f32 = 4.0;
+
 impl Workspace {
-    fn open_tab(&mut self, id: u32, cx: &mut Context<Self>) -> Result<()> {
+    fn tab_of(&self, pane: u32) -> Option<usize> {
+        self.tabs.iter().position(|t| layout::leaves(&t.layout).contains(&pane) || t.zoomed.as_ref().is_some_and(|z| layout::leaves(z).contains(&pane)))
+    }
+
+    /// A tab's name is its focused pane's.
+    fn title_of(&self, t: &Tab) -> SharedString {
+        self.panes.get(&t.focused).map(|p| p.title.clone()).unwrap_or_else(|| format!("session {}", t.id).into())
+    }
+
+    fn attach_pane(&mut self, id: u32, cx: &mut Context<Self>) -> Result<()> {
         let (conn, output) = attach(id)?;
         let view = cx.new(|cx| TermView::new(conn, output, term_style(&self.theme), cx));
         let events = cx.subscribe(&view, move |ws, _view, ev: &TermEvent, cx| match ev {
             TermEvent::Title(t) => {
-                if let Some(tab) = ws.tabs.iter_mut().find(|tab| tab.id == id) {
-                    tab.title = if t.is_empty() { format!("session {id}").into() } else { t.clone().into() };
+                if let Some(p) = ws.panes.get_mut(&id) {
+                    p.title = if t.is_empty() { format!("session {id}").into() } else { t.clone().into() };
                     cx.notify();
                 }
             }
-            TermEvent::Exited => ws.drop_tab(id, cx),
+            TermEvent::Exited => ws.pane_gone(id, cx),
+            TermEvent::Focused => {
+                if let Some(i) = ws.tab_of(id) {
+                    if ws.tabs[i].focused != id {
+                        ws.tabs[i].focused = id;
+                        trace(&format!("panes: focused {id}"));
+                        cx.notify();
+                    }
+                }
+            }
         });
-        self.tabs.push(Tab { id, title: format!("session {id}").into(), view, _events: events });
-        self.save_order();
+        self.panes.insert(id, Pane { view, title: format!("session {id}").into(), _events: events });
         Ok(())
     }
 
-    /// The tab order, for the next start. Saved when tabs come and go, not
-    /// when the window closes: closing the window is not closing its tabs.
-    fn save_order(&self) {
-        let path = restore::order_path(&state_dir());
-        let ids: Vec<u32> = self.tabs.iter().map(|t| t.id).collect();
-        restore::save_order(&path, &restore::merged_order(&restore::load_order(&path), &ids));
+    /// A tab of these panes. A pane that cannot be attached is left out,
+    /// its split collapsed, as a restored layout does with a lost session.
+    fn open_tab(&mut self, tree: layout::Node, cx: &mut Context<Self>) -> Result<()> {
+        let mut failed = Vec::new();
+        for id in layout::leaves(&tree) {
+            if let Err(e) = self.attach_pane(id, cx) {
+                trace(&format!("attach {id} failed: {e}"));
+                failed.push(id);
+            }
+        }
+        let tree = layout::prune(&tree, &|id| !failed.contains(&id)).ok_or(anyhow!("no pane of the tab could be attached"))?;
+        let first = layout::leaves(&tree)[0];
+        self.tabs.push(Tab { id: first, layout: tree, focused: first, zoomed: None });
+        self.save_state();
+        Ok(())
     }
 
-    fn drop_tab(&mut self, id: u32, cx: &mut Context<Self>) {
-        let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
+    /// The tab order and the split tabs' layouts, for the next start. Saved
+    /// when tabs and panes come and go, not when the window closes: closing
+    /// the window is not closing its tabs.
+    fn save_state(&self) {
+        let path = restore::order_path(&state_dir());
+        let ids: Vec<u32> = self.tabs.iter().flat_map(|t| layout::leaves(t.zoomed.as_ref().unwrap_or(&t.layout))).collect();
+        let trees: Vec<layout::Node> = self.tabs.iter().map(|t| t.zoomed.clone().unwrap_or_else(|| t.layout.clone())).collect();
+        let order = restore::merged_order(&restore::load_order(&path), &ids);
+        let layouts = restore::merged_layouts(&restore::load_layouts(&path), &trees);
+        restore::save_state(&path, &order, &layouts);
+    }
+
+    /// A pane's session ended: its split collapses; the tab goes with its
+    /// last pane, and the window with its last tab.
+    fn pane_gone(&mut self, id: u32, cx: &mut Context<Self>) {
+        self.panes.remove(&id);
+        let Some(i) = self.tab_of(id) else { return };
+        let t = &mut self.tabs[i];
+        if let Some(full) = t.zoomed.take() {
+            t.layout = full;
+        }
+        match layout::drop_leaf(&t.layout, id) {
+            Some(rest) => {
+                t.layout = rest;
+                if t.focused == id {
+                    t.focused = layout::leaves(&t.layout)[0];
+                }
+                trace(&format!("panes: {id} gone, tab {} now {:?}", t.id, layout::leaves(&t.layout)));
+                self.save_state();
+                self.refocus = true;
+                cx.notify();
+            }
+            None => self.drop_tab(i, cx),
+        }
+    }
+
+    fn drop_tab(&mut self, i: usize, cx: &mut Context<Self>) {
         self.tabs.remove(i);
-        self.save_order();
+        self.save_state();
         if self.tabs.is_empty() {
             // The window goes with its last tab. The app goes with its last
             // window, which on_window_closed sees to.
@@ -281,7 +374,7 @@ impl Workspace {
         let active = self.tabs.get(self.active).map(|t| t.id);
         tabs::reorder(&mut self.tabs, from, spot);
         self.active = self.tabs.iter().position(|t| Some(t.id) == active).unwrap_or(0);
-        self.save_order();
+        self.save_state();
         trace(&format!("tabs: moved {from} to {spot:?}, now {:?}", self.tabs.iter().map(|t| t.id).collect::<Vec<_>>()));
         cx.notify();
     }
@@ -295,17 +388,73 @@ impl Workspace {
     }
 
     fn new_tab(&mut self, cx: &mut Context<Self>) {
-        match create_session().and_then(|id| self.open_tab(id, cx)) {
+        match create_session(None).and_then(|id| self.open_tab(layout::leaf(id), cx)) {
             Ok(()) => self.activate(self.tabs.len() - 1, cx),
             Err(e) => trace(&format!("new tab failed: {e}")),
         }
     }
 
-    /// Close = the daemon's soft kill: the tab goes, the shell lives out its
-    /// grace window and can be restored. The daemon tells the attached
-    /// connection "exit", which ends the stream and drops the tab.
+    /// Split the focused pane: the new one beside it (Row) or below (Col),
+    /// started in its folder, as the app's splitPane.
+    fn split(&mut self, dir: layout::Dir, cx: &mut Context<Self>) {
+        let Some(t) = self.tabs.get(self.active) else { return };
+        if t.zoomed.is_some() {
+            return;
+        }
+        let from = t.focused;
+        let cwd = self.panes.get(&from).map(|p| p.view.read(cx).cwd().to_string()).filter(|c| !c.is_empty());
+        let made = create_session(cwd).and_then(|id| self.attach_pane(id, cx).map(|_| id));
+        match made {
+            Ok(id) => {
+                let t = &mut self.tabs[self.active];
+                t.layout = layout::split_leaf(&t.layout, from, id, dir, false);
+                t.focused = id;
+                trace(&format!("panes: split {from} {dir:?}, tab {} now {}", t.id, serde_json::to_string(&t.layout).unwrap_or_default()));
+                self.save_state();
+                self.refocus = true;
+                cx.notify();
+            }
+            Err(e) => trace(&format!("split failed: {e}")),
+        }
+    }
+
+    fn focus_towards(&mut self, towards: layout::Towards, cx: &mut Context<Self>) {
+        let Some(t) = self.tabs.get_mut(self.active) else { return };
+        if let Some(id) = layout::neighbour(&t.layout, t.focused, towards) {
+            t.focused = id;
+            trace(&format!("panes: focused {id}"));
+            self.refocus = true;
+            cx.notify();
+        }
+    }
+
+    /// Blow the focused pane up to fill the tab, and back.
+    fn toggle_zoom(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = self.tabs.get_mut(self.active) else { return };
+        match t.zoomed.take() {
+            Some(full) => t.layout = full,
+            None if layout::leaves(&t.layout).len() > 1 => {
+                t.zoomed = Some(std::mem::replace(&mut t.layout, layout::leaf(t.focused)));
+            }
+            None => return,
+        }
+        trace(&format!("panes: zoomed {}", t.zoomed.is_some()));
+        self.refocus = true;
+        cx.notify();
+    }
+
+    fn resize_split(&mut self, tab: u32, path: &[bool], ratio: f32, cx: &mut Context<Self>) {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+            t.layout = layout::set_ratio(&t.layout, path, ratio);
+            cx.notify();
+        }
+    }
+
+    /// Close = the daemon's soft kill, of the focused pane: it goes, the
+    /// shell lives out its grace window and can be restored. The daemon
+    /// tells the attached connection "exit", which ends its stream.
     fn close_active(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.tabs.get(self.active).map(|t| t.id) else { return };
+        let Some(id) = self.tabs.get(self.active).map(|t| t.focused) else { return };
         if self.close_keys.press(id, Instant::now()) {
             let _ = control(Request::Kill { id });
         } else {
@@ -322,16 +471,20 @@ impl Workspace {
 
     fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
-        let (ctrl, shift) = (k.modifiers.control, k.modifiers.shift);
+        let (ctrl, shift, alt) = (k.modifiers.control, k.modifiers.shift, k.modifiers.alt);
         let n = self.tabs.len();
+        let split_tab = self.tabs.get(self.active).is_some_and(|t| layout::leaves(&t.layout).len() > 1);
+        if std::env::var_os("GTPROTO_TRACE_KEYS").is_some() {
+            trace(&format!("key {:?} ctrl {ctrl} shift {shift} alt {alt} char {:?}", k.key, k.key_char));
+        }
         let handled = match k.key.as_str() {
             "t" if ctrl && shift => {
                 self.new_tab(cx);
                 true
             }
-"n" if ctrl && shift => {
+            "n" if ctrl && shift => {
                 // Another window, on a session of its own.
-                match create_session() {
+                match create_session(None) {
                     Ok(id) => {
                         if let Err(e) = open_workspace(vec![id], cx) {
                             trace(&format!("new window failed: {e}"));
@@ -341,7 +494,7 @@ impl Workspace {
                 }
                 true
             }
-            "f11" if !ctrl && !shift && !k.modifiers.alt => {
+            "f11" if !ctrl && !shift && !alt => {
                 self.zen = !self.zen;
                 if window.is_fullscreen() != self.zen {
                     window.toggle_fullscreen();
@@ -351,6 +504,33 @@ impl Workspace {
             }
             "w" if ctrl && shift => {
                 self.close_active(cx);
+                true
+            }
+            // The app's Ctrl+Shift+D: side by side. Below is Alt+Shift+-
+            // for now (Windows Terminal's), since the app's Ctrl+Shift+E
+            // is also the failure jump here.
+            "d" if ctrl && shift && !alt && !e.is_held => {
+                self.split(layout::Dir::Row, cx);
+                true
+            }
+            // With Shift held gpui names the key by what it types, _, and
+            // reports Shift as not held: it went into the character.
+            k_ if !ctrl && alt && !e.is_held && (k_ == "_" || (k_ == "-" && shift)) => {
+                self.split(layout::Dir::Col, cx);
+                true
+            }
+            "m" if ctrl && shift && !alt => {
+                self.toggle_zoom(cx);
+                true
+            }
+            "left" | "right" | "up" | "down" if alt && !ctrl && !shift && split_tab => {
+                let towards = match k.key.as_str() {
+                    "left" => layout::Towards::Left,
+                    "right" => layout::Towards::Right,
+                    "up" => layout::Towards::Up,
+                    _ => layout::Towards::Down,
+                };
+                self.focus_towards(towards, cx);
                 true
             }
             "tab" if ctrl => {
@@ -368,6 +548,65 @@ impl Workspace {
             cx.stop_propagation();
         }
     }
+
+    /// A tab's panes as elements: splits as flex rows and columns, sized by
+    /// their ratio, with a divider between that a drag moves.
+    fn pane_tree(&self, tab: u32, focused: u32, many: bool, node: &layout::Node, path: Vec<bool>, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let line = alpha(self.theme.fg, 0.14);
+        match node {
+            layout::Node::Leaf { id } => {
+                let lit = many && *id == focused;
+                div()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .border_1()
+                    .border_color(if lit { alpha(self.theme.fg, 0.45) } else { alpha(self.theme.fg, 0.0) })
+                    .children(self.panes.get(id).map(|p| p.view.clone()))
+                    .into_any_element()
+            }
+            layout::Node::Split { dir, ratio, a, b } => {
+                let row = *dir == layout::Dir::Row;
+                let (pa, pb) = ([path.clone(), vec![false]].concat(), [path.clone(), vec![true]].concat());
+                let first = self.pane_tree(tab, focused, many, a, pa, cx);
+                let second = self.pane_tree(tab, focused, many, b, pb, cx);
+                let here = path.clone();
+                let divider = div()
+                    .id(SharedString::from(format!("divider-{tab}-{path:?}")))
+                    .flex_shrink_0()
+                    .bg(line)
+                    .when(row, |d| d.w(px(DIVIDER)).h_full().cursor_col_resize())
+                    .when(!row, |d| d.h(px(DIVIDER)).w_full().cursor_row_resize())
+                    .on_drag(DraggedDivider { tab, path: path.clone() }, |_, _, _, cx| cx.new(|_| NoGhost));
+                div()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .when(row, |d| d.flex_row())
+                    .when(!row, |d| d.flex_col())
+                    .on_drag_move(cx.listener(move |ws, e: &DragMoveEvent<DraggedDivider>, _w, cx| {
+                        // Only the split whose divider it is; every split
+                        // hears every move.
+                        let d = e.drag(cx);
+                        if d.tab != tab || d.path != here {
+                            return;
+                        }
+                        let (b, at) = (e.bounds, e.event.position);
+                        let r = if row { (at.x - b.left()) / b.size.width } else { (at.y - b.top()) / b.size.height };
+                        ws.resize_split(tab, &here, r, cx);
+                    }))
+                    .on_drop(cx.listener(|ws, _d: &DraggedDivider, _w, _cx| {
+                        trace("panes: resized");
+                        ws.save_state();
+                    }))
+                    .child(div().flex_basis(gpui::relative(*ratio)).flex_shrink_0().min_w_0().min_h_0().child(first))
+                    .child(divider)
+                    .child(div().flex_1().min_w_0().min_h_0().child(second))
+                    .into_any_element()
+            }
+        }
+    }
 }
 
 impl Render for Workspace {
@@ -377,8 +616,8 @@ impl Render for Workspace {
         }
         if self.refocus {
             self.refocus = false;
-            if let Some(t) = self.tabs.get(self.active) {
-                t.view.read(cx).focus_handle().clone().focus(window, cx);
+            if let Some(p) = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)) {
+                p.view.read(cx).focus_handle().clone().focus(window, cx);
             }
         }
         let theme = self.theme.clone();
@@ -392,11 +631,20 @@ impl Render for Workspace {
             (rgb(0x1b1b1b).into(), rgb(0x1b1b1b).into(), alpha(theme.bg, 1.0))
         };
         let count = self.tabs.len();
-        // The tab one Ctrl+Shift+W has armed says so, in words a screen reader
-        // reads too: the second press is what closes it.
+        // The pane one Ctrl+Shift+W has armed says so on its tab, in words a
+        // screen reader reads too: the second press is what closes it.
         let armed = self.close_keys.armed(Instant::now());
         let spot = if cx.has_active_drag() { self.drop_spot } else { None };
         let marker = alpha(theme.fg, 0.8);
+        let labels: Vec<(SharedString, SharedString)> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                let title = self.title_of(t);
+                let label = if armed == Some(t.focused) { format!("{title} · Ctrl+Shift+W again to close").into() } else { title.clone() };
+                (title, label)
+            })
+            .collect();
         let strip = div()
             .id("tabs")
             .role(Role::TabList)
@@ -407,13 +655,8 @@ impl Render for Workspace {
             .bg(strip_bg)
             .text_size(px(12.0))
             .on_drop(cx.listener(|ws, d: &DraggedTab, _w, cx| ws.move_tab(d.from, cx)))
-            .children(self.tabs.iter().enumerate().map(|(i, t)| {
+            .children(labels.into_iter().enumerate().map(|(i, (title, label))| {
                 let active = i == self.active;
-                let label: SharedString = if armed == Some(t.id) {
-                    format!("{} · Ctrl+Shift+W again to close", t.title).into()
-                } else {
-                    t.title.clone().into()
-                };
                 div()
                     .id(("tab", i))
                     .role(Role::Tab)
@@ -435,7 +678,7 @@ impl Render for Workspace {
                     .when(spot == Some(tabs::Spot { target: Some(i), before: false }), |d| d.border_r_2().border_color(marker))
                     .child(label)
                     .on_click(cx.listener(move |ws, _e, _w, cx| ws.activate(i, cx)))
-                    .on_drag(DraggedTab { from: i, title: t.title.clone() }, |d, _at, _w, cx| cx.new(|_| TabGhost(d.title.clone())))
+                    .on_drag(DraggedTab { from: i, title }, |d, _at, _w, cx| cx.new(|_| TabGhost(d.title.clone())))
                     .on_drag_move(cx.listener(move |ws, e: &DragMoveEvent<DraggedTab>, _w, cx| {
                         // Every tab hears every move, with its own bounds: the
                         // one under the pointer sets the spot, and the one it
@@ -453,7 +696,11 @@ impl Render for Workspace {
                         }
                     }))
             }));
-        let body = div().flex_1().min_h_0().children(self.tabs.get(self.active).map(|t| t.view.clone()));
+        let content = self.tabs.get(self.active).map(|t| (t.id, t.focused, t.layout.clone()));
+        let body = div().flex_1().min_h_0().children(content.map(|(id, focused, tree)| {
+            let many = layout::leaves(&tree).len() > 1;
+            self.pane_tree(id, focused, many, &tree, Vec::new(), cx)
+        }));
         // The art theme, as the app paints it on the whole window: the
         // picture, cover-fitted, under a veil of the theme background - two
         // layers behind everything, which the terminal's unpainted cells and
@@ -476,18 +723,21 @@ impl Render for Workspace {
     }
 }
 
-/// A window holding these sessions as its tabs.
+/// A window holding these sessions as its tabs: those that were in a split
+/// tab together come back as that tab.
 fn open_workspace(ids: Vec<u32>, cx: &mut App) -> Result<()> {
     let options = WindowOptions {
         titlebar: Some(gpui::TitlebarOptions { title: Some("GTerminal GPUI proto".into()), ..Default::default() }),
         ..Default::default()
     };
+    let trees = restore::group(&ids, &restore::load_layouts(&restore::order_path(&state_dir())));
     let opening = cx.open_window(options, move |_window: &mut Window, cx| {
         cx.new(|cx| {
             let theme = Rc::new(theme::from_config(&state_dir()));
             trace(&format!("theme {}", theme.name));
             let mut ws = Workspace {
                 tabs: Vec::new(),
+                panes: HashMap::new(),
                 active: 0,
                 refocus: true,
                 theme,
@@ -496,12 +746,15 @@ fn open_workspace(ids: Vec<u32>, cx: &mut App) -> Result<()> {
                 closing: false,
                 drop_spot: None,
             };
-            for id in &ids {
-                if let Err(e) = ws.open_tab(*id, cx) {
-                    trace(&format!("attach {id} failed: {e}"));
+            for tree in trees {
+                if let Err(e) = ws.open_tab(tree, cx) {
+                    trace(&format!("tab failed: {e}"));
                 }
             }
             trace(&format!("window open, tabs {:?}", ws.tabs.iter().map(|t| t.id).collect::<Vec<_>>()));
+            for t in ws.tabs.iter().filter(|t| layout::leaves(&t.layout).len() > 1) {
+                trace(&format!("panes: restored tab {} as {}", t.id, serde_json::to_string(&t.layout).unwrap_or_default()));
+            }
             ws
         })
     });
@@ -533,5 +786,6 @@ fn main() -> Result<()> {
             trace(&format!("window failed: {e}"));
             cx.quit();
         }
-    });    Ok(())
+    });
+    Ok(())
 }
