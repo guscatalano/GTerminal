@@ -44,6 +44,16 @@ pub fn arms(c: char) -> Option<[u8; 4]> {
     (arms != [0; 4]).then_some(arms)
 }
 
+/// The shades' dot patterns, as xterm.js's webgl renderer draws them
+/// (rows of device pixels, repeated across the cell).
+fn shade_pattern(c: char) -> &'static [&'static [u8]] {
+    match c {
+        '░' => &[&[1, 0, 0, 0], &[0, 0, 0, 0], &[0, 0, 1, 0], &[0, 0, 0, 0]],
+        '▒' => &[&[1, 0], &[0, 0], &[0, 1], &[0, 0]],
+        _ => &[&[0, 1], &[1, 1], &[1, 0], &[1, 1]],
+    }
+}
+
 /// Draws `c` filling the cell at `b`, in `fg`. `scale` is the window's, so
 /// lines are whole device pixels.
 pub fn paint(window: &mut Window, c: char, b: Bounds<Pixels>, fg: Hsla, scale: f32) {
@@ -75,8 +85,20 @@ pub fn paint(window: &mut Window, c: char, b: Bounds<Pixels>, fg: Hsla, scale: f
             }
             0x2590 => rect(window, x + w / 2.0, y, x + w, y + h, fg),
             0x2591..=0x2593 => {
-                let a = (code - 0x2590) as f32 * 0.25;
-                rect(window, x, y, x + w, y + h, Hsla { a: fg.a * a, ..fg })
+                // Dots, one device pixel each, in xterm.js's patterns
+                // (CustomGlyphs.ts), not a flat tint.
+                let pattern = shade_pattern(c);
+                let (dx, dy) = ((x * scale).round(), (y * scale).round());
+                let (cols, rows) = (((x + w) * scale).round() - dx, ((y + h) * scale).round() - dy);
+                for r in 0..rows as usize {
+                    let line = &pattern[r % pattern.len()];
+                    for k in 0..cols as usize {
+                        if line[k % line.len()] == 1 {
+                            let (px0, py0) = ((dx + k as f32) / scale, (dy + r as f32) / scale);
+                            window.paint_quad(fill(Bounds::new(point(px(px0), px(py0)), size(px(1.0 / scale), px(1.0 / scale))), fg));
+                        }
+                    }
+                }
             }
             0x2594 => rect(window, x, y, x + w, y + h / 8.0, fg),
             0x2595 => rect(window, x + w * 7.0 / 8.0, y, x + w, y + h, fg),
@@ -180,6 +202,15 @@ pub fn paint(window: &mut Window, c: char, b: Bounds<Pixels>, fg: Hsla, scale: f
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shades_cover_a_quarter_a_half_and_three_quarters() {
+        for (c, want) in [('░', 0.125), ('▒', 0.25), ('▓', 0.75)] {
+            let p = super::shade_pattern(c);
+            let on: usize = p.iter().map(|r| r.iter().filter(|&&v| v == 1).count()).sum();
+            let all: usize = p.iter().map(|r| r.len()).sum();
+            assert_eq!(on as f32 / all as f32, want, "{c}");
+        }
+    }
     use super::*;
 
     #[test]

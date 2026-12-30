@@ -31,8 +31,11 @@ pub struct Find {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum From {
-    /// The newest match: where a search starts while you type.
-    Newest,
+    /// Where a search settles while you type, as the app's xterm search
+    /// does (findNext, incremental): from the current match's start, so it
+    /// stays put while it still matches, else forward; with none yet, from
+    /// the top of the history - the oldest match.
+    Settle,
     /// The one after the current match, wrapping.
     Next,
     /// The one before it, wrapping.
@@ -118,7 +121,8 @@ impl Find {
             (From::Next, Some(m)) => term.search_next(&mut re, after(term, *m.end()), Direction::Right, Side::Left, None),
             (From::Prev, Some(m)) => term.search_next(&mut re, before(term, *m.start()), Direction::Left, Side::Right, None),
             (From::Oldest, _) => term.search_next(&mut re, Point::new(term.topmost_line(), Column(0)), Direction::Right, Side::Left, None),
-            _ => term.search_next(&mut re, bottom_right(term), Direction::Left, Side::Right, None),
+            (From::Settle, Some(m)) => term.search_next(&mut re, *m.start(), Direction::Right, Side::Left, None),
+            _ => term.search_next(&mut re, Point::new(term.topmost_line(), Column(0)), Direction::Right, Side::Left, None),
         };
         self.current = found;
         self.count_with(term, &mut re);
@@ -225,54 +229,64 @@ mod tests {
     const LINES: &[&str] = &["one alpha", "two", "three Alpha", "four", "five alphabet", "six", "seven alpha", "eight", "nine", "ten"];
 
     #[test]
-    fn typing_finds_the_newest_match() {
+    fn typing_finds_the_first_match_from_the_top_and_stays_on_it() {
         let t = term_with(LINES);
-        let mut f = find("alpha");
-        f.run(&t, From::Newest);
+        let mut f = find("alph");
+        f.run(&t, From::Settle);
         let m = f.current.clone().unwrap();
-        assert_eq!(text_of(&t, &m), "alpha");
-        assert_eq!(m.start().line, Line(1), "seven alpha is the newest: row 1 of the screen");
+        assert_eq!(text_of(&t, &m), "alph");
+        assert_eq!(m.start().line, Line(-5), "one alpha is the oldest: the top of the history");
         // one, three (smart case: lowercase matches Alpha), five, seven.
-        assert_eq!((f.index, f.count), (4, 4));
-        assert_eq!(f.status(), "4/4");
+        assert_eq!((f.index, f.count), (1, 4));
+        assert_eq!(f.status(), "1/4");
+        // Another letter: the same match still fits, so it stays.
+        f.query = "alpha".into();
+        f.run(&t, From::Settle);
+        assert_eq!((f.index, f.current.clone().unwrap().start().line), (1, Line(-5)));
+        // One that no longer fits there moves on to the next that does.
+        f.query = "alphab".into();
+        f.run(&t, From::Settle);
+        assert_eq!(text_of(&t, &f.current.clone().unwrap()), "alphab");
+        assert_eq!((f.index, f.count), (1, 1));
     }
 
     #[test]
     fn next_and_previous_walk_and_wrap() {
         let t = term_with(LINES);
         let mut f = find("alpha");
-        f.run(&t, From::Newest);
-        f.run(&t, From::Prev);
-        assert_eq!(f.index, 3);
-        f.run(&t, From::Prev);
-        f.run(&t, From::Prev);
+        f.run(&t, From::Settle);
         assert_eq!(f.index, 1);
-        f.run(&t, From::Prev);
-        assert_eq!(f.index, 4, "back past the oldest wraps to the newest");
+        f.run(&t, From::Next);
+        assert_eq!(f.index, 2);
+        f.run(&t, From::Next);
+        f.run(&t, From::Next);
+        assert_eq!(f.index, 4);
         f.run(&t, From::Next);
         assert_eq!(f.index, 1, "on past the newest wraps to the oldest");
+        f.run(&t, From::Prev);
+        assert_eq!(f.index, 4, "back past the oldest wraps to the newest");
     }
 
     #[test]
     fn case_whole_words_and_regex() {
         let t = term_with(LINES);
         let mut f = Find { case: true, ..find("alpha") };
-        f.run(&t, From::Newest);
+        f.run(&t, From::Settle);
         assert_eq!(f.count, 3, "Alpha is not alpha with match-case on");
         let mut f = find("ALPHA");
-        f.run(&t, From::Newest);
+        f.run(&t, From::Settle);
         assert_eq!(f.count, 4, "match-case off ignores case even with capitals typed");
         let mut f = Find { case: true, ..find("Alpha") };
-        f.run(&t, From::Newest);
+        f.run(&t, From::Settle);
         assert_eq!(f.count, 1);
         let mut f = Find { word: true, ..find("alpha") };
-        f.run(&t, From::Newest);
+        f.run(&t, From::Settle);
         assert_eq!(f.count, 3, "alphabet is not the word alpha");
         let mut f = Find { regex: true, ..find("t[wh]") };
-        f.run(&t, From::Newest);
+        f.run(&t, From::Settle);
         assert_eq!(f.count, 2, "two and three");
         let mut f = Find { regex: true, ..find(r"\balpha\b") };
-        f.run(&t, From::Newest);
+        f.run(&t, From::Settle);
         assert_eq!((f.bad, f.count), (false, 3), "a typed \\b works too");
     }
 
@@ -280,10 +294,10 @@ mod tests {
     fn text_is_text_unless_asked() {
         let t = term_with(&["cost is $5.00 (approx)", "costXis"]);
         let mut f = find("$5.00 (approx)");
-        f.run(&t, From::Newest);
+        f.run(&t, From::Settle);
         assert_eq!(f.count, 1);
         let mut f = find("cost.is");
-        f.run(&t, From::Newest);
+        f.run(&t, From::Settle);
         assert_eq!(f.count, 0, "a dot is a dot");
     }
 
@@ -291,10 +305,10 @@ mod tests {
     fn a_bad_pattern_says_so_and_keeps_the_place() {
         let t = term_with(LINES);
         let mut f = Find { regex: true, ..find("alpha") };
-        f.run(&t, From::Newest);
+        f.run(&t, From::Settle);
         let before = f.current.clone();
         f.query = "alpha[".into();
-        f.run(&t, From::Newest);
+        f.run(&t, From::Settle);
         assert!(f.bad);
         assert_eq!(f.status(), "bad pattern");
         assert_eq!(f.current, before);
@@ -304,10 +318,10 @@ mod tests {
     fn nothing_found_and_nothing_asked() {
         let t = term_with(LINES);
         let mut f = find("zebra");
-        f.run(&t, From::Newest);
+        f.run(&t, From::Settle);
         assert_eq!((f.current.is_none(), f.status()), (true, "no results".to_string()));
         let mut f = find("");
-        f.run(&t, From::Newest);
+        f.run(&t, From::Settle);
         assert_eq!(f.status(), "");
     }
 

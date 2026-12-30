@@ -641,7 +641,7 @@ impl TermView {
         self.find = Some(f);
         self.sync_find();
         crate::trace("find: open");
-        self.search(find::From::Newest, cx);
+        self.search(find::From::Settle, cx);
     }
 
     fn close_find(&mut self, cx: &mut Context<Self>) {
@@ -689,7 +689,7 @@ impl TermView {
                         _ => f.word = !f.word,
                     }
                 }
-                v.search(find::From::Newest, cx);
+                v.search(find::From::Settle, cx);
             }))
         };
         div()
@@ -745,8 +745,8 @@ impl TermView {
             .child(toggle("find-case", "Aa", "Match case", f.case, 0, cx))
             .child(toggle("find-regex", ".*", "Regular expression", f.regex, 1, cx))
             .child(toggle("find-word", "ab", "Whole word", f.word, 2, cx))
-            .child(button("find-prev", "↑", "Previous match (Shift+Enter)", false).on_click(cx.listener(|v, _e, _w, cx| v.search(find::From::Next, cx))))
-            .child(button("find-next", "↓", "Next match (Enter)", false).on_click(cx.listener(|v, _e, _w, cx| v.search(find::From::Prev, cx))))
+            .child(button("find-prev", "↑", "Previous match (Shift+Enter)", false).on_click(cx.listener(|v, _e, _w, cx| v.search(find::From::Prev, cx))))
+            .child(button("find-next", "↓", "Next match (Enter)", false).on_click(cx.listener(|v, _e, _w, cx| v.search(find::From::Next, cx))))
             .child(button("find-close", "×", "Close (Esc)", false).on_click(cx.listener(|v, _e, _w, cx| v.close_find(cx))))
             .into_any_element()
     }
@@ -786,7 +786,8 @@ impl TermView {
         self.blink_at = std::time::Instant::now();
         match k.key.as_str() {
             "escape" => self.close_find(cx),
-            "enter" => self.search(if m.shift { find::From::Next } else { find::From::Prev }, cx),
+            // Enter goes on to the next match, Shift+Enter back, as the app's.
+            "enter" => self.search(if m.shift { find::From::Prev } else { find::From::Next }, cx),
             "c" | "r" | "w" if only_alt => {
                 if let Some(f) = self.find.as_mut() {
                     match k.key.as_str() {
@@ -795,7 +796,7 @@ impl TermView {
                         _ => f.word = !f.word,
                     }
                 }
-                self.search(find::From::Newest, cx);
+                self.search(find::From::Settle, cx);
             }
             // Find again while the bar is up: the query selected again, as
             // a browser does.
@@ -816,7 +817,7 @@ impl TermView {
                 match self.find_field.key(k, crate::field::clip(cx)) {
                     crate::field::Key::Edited => {
                         self.sync_find();
-                        self.search(find::From::Newest, cx);
+                        self.search(find::From::Settle, cx);
                     }
                     crate::field::Key::Moved => cx.notify(),
                     crate::field::Key::Not => {}
@@ -1595,7 +1596,7 @@ impl EntityInputHandler for TermView {
             self.find_field.insert(&text.chars().filter(|c| !c.is_control()).collect::<String>());
             self.blink_at = std::time::Instant::now();
             self.sync_find();
-            self.search(find::From::Newest, cx);
+            self.search(find::From::Settle, cx);
             return;
         }
         if !text.is_empty() {
@@ -1726,6 +1727,8 @@ struct Run {
     strike: bool,
     /// A box-drawing or block character, drawn as shapes (boxdraw.rs).
     drawn: bool,
+    /// A symbol that is text by default (✔ ⚠ ☺), in the symbol font.
+    symbol: bool,
 }
 
 impl Render for TermView {
@@ -2153,9 +2156,11 @@ fn paint_grid(
         }
         // Readable against what is actually behind it, as the app's xterm
         // makes it (minimumContrastRatio 4.5). The cursor cell is left as it
-        // is: it is the inverse of the theme by design.
+        // is: it is the inverse of the theme by design. So are box, block
+        // and Powerline glyphs, which xterm.js treats as background colour
+        // (treatGlyphAsBackgroundColor): a black █ is a black square.
         let is_cursor_cell = show_cursor && focused && cursor.shape == CursorShape::Block && indexed.point == cursor.point;
-        if !is_cursor_cell {
+        if !is_cursor_cell && !shape_glyph(cell.c) {
             fg = crate::contrast::for_paint(fg, bg);
         }
         if cell.flags.contains(Flags::DIM) {
@@ -2186,10 +2191,12 @@ fn paint_grid(
         // A wide glyph gets a run of its own: forced widths are per glyph,
         // and it needs two cells.
         let drawn = crate::boxdraw::is_drawn(ch);
+        let symbol = text_symbol(ch, cell.zerowidth().is_some_and(|z| z.contains(&'\u{FE0F}')));
         let joins = width == 1
             && !drawn
+            && !symbol
             && line.last().is_some_and(|r| {
-                !r.drawn && r.col + r.cells == col && r.fg == fg && r.bold == bold && r.italic == italic
+                !r.drawn && !r.symbol && r.col + r.cells == col && r.fg == fg && r.bold == bold && r.italic == italic
                     && r.underline == underline && r.strike == strike && r.cells == r.text.chars().count()
             });
         if joins {
@@ -2197,7 +2204,7 @@ fn paint_grid(
             r.text.push(ch);
             r.cells += 1;
         } else {
-            line.push(Run { col, text: ch.to_string(), cells: width, fg, bold, italic, underline, strike, drawn });
+            line.push(Run { col, text: ch.to_string(), cells: width, fg, bold, italic, underline, strike, drawn, symbol });
         }
         if let Some(zw) = cell.zerowidth() {
             // Combining marks ride on their base character; they make the run
@@ -2298,6 +2305,7 @@ fn paint_grid(
                 font: Font {
                     weight: if r.bold { FontWeight::BOLD } else { FontWeight::NORMAL },
                     style: if r.italic { FontStyle::Italic } else { FontStyle::Normal },
+                    family: if r.symbol { "Segoe UI Symbol".into() } else { font.family.clone() },
                     ..font.clone()
                 },
                 color: r.fg,
@@ -2371,6 +2379,26 @@ fn cursor_row<L: EventListener>(t: &Term<L>, dropped: u64) -> u64 {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn text_symbols_are_those_a_browser_draws_as_text() {
+        for c in ['✔', '⚠', '☺', '✈', '❤', '☝'] {
+            assert!(super::text_symbol(c, false), "{c:?}");
+            assert!(!super::text_symbol(c, true), "{c:?} with U+FE0F is an emoji");
+        }
+        for c in ['😀', '✅', '⭐', '⚡', 'a', '©', '✗', '→', 'λ'] {
+            assert!(!super::text_symbol(c, false), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn shapes_are_left_out_of_the_contrast_rule_as_in_xterm() {
+        for c in ['█', '─', '╬', '░', '\u{E0B0}'] {
+            assert!(super::shape_glyph(c), "{c:?}");
+        }
+        for c in ['a', '✔', '⚠', ' '] {
+            assert!(!super::shape_glyph(c), "{c:?}");
+        }
+    }
     fn big_term() -> Term<VoidListener> {
         Term::new(Config { scrolling_history: HISTORY + SLACK, ..Config::default() }, &TermSize::new(20, 10), VoidListener)
     }
@@ -2449,6 +2477,22 @@ mod tests {
 /// What ends a word for a double-click: xterm.js's default, which the app
 /// keeps, so C:\\path\\file.txt:12 and a URL are one word, where
 /// alacritty's own stops at the colon.
+/// A symbol a browser draws as text, in the text's colour, not as a colour
+/// emoji: Emoji, but not Emoji_Presentation (✔ ⚠ ☺ ✈), unless U+FE0F asks
+/// for the emoji. The terminal font has none of these, and the system's
+/// fallback would take the colour emoji font; the app's webview takes Segoe
+/// UI Symbol. Below U+2000 (© ®) the terminal font has its own.
+fn text_symbol(c: char, emoji_selector: bool) -> bool {
+    use unicode_properties::emoji::{EmojiStatus, UnicodeEmoji};
+    !emoji_selector && c as u32 >= 0x2000 && matches!(c.emoji_status(), EmojiStatus::EmojiOther | EmojiStatus::EmojiModifierBase)
+}
+
+/// Glyphs xterm.js paints as shapes and leaves out of its contrast rule:
+/// box drawing and blocks (U+2500-259F) and Powerline's (U+E0A4-E0D6).
+fn shape_glyph(c: char) -> bool {
+    matches!(c as u32, 0x2500..=0x259F | 0xE0A4..=0xE0D6)
+}
+
 const WORD_SEPARATORS: &str = " ()[]{}',\"`";
 
 /// The modifier bits a mouse report carries, as xterm's: Shift 4, Alt 8,

@@ -37,6 +37,8 @@ qrcodegen = "1.8"
 png = "0.18"
 # Text fields move by grapheme, as a browser input does (in the tree already).
 unicode-segmentation = "1"
+# Which symbols a browser draws as text, not colour emoji (in the tree already).
+unicode-properties = { version = "0.1", default-features = false, features = ["emoji"] }
 # Toasts, as the app's notification plugin raises them on Windows.
 tauri-winrt-notification = "0.7"
 # The window's handle, to ask Windows whether it is in front: gpui's own.

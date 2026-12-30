@@ -1987,6 +1987,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tauri-winrt-notification 0.7.3",
+ "unicode-properties",
  "unicode-segmentation",
  "ureq",
  "windows 0.61.3",

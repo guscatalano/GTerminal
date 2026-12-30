@@ -850,15 +850,20 @@ $(Text $s)" }
     else { Pass "command marks: Ctrl+Shift+E, Up and Down land on the right prompts after 13,000 lines trimmed the history" }
 
     # 16. Find (Ctrl+Shift+F), in the same window, its history now full.
-    # Two lines carry the needle, 400 lines apart; the commands that print
-    # them build it from pieces so their echo is not a match. Typing finds
-    # the newer one; Enter goes up to the older, scrolled into view, and
-    # wraps back; case is ignored until Alt+C; Esc closes and returns to
-    # the live view, and nothing typed into the bar reached the shell.
+    # Three lines carry the needle, the first 400 lines above the others
+    # (three, so going on and going back cannot pass for each other); the
+    # commands that print
+    # them build it from pieces so their echo is not a match. As the app's
+    # xterm search (findNext from the top, incremental while typing):
+    # typing finds the oldest, scrolled into view; Enter goes on to the
+    # next and wraps back to it, Shift+Enter goes back; case is ignored until
+    # Alt+C; Esc closes and leaves the view where it was, and nothing typed
+    # into the bar reached the shell.
     Press 0x4C @(0x11)          # Ctrl+L: a clean screen to read
     Type-Line '"nee" + "dle-7 first"'
     Type-Line '1..400 | % { "pad $_" }'
     Type-Line '"nee" + "dle-7 second"'
+    Type-Line '"nee" + "dle-7 third"'
     Type-Line '1..5 | % { "after $_" }'
     $s = Wait-Screen { param($s) @($s.lines | Where-Object { $_ -eq 'after 5' }).Count -ge 1 } 20000
     $rowText = { param($s) if ($s.find -and @($s.find.current).Count -gt 0) { "$($s.lines[$s.find.current[0][0]])" } else { "" } }
@@ -866,41 +871,45 @@ $(Text $s)" }
     $s = Wait-Screen { param($s) $null -ne $s.find } 3000
     $opened = $null -ne $s.find
     [Chk.W]::Text($script:hwnd, "needle-7")
-    $s = Wait-Screen { param($s) $s.find.status -eq '2/2' } 3000
-    $typed = $s.find.status; $typedRow = & $rowText $s
-    Press 0x0D                  # Enter: up to the older one
-    $s = Wait-Screen { param($s) $s.find.status -eq '1/2' } 3000
-    $olderStatus = $s.find.status; $olderRow = & $rowText $s; $olderOffset = $s.display_offset
-    Press 0x0D                  # and again: wraps to the newest
-    $s = Wait-Screen { param($s) $s.find.status -eq '2/2' } 3000
+    $s = Wait-Screen { param($s) $s.find.status -eq '1/3' -and $s.display_offset -gt 0 } 3000
+    $typed = $s.find.status; $typedRow = & $rowText $s; $typedOffset = $s.display_offset
+    Press 0x0D                  # Enter: on to the next one
+    $s = Wait-Screen { param($s) $s.find.status -eq '2/3' } 3000
+    $newerStatus = $s.find.status; $newerRow = & $rowText $s
+    Press 0x0D                  # twice more: the newest, then round to the oldest
+    $null = Wait-Screen { param($s) $s.find.status -eq '3/3' } 3000
+    Press 0x0D
+    $s = Wait-Screen { param($s) $s.find.status -eq '1/3' } 3000
     $wrapStatus = $s.find.status
+    Press 0x0D @(0x10)          # Shift+Enter: back, past the oldest, to the newest
+    $s = Wait-Screen { param($s) $s.find.status -eq '3/3' } 3000
+    $backStatus = $s.find.status
     foreach ($i in 1..8) { Press 0x08 }   # Backspace it all
     [Chk.W]::Text($script:hwnd, "NEEDLE-7")
-    $s = Wait-Screen { param($s) $s.find.query -eq 'NEEDLE-7' -and $s.find.status -eq '2/2' } 3000
+    $s = Wait-Screen { param($s) $s.find.query -eq 'NEEDLE-7' -and $s.find.status -eq '1/3' } 3000
     $upperStatus = $s.find.status
     Press 0x43 @(0x12)          # Alt+C: match case
     $s = Wait-Screen { param($s) $s.find.case -eq $true } 3000
     $caseStatus = $s.find.status
-    # Case off again, and Enter up to the older match, scrolled back: Esc
-    # from there must leave the view on it.
+    # Case off again: the search settles on the older match, scrolled back.
+    # Esc from there must leave the view on it.
     Press 0x43 @(0x12)
-    $null = Wait-Screen { param($s) $s.find.case -eq $false } 3000
-    Press 0x0D
-    $s = Wait-Screen { param($s) $s.find.status -eq '1/2' -and $s.display_offset -gt 0 } 3000
+    $s = Wait-Screen { param($s) $s.find.case -eq $false -and $s.find.status -eq '1/3' -and $s.display_offset -gt 0 } 3000
     $preEsc = (Screen).display_offset
     Press 0x1B                  # Esc: the bar goes and the view stays, as the app's
     $s = Wait-Screen { param($s) $null -eq $s.find } 3000
     $closed = $null -eq $s.find -and $preEsc -gt 0 -and $s.display_offset -eq $preEsc
     $prompt = "$(@($s.lines | Where-Object { $_ -match '^PS [A-Z]:\\' })[-1])"
     if (-not $opened) { Fail "Ctrl+Shift+F did not open the find bar" }
-    elseif ($typed -ne '2/2' -or $typedRow -notmatch 'needle-7 second') { Fail "typing found '$typed' on '$typedRow', wanted 2/2 on 'needle-7 second'" }
-    elseif ($olderStatus -ne '1/2' -or $olderRow -notmatch 'needle-7 first' -or $olderOffset -le 0) { Fail "Enter found '$olderStatus' on '$olderRow' at offset $olderOffset, wanted 1/2 on 'needle-7 first', scrolled back" }
-    elseif ($wrapStatus -ne '2/2') { Fail "Enter past the oldest gave '$wrapStatus', wanted it to wrap to 2/2" }
-    elseif ($upperStatus -ne '2/2') { Fail "NEEDLE-7 with match case off found '$upperStatus', wanted 2/2" }
+    elseif ($typed -ne '1/3' -or $typedRow -notmatch 'needle-7 first' -or $typedOffset -le 0) { Fail "typing found '$typed' on '$typedRow' at offset $typedOffset, wanted 1/3 on 'needle-7 first', scrolled back" }
+    elseif ($newerStatus -ne '2/3' -or $newerRow -notmatch 'needle-7 second') { Fail "Enter found '$newerStatus' on '$newerRow', wanted 2/3 on 'needle-7 second'" }
+    elseif ($wrapStatus -ne '1/3') { Fail "Enter past the newest gave '$wrapStatus', wanted it to wrap to 1/3" }
+    elseif ($backStatus -ne '3/3') { Fail "Shift+Enter past the oldest gave '$backStatus', wanted it to wrap back to 3/3" }
+    elseif ($upperStatus -ne '1/3') { Fail "NEEDLE-7 with match case off found '$upperStatus', wanted 1/3" }
     elseif ($caseStatus -ne 'no results') { Fail "with Alt+C on, NEEDLE-7 found '$caseStatus', wanted no results" }
     elseif (-not $closed) { Fail "Esc left the bar open or moved the view (offset $preEsc before, $($s.display_offset) after)" }
     elseif ($prompt -match 'needle|NEEDLE') { Fail "the shell got what was typed into the bar: '$prompt'" }
-    else { Pass "find: typing, Enter up and around, case, and Esc, over a full history" }
+    else { Pass "find: typing from the top, Enter on and around, Shift+Enter back, case, and Esc, over a full history" }
   }
 
   }
@@ -4267,6 +4276,69 @@ $(Text $s)" }
   elseif (-not $out74 -or -not $in74) { Fail "focus: ConPTY asked for focus reports and got out '$out74', in '$in74' (last: $out74Why)" }
   elseif (-not $taken74 -or $a74 -ne 'a74') { Fail "Ctrl+Shift+A on an unsplit tab should type nothing, the line was '$a74', taken '$taken74'" }
   else { Pass "terminal: bold red is bright (#$boldRgb, plain #$plainRgb), box lines meet across rows, a double-click takes a path:line whole, focus is reported, Ctrl+Shift+A unsplit types nothing" }
+  }
+  if (& $runs 75) {
+  # 75. Shapes and symbols as the app's xterm.js draws them, read off the
+  # window's pixels in One Dark. A black block is black: box, block and
+  # Powerline glyphs are left out of the contrast rule (xterm.js treats
+  # them as background colour), where a letter in black would be lifted to
+  # grey. The light shade is xterm.js's dot pattern, some pixels the
+  # colour and most the background, not a flat tint. And a symbol that is
+  # text by default (a red warning sign) is drawn in its colour, as the
+  # webview draws it, not as a colour emoji.
+  Use-Chk70
+  Set-Config '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0,"status_bar":false,"theme":"one-dark","bg_style":"none","line_height":1.6,"font_size":20}'
+  & $startWith @()
+  $null = & $waitSince 'window open, tabs' 10000
+  $mark = (Get-Content $trace).Count
+  Press 0x54 @(0x11, 0x10)
+  $null = & $waitSince 'session \d+: first output' 8000
+  Start-Sleep -Milliseconds 1500
+  Type-Line 'cls'
+  Start-Sleep -Milliseconds 500
+  $draw75 = Join-Path $Scratch "draw75.ps1"
+  Set-Content $draw75 '[Console]::OutputEncoding = [Text.Encoding]::UTF8; $e = [char]27; [Console]::Write("$e[30m" + ([string][char]0x2588 * 6) + "$e[0m blk75`n$e[97m" + ([string][char]0x2591 * 6) + "$e[0m shd75`n$e[31m" + ([string][char]0x26A0 + " ") * 6 + "$e[0m chk75`n")'
+  Type-Line "powershell -NoProfile -ExecutionPolicy Bypass -File `"$draw75`""
+  $s = Wait-Screen { param($s) @($s.lines | Where-Object { $_ -match 'chk75$' }).Count -ge 1 } 8000
+  $rowOf = { param($pat) [array]::IndexOf(@($s.lines), (@($s.lines | Where-Object { $_ -match $pat }) | Select-Object -First 1)) }
+  $rowK = & $rowOf 'blk75$'; $rowS = & $rowOf 'shd75$'; $rowC = & $rowOf '^\u26A0 .*chk75$'
+  $bmp = [Chk70]::Client($script:hwnd)
+  $bg75 = $bmp.GetPixel([int]($s.origin_x + 70 * $s.cell_w), [int]($s.origin_y + ($rowK + 0.5) * $s.cell_h))
+  $diff = { param($a, $b) [Math]::Abs($a.R - $b.R) + [Math]::Abs($a.G - $b.G) + [Math]::Abs($a.B - $b.B) }
+  # The black block, in the middle of its second cell.
+  $kp = CellXY $s 1 $rowK; $k75 = $bmp.GetPixel($kp[0], $kp[1])
+  $black75 = '{0:x2}{1:x2}{2:x2}' -f $k75.R, $k75.G, $k75.B
+  $dark75 = [Math]::Max($k75.R, [Math]::Max($k75.G, $k75.B)) -lt 0x50
+  # Every pixel of the shade's third cell: bright ones and background ones.
+  $x0 = [int]($s.origin_x + 2 * $s.cell_w); $y0 = [int]($s.origin_y + $rowS * $s.cell_h)
+  $lit75 = 0; $plain75 = 0; $all75 = 0
+  for ($yy = $y0 + 1; $yy -lt [int]($y0 + $s.cell_h) - 1; $yy++) {
+    for ($xx = $x0 + 1; $xx -lt [int]($x0 + $s.cell_w) - 1; $xx++) {
+      $p = $bmp.GetPixel($xx, $yy); $all75++
+      if ([Math]::Min($p.R, [Math]::Min($p.G, $p.B)) -gt 0xb0) { $lit75++ }
+      elseif ((& $diff $p $bg75) -lt 24) { $plain75++ }
+    }
+  }
+  $dots75 = $lit75 -gt 0 -and $plain75 * 2 -gt $all75
+  # The warning signs: of the pixels that are not background, how many
+  # are red - One Dark's red, not the colour emoji's orange-yellow, whose
+  # green is most of its red.
+  $red75 = 0; $ink75 = 0
+  $x0 = [int]$s.origin_x; $y0 = [int]($s.origin_y + $rowC * $s.cell_h)
+  for ($yy = $y0; $yy -lt [int]($y0 + $s.cell_h); $yy++) {
+    for ($xx = $x0; $xx -lt [int]($x0 + 12 * $s.cell_w); $xx++) {
+      $p = $bmp.GetPixel($xx, $yy)
+      if ((& $diff $p $bg75) -gt 60) { $ink75++; if ($p.G -lt $p.R * 0.6 -and $p.B -lt $p.R * 0.7) { $red75++ } }
+    }
+  }
+  # The row as drawn, kept beside the log for a run read later.
+  try { $crop = $bmp.Clone([Drawing.Rectangle]::new([int]$s.origin_x, [int]($s.origin_y + $rowC * $s.cell_h), [int](14 * $s.cell_w), [int]$s.cell_h), $bmp.PixelFormat); $crop.Save((Join-Path $Scratch 'symbols75.png')); $crop.Dispose() } catch {}
+  $bmp.Dispose()
+  $redShare75 = if ($ink75) { [Math]::Round($red75 / $ink75, 2) } else { 0 }
+  if ($rowK -lt 0 -or -not $dark75) { Fail "shapes: a black block should stay black, as xterm.js leaves blocks out of the contrast rule; drew #$black75 (row $rowK)" }
+  elseif ($rowS -lt 0 -or -not $dots75) { Fail "shades: the light shade should be dots on the background, got $lit75 lit and $plain75 background of $all75 pixels (row $rowS)" }
+  elseif ($rowC -lt 0 -or $ink75 -lt 20 -or $redShare75 -lt 0.6) { Fail "symbols: a red warning sign should be drawn red, as text, not a yellow emoji; $red75 of $ink75 inked pixels were red (row $rowC)" }
+  else { Pass "drawing: a black block stays black (#$black75), the light shade is dots ($lit75 lit of $all75), a red warning sign is red text ($red75 of $ink75)" }
   }
 } catch {
   # Where a check broke, not only what: the line, for a run read later.
