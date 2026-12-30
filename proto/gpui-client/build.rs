@@ -12,6 +12,9 @@ fn main() {
     copy("stats.rs");
     copy("nowplaying.rs");
     copy("update.rs");
+    // The status bar's weather and Claude Code items.
+    copy("weather.rs");
+    copy("claude_usage.rs");
     // Remote control's server, with its page and the page's terminal
     // engine, as the app's build.rs puts them beside it.
     copy("remote.rs");

@@ -34,6 +34,8 @@ pub enum Kind {
     Text { placeholder: &'static str },
     /// Every theme, built-in and custom.
     Theme,
+    /// A key combination, pressed or picked (the app's mkHotkeyPicker).
+    Hotkey,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -87,6 +89,8 @@ pub const ROWS: &[Row] = &[
         key: "cursor_style",
         kind: Kind::Choice(&[("", "Theme default"), ("bar", "Bar"), ("block", "Block"), ("underline", "Underline")], Store::Str { unset: "" }),
     },
+    Row { section: "Appearance", title: "Tab width (px)", key: "tab_width", kind: Kind::Number { min: 110, max: 400, default: 220 } },
+    Row { section: "Appearance", title: "Cursor blink", key: "cursor_blink", kind: Kind::Choice(&[("on", "On"), ("off", "Off")], Store::Bool { on: "on", default: true }) },
     Row {
         section: "Appearance",
         title: "Background",
@@ -99,6 +103,7 @@ pub const ROWS: &[Row] = &[
     Row { section: "Appearance", title: "Background image", key: "bg_image", kind: Kind::Text { placeholder: "C:\\path\\to\\image.jpg or https://…" } },
     Row { section: "Appearance", title: "Background dim (%)", key: "bg_dim", kind: Kind::Number { min: 0, max: 95, default: 50 } },
     Row { section: "Appearance", title: "Background transparency (%)", key: "bg_transparency", kind: Kind::Number { min: 0, max: 100, default: 100 } },
+    Row { section: "Appearance", title: "Decoration gutter", key: "overview_ruler", kind: Kind::Choice(&[("on", "Show"), ("off", "Hide")], Store::Bool { on: "on", default: true }) },
     Row { section: "Appearance", title: "Hide button on tabs", key: "tab_hide_button", kind: Kind::Choice(&[("on", "Show"), ("off", "Hide")], Store::Bool { on: "on", default: true }) },
     Row {
         section: "Window",
@@ -109,8 +114,11 @@ pub const ROWS: &[Row] = &[
             Store::Str { unset: "\u{0}" },
         ),
     },
+    Row { section: "Window", title: "Confirm before closing", key: "close_confirm", kind: Kind::Choice(ON_OFF, Store::Bool { on: "on", default: true }) },
     Row { section: "Window", title: "Ask which terminals to restore", key: "restore_prompt", kind: Kind::Choice(ON_OFF, Store::Bool { on: "on", default: true }) },
     Row { section: "Window", title: "Ask when more than", key: "restore_prompt_at", kind: Kind::Number { min: 1, max: 50, default: 3 } },
+    Row { section: "Window", title: "Summon animation", key: "summon_animation", kind: Kind::Choice(&[("fade", "Fade"), ("none", "Instant")], Store::Str { unset: "fade" }) },
+    Row { section: "Window", title: "Summon hotkey", key: "summon_hotkey", kind: Kind::Hotkey },
     Row { section: "Keyboard and input", title: "Ctrl+F finds", key: "ctrl_f_find", kind: Kind::Choice(ON_OFF, Store::Bool { on: "on", default: true }) },
     Row { section: "Keyboard and input", title: "Say when a long command finishes", key: "notify_done", kind: Kind::Choice(OFF_ON, Store::Bool { on: "on", default: false }) },
     Row { section: "Keyboard and input", title: "…after this long", key: "notify_after_seconds", kind: Kind::Number { min: 5, max: 3600, default: 30 } },
@@ -122,6 +130,11 @@ pub const ROWS: &[Row] = &[
     },
     Row { section: "Keyboard and input", title: "Clickable file paths", key: "file_links", kind: Kind::Choice(ON_OFF, Store::Bool { on: "on", default: true }) },
     Row { section: "Keyboard and input", title: "…opened with", key: "editor_command", kind: Kind::Text { placeholder: "code -g {file}:{line}:{col}" } },
+    // Stored for the app's sake, as the app's own description says: Windows
+    // drops pictures on the way to the window, so neither draws one.
+    Row { section: "Keyboard and input", title: "Pictures in the terminal", key: "images", kind: Kind::Choice(ON_OFF, Store::Bool { on: "on", default: false }) },
+    Row { section: "Keyboard and input", title: "…and how much to keep", key: "images_storage_mb", kind: Kind::Number { min: 1, max: 256, default: 32 } },
+    Row { section: "Keyboard and input", title: "Copy on select", key: "copy_on_select", kind: Kind::Choice(OFF_ON, Store::Bool { on: "on", default: false }) },
     Row {
         section: "Keyboard and input",
         title: "Right-click",
@@ -129,6 +142,9 @@ pub const ROWS: &[Row] = &[
         kind: Kind::Choice(&[("menu", "Menu"), ("paste", "Copy / paste")], Store::Str { unset: "\u{0}" }),
     },
     Row { section: "Keyboard and input", title: "Ctrl+V pastes", key: "ctrl_v_paste", kind: Kind::Choice(ON_OFF, Store::Bool { on: "on", default: true }) },
+    Row { section: "Keyboard and input", title: "Warn before big pastes", key: "paste_warn", kind: Kind::Choice(ON_OFF, Store::Bool { on: "on", default: true }) },
+    Row { section: "Keyboard and input", title: "Warn at (lines)", key: "paste_warn_lines", kind: Kind::Number { min: 2, max: 200, default: 3 } },
+    Row { section: "Keyboard and input", title: "Warn at (characters)", key: "paste_warn_chars", kind: Kind::Number { min: 100, max: 100000, default: 2000 } },
     Row { section: "Keyboard and input", title: "Clickable links", key: "clickable_links", kind: Kind::Choice(ON_OFF, Store::Bool { on: "on", default: true }) },
     Row {
         section: "Keyboard and input",
@@ -136,6 +152,9 @@ pub const ROWS: &[Row] = &[
         key: "bell",
         kind: Kind::Choice(&[("audible", "Beep"), ("visual", "Flash"), ("none", "Silent")], Store::Str { unset: "\u{0}" }),
     },
+    Row { section: "Weather", title: "Postcode", key: "weather_zip", kind: Kind::Text { placeholder: "none — nothing is requested" } },
+    Row { section: "Weather", title: "Country", key: "weather_country", kind: Kind::Text { placeholder: "us" } },
+    Row { section: "Weather", title: "Units", key: "weather_fahrenheit", kind: Kind::Choice(&[("f", "Fahrenheit, mph"), ("c", "Celsius, km/h")], Store::Bool { on: "f", default: true }) },
     Row { section: "Status bar", title: "Status bar", key: "status_bar", kind: Kind::Choice(ON_OFF, Store::Bool { on: "on", default: true }) },
     Row { section: "Status bar", title: "Refresh (ms)", key: "status_interval_ms", kind: Kind::Number { min: 250, max: 60000, default: 2000 } },
     Row {
@@ -192,13 +211,28 @@ pub const ROWS: &[Row] = &[
             Store::Str { unset: "shell" },
         ),
     },
+    Row { section: "Sessions", title: "Default directory", key: "default_cwd", kind: Kind::Text { placeholder: "blank = home directory" } },
+    Row { section: "Sessions", title: "Keep history (days)", key: "history_days", kind: Kind::Number { min: 0, max: 365, default: 14 } },
     Row { section: "Sessions", title: "Undo window (minutes)", key: "grace_minutes", kind: Kind::Number { min: 0, max: 120, default: 5 } },
+    Row {
+        section: "Diagnostics",
+        title: "Log what this window does",
+        key: "ui_log",
+        kind: Kind::Choice(&[("errors", "Errors only"), ("full", "Everything"), ("off", "Nothing")], Store::Str { unset: "errors" }),
+    },
 ];
 
 /// Rows the window draws itself, in the Updates section, being status
 /// rather than a setting.
 #[allow(dead_code)]
 pub const DRAWN: &[&str] = &[
+    "Custom themes",
+    "Templates",
+    "Where the logs are",
+    "Items",
+    "Performance counters",
+    "Command items",
+    "Workspaces",
     "This build",
     "Update reminder",
     "Updating",
@@ -217,40 +251,23 @@ pub const DRAWN: &[&str] = &[
 /// The app's rows the prototype does not have yet, and why: the checklist.
 #[allow(dead_code)]
 pub const PENDING: &[(&str, &str)] = &[
-    ("Postcode", "weather is not in the status bar yet"),
-    ("Country", "weather is not in the status bar yet"),
-    ("Units", "weather is not in the status bar yet"),
 
     ("Update automatically", "installing stays the app's: the prototype only tells"),
     ("Versions", "installing stays the app's: the prototype only tells"),
-    ("Custom themes", "an editor of its own; custom themes are read and drawn already"),
-    ("Cursor blink", "the prototype's cursor does not blink"),
-    ("Tab width (px)", "the prototype's tabs share the strip's width"),
-    ("Decoration gutter", "the prototype draws no gutter"),
-    ("Confirm before closing", "the prototype closes by a second click, not a dialog"),
-    ("Summon animation", "the prototype shows and hides at once"),
-    ("Summon hotkey", "a key picker of its own; the hotkey works from config.json"),
     ("Renderer", "WebGL or DOM is the app's choice; the prototype has one renderer"),
-    ("Pictures in the terminal", "the prototype does not draw pictures"),
-    ("…and how much to keep", "the prototype does not draw pictures"),
-    ("Copy on select", "not yet"),
-    ("Warn before big pastes", "the prototype does not warn on paste yet"),
-    ("Warn at (lines)", "the prototype does not warn on paste yet"),
-    ("Warn at (characters)", "the prototype does not warn on paste yet"),
-    ("Items", "a picker of its own; status_items is read already"),
-    ("Performance counters", "counter items are not drawn yet"),
-    ("Command items", "command items are not drawn yet"),
-    ("Default directory", "new tabs start in the shell's own folder"),
-    ("Templates", "tab templates are not in the prototype"),
-    ("Workspaces", "workspaces are not in the prototype"),
-    ("Keep history (days)", "the history page is later in Phase 3"),
 
 
-    ("Log what this window does", "the prototype keeps its own trace, not ui.log"),
-    ("Where the logs are", "the prototype keeps its own trace, not ui.log"),
     ("Rendering engine", "about the WebView2 engine, which the prototype does not use"),
     ("Warn about an old engine", "about the WebView2 engine, which the prototype does not use"),
 ];
+
+/// A section's rows in the order the app's page has them (its source,
+/// read at build time), whatever order ROWS lists them in.
+pub fn in_app_order(rows: &mut [&Row]) {
+    static AT: OnceLock<HashMap<String, usize>> = OnceLock::new();
+    let at = AT.get_or_init(|| descriptions().iter().enumerate().map(|(i, (t, _))| (t.clone(), i)).collect());
+    rows.sort_by_key(|r| at.get(r.title).copied().unwrap_or(usize::MAX));
+}
 
 /// Every settingRow title in the app, in page order.
 #[allow(dead_code)]
@@ -372,7 +389,7 @@ pub fn value(row: &Row, config: &Value, theme_default: &str) -> String {
         }
         Kind::Choice(_, Store::Num) => v.as_f64().map(|n| n.to_string()).unwrap_or_default(),
         Kind::Number { default, .. } => v.as_i64().unwrap_or(if row.key == "bg_transparency" { theme_default.parse().unwrap_or(default) } else { default }).to_string(),
-        Kind::Text { .. } => v.as_str().unwrap_or_default().to_string(),
+        Kind::Text { .. } | Kind::Hotkey => v.as_str().unwrap_or_default().to_string(),
         Kind::Theme => v.as_str().unwrap_or("plain").to_string(),
     }
 }
@@ -387,7 +404,7 @@ pub fn set(row: &Row, config: &Value, choice: &str) -> Value {
         Kind::Choice(_, Store::Bool { on, .. }) => Some(json!(choice == on)),
         Kind::Choice(_, Store::Num) => choice.parse::<f64>().ok().map(|n| json!(n)),
         Kind::Number { min, max, .. } => Some(json!(choice.trim().parse::<i64>().unwrap_or(min).clamp(min, max))),
-        Kind::Text { .. } => Some(choice.trim()).filter(|s| !s.is_empty()).map(|s| json!(s)),
+        Kind::Text { .. } | Kind::Hotkey => Some(choice.trim()).filter(|s| !s.is_empty()).map(|s| json!(s)),
         Kind::Theme => Some(json!(choice)),
     };
     match put {
@@ -429,9 +446,51 @@ pub fn gear_target(has_update: bool) -> Option<&'static str> {
     has_update.then_some("Updates")
 }
 
+/// The combinations Windows keeps to itself and never lets the page see
+/// (Alt+Space opens a window's system menu): chosen, not pressed, as the
+/// app's list.
+pub const HOTKEY_PRESETS: &[(&str, &str)] = &[
+    ("Alt+Space", "Alt+Space"),
+    ("Control+Backquote", "Ctrl+`"),
+    ("Alt+Backquote", "Alt+`"),
+    ("Control+Shift+Backquote", "Ctrl+Shift+`"),
+    ("F12", "F12"),
+    ("Control+Alt+T", "Ctrl+Alt+T"),
+    ("Super+Backquote", "Win+`"),
+];
+
+/// The line under Postcode, as the app's: where a postcode goes, or that a
+/// blank one asks nothing.
+pub fn postcode_state(zip: &str) -> &'static str {
+    if zip.trim().is_empty() {
+        "Blank: nothing is requested, and the two items show a prompt instead of a reading."
+    } else {
+        "Looked up through Zippopotam, then Open-Meteo for the forecast and air quality. No account, no API key, and nothing goes to the developer."
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_are_drawn_in_the_apps_order() {
+        let app = app_titles();
+        let mut rows: Vec<&Row> = ROWS.iter().filter(|r| r.section == "Keyboard and input").collect();
+        in_app_order(&mut rows);
+        let titles: Vec<&str> = rows.iter().map(|r| r.title).collect();
+        let expect: Vec<&str> = app.iter().map(String::as_str).filter(|t| titles.contains(t)).collect();
+        assert_eq!(titles, expect);
+        let opened = titles.iter().position(|t| *t == "…opened with").unwrap();
+        assert_eq!(titles[opened + 1], "Pictures in the terminal");
+        assert_eq!(titles[opened + 3], "Copy on select");
+    }
+
+    #[test]
+    fn postcode_says_where_it_goes() {
+        assert!(postcode_state("  ").starts_with("Blank: nothing is requested"));
+        assert!(postcode_state("10001").starts_with("Looked up through Zippopotam"));
+    }
 
     fn row(title: &str) -> &'static Row {
         ROWS.iter().find(|r| r.title == title).unwrap()

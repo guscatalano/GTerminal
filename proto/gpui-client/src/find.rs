@@ -151,7 +151,8 @@ impl Find {
         RegexSearch::new(&pattern(&self.query, self.case, self.regex, self.word)).ok()
     }
 
-    /// "3 of 12", "no matches", "1000+", "bad pattern": what the bar says.
+    /// "3/12", "no results", "1000+", "bad pattern": what the bar says, in
+    /// the app's words (its search addon's count).
     pub fn status(&self) -> String {
         if self.bad {
             return "bad pattern".into();
@@ -160,11 +161,11 @@ impl Find {
             return String::new();
         }
         match (self.count, self.index) {
-            (0, _) => "no matches".into(),
+            (0, _) => "no results".into(),
             (n, _) if n >= COUNT_LIMIT => format!("{}+", COUNT_LIMIT),
             // The one being looked at has scrolled out of the history.
             (n, 0) => format!("{n} matches"),
-            (n, i) => format!("{i} of {n}"),
+            (n, i) => format!("{i}/{n}"),
         }
     }
 }
@@ -233,7 +234,7 @@ mod tests {
         assert_eq!(m.start().line, Line(1), "seven alpha is the newest: row 1 of the screen");
         // one, three (smart case: lowercase matches Alpha), five, seven.
         assert_eq!((f.index, f.count), (4, 4));
-        assert_eq!(f.status(), "4 of 4");
+        assert_eq!(f.status(), "4/4");
     }
 
     #[test]
@@ -304,7 +305,7 @@ mod tests {
         let t = term_with(LINES);
         let mut f = find("zebra");
         f.run(&t, From::Newest);
-        assert_eq!((f.current.is_none(), f.status()), (true, "no matches".to_string()));
+        assert_eq!((f.current.is_none(), f.status()), (true, "no results".to_string()));
         let mut f = find("");
         f.run(&t, From::Newest);
         assert_eq!(f.status(), "");

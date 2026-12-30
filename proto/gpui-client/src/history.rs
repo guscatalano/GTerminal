@@ -434,7 +434,7 @@ pub fn write_export(path: &Path, contents: &str) -> Result<(), String> {
 /// left on (the alternate screen, a hidden cursor) do not hide what it
 /// printed. A copy of mux.rs's MODE_RESET, which is private to the core;
 /// a test keeps the two the same, as the app's tests/modereset.mjs does.
-pub const MODE_RESET: &str = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b[?1049l\x1b[?47l\x1b[?1004l\x1b[?9001l\x1b[?25h\x1b[?7h\x1b[?6l\x1b[r\x1b[0m\r\n";
+pub const MODE_RESET: &str = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b[?1049l\x1b[?47l\x1b[?1004l\x1b[?9001l\x1b[?25h\x1b[?7h\x1b[?6l\x1b7\x1b[r\x1b8\x1b[0m\r\n";
 
 /// "1.5 MB" or "12 KB": a transcript's size (format.ts's fmtSize).
 pub fn size(b: u64) -> String {

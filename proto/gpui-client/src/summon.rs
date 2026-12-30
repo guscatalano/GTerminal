@@ -7,11 +7,12 @@
 //! window is also something a check can post to - WM_HOTKEY, the tray's
 //! callback, the menu's commands - without touching the real keyboard.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, RegisterHotKey, MAPVK_VSC_TO_VK, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN};
-use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, RegisterHotKey, UnregisterHotKey, MAPVK_VSC_TO_VK, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN};
+use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -27,6 +28,9 @@ pub enum Ask {
 /// The window class a check looks for.
 pub const CLASS: &str = "GTProtoSummon";
 const WM_TRAY: u32 = WM_APP + 1;
+/// Settings changed the hotkey: register the new one on this thread, which
+/// is the one RegisterHotKey must be called from.
+const WM_SET_HOTKEY: u32 = WM_APP + 2;
 const HOTKEY_ID: i32 = 1;
 pub const CMD_SHOW: usize = 1;
 pub const CMD_QUIT: usize = 2;
@@ -138,7 +142,143 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 static SENDER: OnceLock<flume::Sender<Ask>> = OnceLock::new();
-static SHOW_LABEL: OnceLock<String> = OnceLock::new();
+static SHOW_LABEL: Mutex<String> = Mutex::new(String::new());
+static VERSION: OnceLock<&'static str> = OnceLock::new();
+/// This process's message window: FindWindowEx would find another
+/// window's (the app's, or a second prototype's) as readily as its own.
+static OWN: AtomicIsize = AtomicIsize::new(0);
+static TRAY_ON: AtomicBool = AtomicBool::new(false);
+/// A hotkey asked for, and where to say whether it took.
+static HOTKEY_ASK: Mutex<Option<(Option<String>, flume::Sender<bool>)>> = Mutex::new(None);
+
+/// Register `accel` (or nothing) on `hwnd`, as the app's applySummonHotkey:
+/// false when it is taken or cannot be read.
+unsafe fn register(hwnd: HWND, accel: Option<&str>) -> bool {
+    let Some(a) = accel else { return true };
+    match parse(a) {
+        Some((mods, key)) => {
+            if unsafe { RegisterHotKey(hwnd, HOTKEY_ID, mods | MOD_NOREPEAT, to_vk(key)) } != 0 {
+                crate::trace(&format!("summon: registered {}", pretty(a)));
+                true
+            } else {
+                // Taken by another program - the app, running alongside.
+                crate::trace(&format!("summon: {} is taken", pretty(a)));
+                false
+            }
+        }
+        None => {
+            crate::trace(&format!("summon: cannot read {a:?}"));
+            false
+        }
+    }
+}
+
+/// The tray's tooltip and Show item, for the hotkey now set: the tray
+/// names the key, so it is told when the key changes (the app's
+/// refresh_tray).
+unsafe fn set_tray_strings(hwnd: HWND, accel: Option<&str>, add: bool) {
+    let shown = accel.map(pretty);
+    let (tip, show) = tray_strings(shown.as_deref(), VERSION.get().copied().unwrap_or(""));
+    if let Ok(mut l) = SHOW_LABEL.lock() {
+        *l = show;
+    }
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
+    for (d, s) in nid.szTip.iter_mut().zip(tip.encode_utf16().take(127)) {
+        *d = s;
+    }
+    if add {
+        if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } != 0 {
+            TRAY_ON.store(true, Ordering::SeqCst);
+            crate::trace(&format!("tray: {tip}"));
+        }
+    } else if TRAY_ON.load(Ordering::SeqCst) && unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) } != 0 {
+        crate::trace(&format!("tray: {tip}"));
+    }
+}
+
+/// Change the summon hotkey now (None: none), as settings does: the old
+/// one goes first, so it cannot linger. False when the new one could not
+/// be registered.
+pub fn set_hotkey(accel: Option<String>) -> bool {
+    let hwnd = OWN.load(Ordering::SeqCst);
+    if hwnd == 0 {
+        return false;
+    }
+    let (tx, rx) = flume::bounded(1);
+    if let Ok(mut a) = HOTKEY_ASK.lock() {
+        *a = Some((accel, tx));
+    }
+    unsafe { PostMessageW(hwnd as HWND, WM_SET_HOTKEY, 0, 0) };
+    rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or(false)
+}
+
+/// The app's `accelerator`: a key press as a hotkey, or None while only
+/// modifiers are down, for a key it cannot name, or for a plain key (a
+/// global shortcut with no modifier takes that key from every program;
+/// function keys are the exception people want). `key` is gpui's name.
+pub fn accelerator(ctrl: bool, alt: bool, shift: bool, win: bool, key: &str) -> Option<String> {
+    let mut mods = Vec::new();
+    if ctrl {
+        mods.push("Control");
+    }
+    if alt {
+        mods.push("Alt");
+    }
+    if shift {
+        mods.push("Shift");
+    }
+    if win {
+        mods.push("Super");
+    }
+    let base: String = if key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric() {
+        key.to_ascii_uppercase()
+    } else if let Some(n) = key.strip_prefix('f').and_then(|n| n.parse::<u32>().ok()).filter(|n| (1..=24).contains(n)) {
+        format!("F{n}")
+    } else {
+        // By where the key is, as the app's `code`: shifted, gpui names
+        // the character the key makes.
+        let named = match key {
+            "space" => "Space",
+            "`" | "~" => "Backquote",
+            "-" | "_" => "Minus",
+            "=" | "+" => "Equal",
+            "[" | "{" => "BracketLeft",
+            "]" | "}" => "BracketRight",
+            "\\" | "|" => "Backslash",
+            ";" | ":" => "Semicolon",
+            "'" | "\"" => "Quote",
+            "," | "<" => "Comma",
+            "." | ">" => "Period",
+            "/" | "?" => "Slash",
+            "escape" => "Escape",
+            "enter" => "Enter",
+            "tab" => "Tab",
+            "insert" => "Insert",
+            "delete" => "Delete",
+            "home" => "Home",
+            "end" => "End",
+            "pageup" => "PageUp",
+            "pagedown" => "PageDown",
+            "up" => "Up",
+            "down" => "Down",
+            "left" => "Left",
+            "right" => "Right",
+            _ => return None,
+        };
+        named.into()
+    };
+    if mods.is_empty() && !(base.starts_with('F') && base.len() > 1 && base[1..].parse::<u32>().is_ok()) {
+        return None;
+    }
+    mods.push(&base);
+    Some(mods.join("+"))
+}
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let send = |a: Ask| {
@@ -149,11 +289,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     };
     match msg {
         WM_HOTKEY if wp as i32 == HOTKEY_ID => send(Ask::Toggle),
+        WM_SET_HOTKEY => unsafe {
+            let ask = HOTKEY_ASK.lock().ok().and_then(|mut a| a.take());
+            if let Some((accel, tell)) = ask {
+                UnregisterHotKey(hwnd, HOTKEY_ID);
+                let ok = register(hwnd, accel.as_deref());
+                // Named whether or not it took, as the app's tray reads
+                // the config.
+                set_tray_strings(hwnd, accel.as_deref(), false);
+                let _ = tell.send(ok);
+            }
+        },
         WM_TRAY => match (lp & 0xFFFF) as u32 {
             WM_LBUTTONUP => send(Ask::Show),
             WM_RBUTTONUP | WM_CONTEXTMENU => unsafe {
                 let menu = CreatePopupMenu();
-                let show = wide(SHOW_LABEL.get().map(String::as_str).unwrap_or("Show GTerminal"));
+                let label = SHOW_LABEL.lock().map(|l| l.clone()).unwrap_or_default();
+                let show = wide(if label.is_empty() { "Show GTerminal" } else { &label });
                 let quit = wide("Quit GTerminal");
                 AppendMenuW(menu, MF_STRING, CMD_SHOW, show.as_ptr());
                 AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
@@ -200,33 +352,16 @@ pub fn start(accel: Option<String>, version: &'static str) -> flume::Receiver<As
             crate::trace("summon: no message window");
             return;
         }
-        let shown = accel.as_deref().map(pretty);
-        match accel.as_deref().and_then(|a| parse(a).map(|p| (a, p))) {
-            Some((a, (mods, key))) => {
-                if RegisterHotKey(hwnd, HOTKEY_ID, mods | MOD_NOREPEAT, to_vk(key)) != 0 {
-                    crate::trace(&format!("summon: registered {}", pretty(a)));
-                } else {
-                    // Taken by another program - the app, running alongside.
-                    crate::trace(&format!("summon: {} is taken", pretty(a)));
-                }
+        OWN.store(hwnd as isize, Ordering::SeqCst);
+        let _ = VERSION.set(version);
+        register(hwnd, accel.as_deref());
+        if tray {
+            set_tray_strings(hwnd, accel.as_deref(), true);
+        } else {
+            let shown = accel.as_deref().map(pretty);
+            if let Ok(mut l) = SHOW_LABEL.lock() {
+                *l = tray_strings(shown.as_deref(), version).1;
             }
-            None if accel.is_some() => crate::trace(&format!("summon: cannot read {:?}", accel.unwrap_or_default())),
-            None => {}
-        }
-        let (tip, show) = tray_strings(shown.as_deref(), version);
-        let _ = SHOW_LABEL.set(show);
-        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = hwnd;
-        nid.uID = 1;
-        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-        nid.uCallbackMessage = WM_TRAY;
-        nid.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
-        for (d, s) in nid.szTip.iter_mut().zip(tip.encode_utf16().take(127)) {
-            *d = s;
-        }
-        if tray && Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
-            crate::trace(&format!("tray: {tip}"));
         }
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -241,9 +376,8 @@ pub fn start(accel: Option<String>, version: &'static str) -> flume::Receiver<As
 /// Take the tray icon away before quitting, or it lingers until hovered.
 pub fn remove_tray() {
     unsafe {
-        let class = wide(CLASS);
-        let hwnd = FindWindowExW(HWND_MESSAGE, std::ptr::null_mut(), class.as_ptr(), std::ptr::null());
-        if !hwnd.is_null() {
+        let hwnd = OWN.load(Ordering::SeqCst) as HWND;
+        if !hwnd.is_null() && TRAY_ON.load(Ordering::SeqCst) {
             let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
             nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
             nid.hWnd = hwnd;
@@ -266,19 +400,109 @@ pub fn visible(hwnd: isize) -> bool {
     unsafe { IsWindowVisible(hwnd as HWND) != 0 && IsIconic(hwnd as HWND) == 0 }
 }
 
-pub fn hide(hwnd: isize) {
-    unsafe { ShowWindow(hwnd as HWND, SW_HIDE) };
+/// The app's fade (lib.rs: FADE_MS, FADE_STEPS, fade_alpha): the window
+/// itself, chrome and all, by layered-window alpha, which DWM composites.
+const FADE_MS: u64 = 140;
+const FADE_STEPS: u32 = 16;
+
+/// Alpha at step `i`, eased so most of the change happens early.
+pub fn fade_alpha(i: u32, steps: u32, appearing: bool) -> u8 {
+    let t = (i as f64 / steps as f64).clamp(0.0, 1.0);
+    let eased = 1.0 - (1.0 - t) * (1.0 - t);
+    let level = if appearing { eased } else { 1.0 - eased };
+    (level * 255.0).round() as u8
 }
 
-/// Bring it here. The checks run beside the user's own work, so under
-/// GTPROTO_NO_FOREGROUND it is shown without taking the keyboard.
-pub fn show(hwnd: isize) {
+/// Bumped at every summon: a fade-out that finds it changed was asked for
+/// the window back mid-fade, and leaves it be.
+static SUMMON_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The app's animate(): on unless summon_animation is "none".
+fn animate() -> bool {
+    gterminal_core::mux::read_config().get("summon_animation").and_then(|v| v.as_str()).unwrap_or("fade") != "none"
+}
+
+fn set_alpha(hwnd: isize, alpha: u8) {
     unsafe {
+        let ex = GetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE);
+        if ex & (WS_EX_LAYERED as isize) == 0 {
+            SetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE, ex | WS_EX_LAYERED as isize);
+        }
+        SetLayeredWindowAttributes(hwnd as HWND, 0, alpha, LWA_ALPHA);
+    }
+}
+
+/// Stop the window being layered once a fade is done: a layered window is
+/// composited down a slower path, and nothing should pay for a fade that
+/// finished long ago.
+fn clear_layer(hwnd: isize) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE);
+        if ex & (WS_EX_LAYERED as isize) == 0 {
+            return;
+        }
+        SetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+        SetWindowPos(hwnd as HWND, std::ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+}
+
+fn fade(hwnd: isize, appearing: bool) {
+    for i in 0..=FADE_STEPS {
+        set_alpha(hwnd, fade_alpha(i, FADE_STEPS, appearing));
+        std::thread::sleep(std::time::Duration::from_millis(FADE_MS / (FADE_STEPS as u64 + 1)));
+    }
+}
+
+/// Put it away: faded out, then hidden, off the UI thread (the app's
+/// leave), and opaque again while hidden, so whatever shows it next never
+/// gets a window that is still transparent.
+pub fn hide(hwnd: isize) {
+    if !animate() {
+        unsafe { ShowWindow(hwnd as HWND, SW_HIDE) };
+        return;
+    }
+    let asked = SUMMON_GEN.load(Ordering::SeqCst);
+    std::thread::spawn(move || {
+        fade(hwnd, false);
+        if SUMMON_GEN.load(Ordering::SeqCst) != asked {
+            // Summoned on its way out: undo the fade, not the summon.
+            set_alpha(hwnd, 255);
+            clear_layer(hwnd);
+            crate::trace("summon: fade out undone, summoned again");
+            return;
+        }
+        unsafe { ShowWindow(hwnd as HWND, SW_HIDE) };
+        set_alpha(hwnd, 255);
+        clear_layer(hwnd);
+        crate::trace("summon: faded out");
+    });
+}
+
+/// Bring it here, fading in from hidden (transparent before the show, so
+/// it never flashes at full strength first). The checks run beside the
+/// user's own work, so under GTPROTO_NO_FOREGROUND it is shown without
+/// taking the keyboard.
+pub fn show(hwnd: isize) {
+    SUMMON_GEN.fetch_add(1, Ordering::SeqCst);
+    unsafe {
+        let hidden = IsWindowVisible(hwnd as HWND) == 0;
+        let fading = hidden && animate();
+        if fading {
+            set_alpha(hwnd, 0);
+        }
         let quiet = std::env::var_os("GTPROTO_NO_FOREGROUND").is_some();
         let how = if IsIconic(hwnd as HWND) != 0 { SW_RESTORE } else if quiet { SW_SHOWNOACTIVATE } else { SW_SHOW };
         ShowWindow(hwnd as HWND, how);
         if !quiet {
             SetForegroundWindow(hwnd as HWND);
+        }
+        if fading {
+            std::thread::spawn(move || {
+                fade(hwnd, true);
+                set_alpha(hwnd, 255);
+                clear_layer(hwnd);
+                crate::trace("summon: faded in");
+            });
         }
     }
 }
@@ -286,6 +510,29 @@ pub fn show(hwnd: isize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fade_is_the_apps() {
+        assert_eq!(fade_alpha(0, 16, true), 0);
+        assert_eq!(fade_alpha(16, 16, true), 255);
+        assert_eq!(fade_alpha(0, 16, false), 255);
+        assert_eq!(fade_alpha(16, 16, false), 0);
+        assert!(fade_alpha(4, 16, true) > 255 / 4, "eased: most of it early");
+    }
+
+    #[test]
+    fn accelerator_is_the_apps() {
+        assert_eq!(accelerator(true, false, false, false, "`").as_deref(), Some("Control+Backquote"));
+        assert_eq!(accelerator(true, false, true, false, "~").as_deref(), Some("Control+Shift+Backquote"), "shifted, by where the key is");
+        assert_eq!(accelerator(true, true, false, false, "t").as_deref(), Some("Control+Alt+T"));
+        assert_eq!(accelerator(false, false, false, false, "f12").as_deref(), Some("F12"), "a function key alone is allowed");
+        assert_eq!(accelerator(false, false, false, false, "a"), None, "a plain key is not taken from every program");
+        assert_eq!(accelerator(true, false, false, false, "control"), None, "a modifier alone is not a key yet");
+        assert_eq!(accelerator(false, false, false, true, "space").as_deref(), Some("Super+Space"));
+        for a in ["Control+Backquote", "Control+Shift+Backquote", "Control+Alt+T", "F12", "Super+Space"] {
+            assert!(parse(a).is_some(), "{a} registers");
+        }
+    }
 
     #[test]
     fn the_apps_accelerators_parse() {
@@ -314,5 +561,50 @@ mod tests {
     fn the_tray_says_how_to_get_back() {
         assert_eq!(tray_strings(Some("Ctrl+`"), "1.2"), ("GTerminal 1.2 — press Ctrl+` to show".into(), "Show GTerminal\tCtrl+`".into()));
         assert_eq!(tray_strings(None, "1.2").0, "GTerminal 1.2 — no summon hotkey set");
+    }
+}
+
+/// The app's open_elevated_window: an administrator's window of this
+/// program, on its own channel (its own state and daemon: two daemons on
+/// one port file would lose each other's shells), with this build's
+/// settings copied over the first time, and what can cross over - a
+/// folder and a recording, never a command - left where it looks.
+pub fn open_elevated(cwd: Option<String>, replay: Option<String>) -> Result<(), String> {
+    use gterminal_core::mux;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let target = mux::state_dir_for(mux::ELEVATED_CHANNEL);
+    let _ = std::fs::create_dir_all(&target);
+    let config = target.join("config.json");
+    if !config.exists() {
+        let mine = mux::state_dir_path().join("config.json");
+        if mine.exists() {
+            let _ = std::fs::copy(&mine, &config);
+        }
+    }
+    if cwd.is_some() || replay.is_some() {
+        let at_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let handoff = serde_json::json!({ "cwd": cwd, "replay": replay, "at_ms": at_ms });
+        let _ = std::fs::write(target.join("handoff.json"), serde_json::to_string(&handoff).unwrap_or_default());
+    }
+    // For checks: everything but the prompt, which would wait for a
+    // person on the secure desktop.
+    if std::env::var_os("GTPROTO_NO_ELEVATE").is_some() {
+        crate::trace(&format!("elevate: would run {} --channel {} (not, GTPROTO_NO_ELEVATE)", exe.display(), mux::ELEVATED_CHANNEL));
+        return Ok(());
+    }
+    elevate(&exe, &format!("--channel {}", mux::ELEVATED_CHANNEL))
+}
+
+/// "Run as administrator": the shell asks the elevation service, which
+/// prompts and starts the process. Code 5 is the prompt declined.
+fn elevate(exe: &std::path::Path, args: &str) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (verb, file, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(args));
+    let rc = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), params.as_ptr(), std::ptr::null(), SW_SHOWNORMAL) } as isize;
+    match rc {
+        c if c > 32 => Ok(()),
+        5 => Err("elevation was declined".into()),
+        c => Err(format!("could not start an elevated window (code {c})")),
     }
 }

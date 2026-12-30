@@ -119,8 +119,80 @@ pub fn auto_title(i: &Inputs) -> Title {
     }
 }
 
+/// One tab's name, for telling identical ones apart: the name, whether
+/// it came from the folder (only then does the folder above it help), that
+/// folder above, and the tab's place in the strip.
+pub struct Label<'a> {
+    pub id: u32,
+    pub text: &'a str,
+    pub from_cwd: bool,
+    pub parent: &'a str,
+    pub order: usize,
+}
+
+/// The app's recomputeLabels: names shared by several tabs are told
+/// apart. Folders that share a last part show the one above it
+/// ("repos/app", "fork/app") when that tells every one apart; otherwise
+/// they are numbered in strip order ("app", "app (2)").
+pub fn disambiguate(all: &[Label]) -> std::collections::HashMap<u32, String> {
+    let mut out = std::collections::HashMap::new();
+    let mut groups: Vec<(&str, Vec<&Label>)> = Vec::new();
+    for l in all {
+        match groups.iter_mut().find(|(t, _)| *t == l.text) {
+            Some((_, g)) => g.push(l),
+            None => groups.push((l.text, vec![l])),
+        }
+    }
+    for (text, mut members) in groups {
+        if members.len() == 1 {
+            out.insert(members[0].id, text.to_string());
+            continue;
+        }
+        members.sort_by_key(|l| (l.order, l.id));
+        let parents: Vec<&str> = members.iter().map(|l| if l.from_cwd { l.parent } else { "" }).collect();
+        let distinct = parents.iter().all(|p| !p.is_empty()) && parents.iter().collect::<std::collections::HashSet<_>>().len() == parents.len();
+        for (i, l) in members.iter().enumerate() {
+            let name = if distinct {
+                format!("{}/{text}", parents[i])
+            } else if i == 0 {
+                text.to_string()
+            } else {
+                format!("{text} ({})", i + 1)
+            };
+            out.insert(l.id, name);
+        }
+    }
+    out
+}
+
+/// The folder above the last one: what tells "repos\app" from "fork\app".
+pub fn parent_folder(cwd: &str) -> &str {
+    let parts = cwd_parts(cwd);
+    if parts.len() >= 2 {
+        parts[parts.len() - 2]
+    } else {
+        ""
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn identical_names_are_told_apart() {
+        use super::{disambiguate, parent_folder, Label};
+        let l = |id, text, from_cwd, parent, order| Label { id, text, from_cwd, parent, order };
+        let m = disambiguate(&[l(1, "app", true, "repos", 0), l(2, "app", true, "fork", 1), l(3, "other", true, "x", 2)]);
+        assert_eq!((m[&1].as_str(), m[&2].as_str(), m[&3].as_str()), ("repos/app", "fork/app", "other"));
+        // Same parent too: numbered, in strip order.
+        let m = disambiguate(&[l(5, "app", true, "repos", 1), l(4, "app", true, "repos", 0)]);
+        assert_eq!((m[&4].as_str(), m[&5].as_str()), ("app", "app (2)"));
+        // A name not from a folder (a program, a rename): numbered.
+        let m = disambiguate(&[l(1, "vim", false, "a", 0), l(2, "vim", false, "b", 1), l(3, "vim", false, "c", 2)]);
+        assert_eq!((m[&1].as_str(), m[&2].as_str(), m[&3].as_str()), ("vim", "vim (2)", "vim (3)"));
+        assert_eq!(parent_folder("C:\\src\\repos\\app\\"), "repos");
+        assert_eq!(parent_folder("C:\\"), "");
+    }
+
     use super::*;
 
     fn t(cwd: &str, running: &[&str], shell_title: &str, shell_name: &str, mode: &str, template: Option<&str>) -> Title {

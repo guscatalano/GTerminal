@@ -51,7 +51,9 @@ pub struct Row {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Section {
-    pub header: Option<&'static str>,
+    pub header: Option<String>,
+    /// A tab group's header: its id and colour, for the dot and its menu.
+    pub group: Option<(String, u32)>,
     pub rows: Vec<Row>,
 }
 
@@ -106,13 +108,35 @@ pub fn sections(list: &[Value], open: &[u32], parked: &[u32], names: &dyn Fn(u32
             _ => {}
         }
     }
-    let mut out = vec![Section { header: None, rows: main }];
+    let mut out = vec![Section { header: None, group: None, rows: main }];
     if !ended.is_empty() {
-        out.push(Section { header: Some("Ended — reopen to keep the output"), rows: ended });
+        out.push(Section { header: Some("Ended — reopen to keep the output".into()), group: None, rows: ended });
     }
     if !closing.is_empty() {
-        out.push(Section { header: Some("Closing soon — you closed these"), rows: closing });
+        out.push(Section { header: Some("Closing soon — you closed these".into()), group: None, rows: closing });
     }
+    out
+}
+
+/// The open, hidden and detached rows under their tab groups' headers,
+/// then "Ungrouped", as the app's sidebar. A group's header shows even with
+/// nothing under it; with no groups the list is as it was.
+pub fn grouped(mut sections: Vec<Section>, groups: &crate::groups::Groups) -> Vec<Section> {
+    if groups.groups.is_empty() || sections.is_empty() {
+        return sections;
+    }
+    let main = sections.remove(0).rows;
+    let mut out: Vec<Section> = groups
+        .groups
+        .iter()
+        .map(|g| Section {
+            header: Some(g.name.clone()),
+            group: Some((g.id.clone(), g.color)),
+            rows: main.iter().filter(|r| groups.assign.get(&r.id) == Some(&g.id)).cloned().collect(),
+        })
+        .collect();
+    out.push(Section { header: Some("Ungrouped".into()), group: None, rows: main.into_iter().filter(|r| groups.of(r.id).is_none()).collect() });
+    out.extend(sections);
     out
 }
 
@@ -166,10 +190,26 @@ mod tests {
         let rows = |i: usize| out[i].rows.iter().map(|r| (r.dot, r.label.as_str())).collect::<Vec<_>>();
         assert_eq!(out[0].header, None);
         assert_eq!(rows(0), [("●", "s1"), ("◌", "s6"), ("◌", "s9"), ("○", "s2")], "open, parked (a forgotten one too), detached; not another window's 7");
-        assert_eq!(out[1].header, Some("Ended — reopen to keep the output"));
+        assert_eq!(out[1].header.as_deref(), Some("Ended — reopen to keep the output"));
         assert_eq!(rows(1), [("◍", "s4"), ("◍", "s5 · kept 1:01")]);
-        assert_eq!(out[2].header, Some("Closing soon — you closed these"));
+        assert_eq!(out[2].header.as_deref(), Some("Closing soon — you closed these"));
         assert_eq!(rows(2), [("⌛", "s3 · 2:00")]);
         assert_eq!(sections(&list[..2], &[1], &[], &name, 0).len(), 1, "no empty headers");
+    }
+
+    #[test]
+    fn groups_head_their_rows_then_ungrouped() {
+        let row = |id: u32| Row { id, state: State::Open, dot: "●", label: format!("t{id}"), why: "" };
+        let base = vec![Section { header: None, group: None, rows: vec![row(1), row(2), row(3)] }, Section { header: Some("Ended — reopen to keep the output".into()), group: None, rows: vec![row(9)] }];
+        assert_eq!(grouped(base.clone(), &crate::groups::Groups::default()), base, "no groups, no headers");
+        let mut g = crate::groups::Groups::default();
+        let a = g.create();
+        g.assign(2, &a);
+        let out = grouped(base, &g);
+        let heads: Vec<Option<&str>> = out.iter().map(|s| s.header.as_deref()).collect();
+        assert_eq!(heads, vec![Some("Group 1"), Some("Ungrouped"), Some("Ended — reopen to keep the output")]);
+        assert_eq!(out[0].rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(out[0].group, Some((a, crate::groups::COLORS[0])));
+        assert_eq!(out[1].rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![1, 3]);
     }
 }

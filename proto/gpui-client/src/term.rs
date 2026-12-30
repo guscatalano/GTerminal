@@ -57,6 +57,10 @@ pub enum TermEvent {
     Drag(crate::hints::Gesture),
     /// Something to say over the pane for a moment.
     Note(String),
+    /// A big paste, to be shown before it goes in.
+    ConfirmPaste(String),
+    /// The session's first output: its history is in, the pane is ready.
+    Ready,
 }
 
 /// What a right-click found, for the window's menu to offer.
@@ -86,8 +90,15 @@ pub struct Listener {
 impl EventListener for Listener {
     fn send_event(&self, event: AlacEvent) {
         match event {
-            AlacEvent::PtyWrite(text) => send_input(&self.daemon, &text),
-            AlacEvent::Title(_) | AlacEvent::ResetTitle | AlacEvent::Bell => {
+            AlacEvent::PtyWrite(text) => {
+                if std::env::var_os("GTPROTO_TRACE_PTY").is_some() {
+                    crate::trace(&format!("reply {text:?}"));
+                }
+                send_input(&self.daemon, &text)
+            }
+            // A colour query (OSC 4/10/11/12 with "?") is answered from
+            // the view, which knows the palette.
+            AlacEvent::Title(_) | AlacEvent::ResetTitle | AlacEvent::Bell | AlacEvent::ColorRequest(..) => {
                 let _ = self.ui.send(event);
             }
             _ => {}
@@ -146,8 +157,30 @@ pub struct TermView {
     dropped: u64,
     ctrl_f_find: bool,
     right_click_paste: bool,
-    /// The find bar, while it is open.
+    /// The find bar, while it is open, and its query's field.
     find: Option<find::Find>,
+    find_field: crate::field::Field,
+    cursor_blink: bool,
+    /// When the cursor last moved or was typed at: it shows steady, then
+    /// blinks, as xterm's does.
+    blink_at: std::time::Instant,
+    /// Focused at the last paint: only then is the blink drawn.
+    was_focused: bool,
+    ui: crate::chrome::Colors,
+    paste_limits: crate::paste::Limits,
+    /// The overview ruler is on; a drag of the scrollbar's thumb (where it
+    /// began, and the scroll then); the gutter's place, for the mouse.
+    ruler: bool,
+    bar_drag: Option<(Pixels, i32)>,
+    bar_bounds: Rc<StdCell<Option<Bounds<Pixels>>>>,
+    /// Output batches so far, and the find matches' rows for the ruler
+    /// with what they were counted for: counted again when either moves.
+    feeds: u64,
+    found: Option<(String, u64, Vec<f32>, Option<f32>)>,
+    ruler_said: String,
+    /// Output has arrived (Ready was said).
+    fed: bool,
+    _blinker: gpui::Task<()>,
     /// When the match count was last brought up to date with new output:
     /// recounting a full history on every read of a flood is waste.
     find_counted: std::time::Instant,
@@ -171,6 +204,8 @@ pub struct TermView {
     notify: notify::Settings,
     /// The `bell` setting is "visual": a BEL flashes the terminal.
     visual_bell: bool,
+    /// The `copy_on_select` setting.
+    copy_on_select: bool,
     belled_until: Option<std::time::Instant>,
     /// The window's handle, from its first paint: a finish asks Windows
     /// whether it is on screen and in front.
@@ -182,8 +217,23 @@ pub struct TermView {
     clicks: usize,
     /// Where the left button went down, until it comes up.
     press_at: Option<Point<Pixels>>,
+    /// The focus handle's in and out, subscribed on the first frame.
+    focus_subs: Vec<gpui::Subscription>,
+    /// The last cell a report named, so a motion report goes once per cell
+    /// crossed, as xterm's.
+    last_report: Option<(usize, usize)>,
+    /// A press with Alt: a block selection if it drags, the cursor moved to
+    /// it if it does not (xterm's altClickMovesCursor).
+    alt_press: bool,
+    /// A selection dragged past the top or bottom: scrolling while it is,
+    /// and where the pointer is.
+    autoscroll: bool,
+    drag_pos: Option<Point<Pixels>>,
     _reader: Task<()>,
 }
+
+/// xterm's cursor blink: 600 ms on, 600 off.
+const BLINK_MS: u128 = 600;
 
 impl EventEmitter<TermEvent> for TermView {}
 
@@ -214,6 +264,16 @@ pub struct Style {
     /// notify_done and friends, and the `bell` setting.
     pub notify: notify::Settings,
     pub visual_bell: bool,
+    /// The `copy_on_select` setting: a selection is copied as it is made.
+    pub copy_on_select: bool,
+    /// The `cursor_blink` setting (on unless turned off, as the app's).
+    pub cursor_blink: bool,
+    /// The chrome's colours, for the find bar.
+    pub ui: crate::chrome::Colors,
+    /// When a paste asks first.
+    pub paste: crate::paste::Limits,
+    /// The `overview_ruler` setting: the scrollbar's gutter of marks.
+    pub overview_ruler: bool,
     pub cols: usize,
     pub rows: usize,
 }
@@ -232,6 +292,7 @@ impl TermView {
         let config = Config {
             scrolling_history: HISTORY + SLACK,
             default_cursor_style: alacritty_terminal::vte::ansi::CursorStyle { shape: style.cursor, blinking: false },
+            semantic_escape_chars: WORD_SEPARATORS.to_string(),
             ..Config::default()
         };
         let term = Term::new(config, &TermSize::new(style.cols, style.rows), listener);
@@ -253,6 +314,18 @@ impl TermView {
             }
             let _ = this.update(cx, |_v, cx| cx.emit(TermEvent::Exited));
         });
+        // xterm's blink: 600 ms on, 600 off, drawn only where it shows.
+        let blinker = cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(BLINK_MS as u64)).await;
+            let ok = this.update(cx, |v, cx| {
+                if v.was_focused && (v.cursor_blink || v.find.is_some()) {
+                    cx.notify();
+                }
+            });
+            if ok.is_err() {
+                break;
+            }
+        });
 
         Self {
             term: Arc::new(Mutex::new(term)),
@@ -266,6 +339,20 @@ impl TermView {
             ctrl_f_find: style.ctrl_f_find,
             right_click_paste: style.right_click_paste,
             find: None,
+            find_field: Default::default(),
+            cursor_blink: style.cursor_blink,
+            blink_at: std::time::Instant::now(),
+            was_focused: false,
+            ui: style.ui,
+            paste_limits: style.paste,
+            ruler: style.overview_ruler,
+            bar_drag: None,
+            bar_bounds: Rc::new(StdCell::new(None)),
+            feeds: 0,
+            found: None,
+            ruler_said: String::new(),
+            fed: false,
+            _blinker: blinker,
             clickable_links: style.clickable_links,
             file_links: style.file_links,
             editor_command: style.editor_command,
@@ -275,12 +362,18 @@ impl TermView {
             running: None,
             notify: style.notify,
             visual_bell: style.visual_bell,
+            copy_on_select: style.copy_on_select,
             belled_until: None,
             hwnd: 0,
             exists: Default::default(),
             hover_link: None,
             clicks: 0,
             press_at: None,
+            focus_subs: Vec::new(),
+            last_report: None,
+            alt_press: false,
+            autoscroll: false,
+            drag_pos: None,
             find_counted: std::time::Instant::now(),
             font: Font {
                 family: style.font_family,
@@ -314,6 +407,12 @@ impl TermView {
     }
 
     fn feed(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        self.blink_at = std::time::Instant::now();
+        self.feeds += 1;
+        if !self.fed {
+            self.fed = true;
+            cx.emit(TermEvent::Ready);
+        }
         // Always: file links resolve against it, and a split starts in it.
         {
             let mut seen = std::mem::take(&mut self.cwd_tail);
@@ -395,6 +494,25 @@ impl TermView {
                     .detach();
                 }
                 AlacEvent::ResetTitle => cx.emit(TermEvent::Title(String::new())),
+                // As xterm.js answers them: a program asking for the
+                // background (to choose light or dark) gets this theme's.
+                AlacEvent::ColorRequest(index, reply) => {
+                    let set = self.term.lock().colors()[index];
+                    let colour = set.map(|c| (c.r, c.g, c.b)).unwrap_or_else(|| {
+                        let asked = match index {
+                            0..=255 => Color::Indexed(index as u8),
+                            257 => Color::Named(NamedColor::Background),
+                            258 => Color::Named(NamedColor::Cursor),
+                            _ => Color::Named(NamedColor::Foreground),
+                        };
+                        let c = self.palette.resolve(asked, self.term.lock().colors()).to_rgb();
+                        ((c.r * 255.0).round() as u8, (c.g * 255.0).round() as u8, (c.b * 255.0).round() as u8)
+                    });
+                    let (r, g, b) = colour;
+                    let text = reply(alacritty_terminal::vte::ansi::Rgb { r, g, b });
+                    crate::trace(&format!("term: colour {index} asked, answered #{r:02x}{g:02x}{b:02x}"));
+                    send_input(&self.daemon, &text);
+                }
                 _ => {}
             }
         }
@@ -449,22 +567,23 @@ impl TermView {
     fn on_key(&mut self, e: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let m = k.modifiers;
+        self.blink_at = std::time::Instant::now();
         if self.find.is_some() {
             self.find_key(e, cx);
             return;
         }
-        let has_selection = self.term.lock().selection.as_ref().is_some_and(|s| !s.is_empty());
         let press = keys::Press { key: k.key.as_str(), ctrl: m.control, shift: m.shift, alt: m.alt, held: e.is_held };
         let ctx = keys::Context {
             alternate: self.mode().contains(TermMode::ALT_SCREEN),
             ctrl_v_paste: self.ctrl_v_paste,
             ctrl_f_find: self.ctrl_f_find,
-            selection: has_selection,
         };
         let action = keys::route(press, ctx);
         match action {
             keys::Action::Copy => {
-                self.copy(cx);
+                if self.copy(false, cx).is_some() {
+                    crate::trace("copy: kept the selection");
+                }
             }
             keys::Action::Paste => self.paste(cx),
             keys::Action::Find => self.open_find(cx),
@@ -515,22 +634,130 @@ impl TermView {
             t.selection = None;
             s
         };
-        let mut f = self.find.take().unwrap_or_default();
-        if let Some(s) = selected {
-            f.query = s;
-        }
+        let f = self.find.take().unwrap_or_default();
+        // The query is kept for next time and selected, as the app's
+        // findInput.select(): typing replaces it.
+        self.find_field = crate::field::Field::selected(selected.unwrap_or_else(|| self.find_field.text().to_string()));
         self.find = Some(f);
+        self.sync_find();
         crate::trace("find: open");
         self.search(find::From::Newest, cx);
     }
 
     fn close_find(&mut self, cx: &mut Context<Self>) {
-        // The query is kept for next time, as the app's bar keeps its text;
-        // the place is not.
+        // The query is kept for next time, as the app's bar keeps its text,
+        // and so is the place: the view stays on the match, as the app's
+        // closeFind leaves it.
         self.find = None;
-        self.term.lock().scroll_display(Scroll::Bottom);
         crate::trace("find: closed");
         cx.notify();
+    }
+
+    /// The find bar, as the app's: bottom right, over the output, the
+    /// query's field, the count, the three options lit when on, and
+    /// previous, next and close.
+    fn find_bar(&self, f: &find::Find, caret: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
+        use crate::chrome::mix;
+        let ui = self.ui;
+        let hex = |c: u32| -> Hsla { gpui::rgb(c).into() };
+        let button = |id: &'static str, label: &'static str, tip: &'static str, on: bool| {
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(tip)
+                .when(on, |d| d.aria_toggled(gpui::Toggled::True))
+                .px(px(6.0))
+                .py(px(4.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(if on { hex(ui.accent) } else { gpui::transparent_black() })
+                .when(on, |d| d.bg(hex(mix(ui.accent, 0.18, ui.panel))))
+                .text_color(hex(if on { ui.text } else { ui.muted }))
+                .text_size(px(11.0))
+                .line_height(px(11.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hex(ui.hover)).text_color(hex(ui.text)))
+                .tooltip(move |_w, cx| crate::tip(cx, tip))
+                .child(label)
+        };
+        let toggle = |id, label, tip, on, which: u8, cx: &mut Context<Self>| {
+            button(id, label, tip, on).on_click(cx.listener(move |v, _e, _w, cx| {
+                if let Some(f) = v.find.as_mut() {
+                    match which {
+                        0 => f.case = !f.case,
+                        1 => f.regex = !f.regex,
+                        _ => f.word = !f.word,
+                    }
+                }
+                v.search(find::From::Newest, cx);
+            }))
+        };
+        div()
+            .id("findbar")
+            .role(Role::Search)
+            .aria_label("Find")
+            .occlude()
+            .absolute()
+            .bottom(px(12.0))
+            .right(px(16.0))
+            .flex()
+            .items_center()
+            .gap(px(3.0))
+            .px(px(6.0))
+            .py(px(5.0))
+            .rounded(px(8.0))
+            .bg(hex(ui.panel))
+            .border_1()
+            .border_color(hex(ui.border2))
+            .shadow_lg()
+            .font_family("Segoe UI")
+            .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _w, cx| {
+                if v.find_field.drag(e.position) {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|v, _e: &MouseUpEvent, _w, _cx| v.find_field.release()))
+            .child(
+                div()
+                    .id("find-input")
+                    .role(Role::SearchInput)
+                    .aria_label(SharedString::from(format!("Find: {}", self.find_field.text())))
+                    .w(px(190.0))
+                    .px(px(7.0))
+                    .py(px(4.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(hex(if self.was_focused { ui.accent } else { ui.border2 }))
+                    .bg(hex(ui.panel2))
+                    .text_color(hex(ui.text))
+                    .text_size(px(12.0))
+                    .cursor(gpui::CursorStyle::IBeam)
+                    .child(self.find_field.element("Find", caret, crate::field::Look { placeholder: hex(ui.muted2), selection: Hsla { a: 0.45, ..hex(ui.accent) }, caret: hex(ui.text) }))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|v, e: &MouseDownEvent, w, cx| {
+                        cx.stop_propagation();
+                        v.focus.focus(w, cx);
+                        v.find_field.press(e.position, e.modifiers.shift, e.click_count);
+                        v.blink_at = std::time::Instant::now();
+                        cx.notify();
+                    })),
+            )
+            .child(div().id("find-count").role(Role::Status).aria_label(SharedString::from(f.status())).min_w(px(58.0)).px(px(4.0)).flex().justify_center().text_size(px(11.0)).text_color(hex(ui.muted)).whitespace_nowrap().child(f.status()))
+            .child(toggle("find-case", "Aa", "Match case", f.case, 0, cx))
+            .child(toggle("find-regex", ".*", "Regular expression", f.regex, 1, cx))
+            .child(toggle("find-word", "ab", "Whole word", f.word, 2, cx))
+            .child(button("find-prev", "↑", "Previous match (Shift+Enter)", false).on_click(cx.listener(|v, _e, _w, cx| v.search(find::From::Next, cx))))
+            .child(button("find-next", "↓", "Next match (Enter)", false).on_click(cx.listener(|v, _e, _w, cx| v.search(find::From::Prev, cx))))
+            .child(button("find-close", "×", "Close (Esc)", false).on_click(cx.listener(|v, _e, _w, cx| v.close_find(cx))))
+            .into_any_element()
+    }
+
+    /// The bar's query from its field.
+    fn sync_find(&mut self) {
+        if let Some(f) = self.find.as_mut() {
+            if f.query != self.find_field.text() {
+                f.query = self.find_field.text().to_string();
+            }
+        }
     }
 
     /// Search again and bring the match into view.
@@ -556,19 +783,10 @@ impl TermView {
         let k = &e.keystroke;
         let m = k.modifiers;
         let only_alt = m.alt && !m.control && !m.shift;
+        self.blink_at = std::time::Instant::now();
         match k.key.as_str() {
             "escape" => self.close_find(cx),
             "enter" => self.search(if m.shift { find::From::Next } else { find::From::Prev }, cx),
-            "backspace" => {
-                if let Some(f) = self.find.as_mut() {
-                    if m.control {
-                        f.query.clear();
-                    } else {
-                        f.query.pop();
-                    }
-                }
-                self.search(find::From::Newest, cx);
-            }
             "c" | "r" | "w" if only_alt => {
                 if let Some(f) = self.find.as_mut() {
                     match k.key.as_str() {
@@ -579,15 +797,11 @@ impl TermView {
                 }
                 self.search(find::From::Newest, cx);
             }
-            // Pasting into the query: its first line.
-            "v" if m.control && !m.alt => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    let line = text.lines().next().unwrap_or_default().to_string();
-                    if let Some(f) = self.find.as_mut() {
-                        f.query.push_str(&line);
-                    }
-                    self.search(find::From::Newest, cx);
-                }
+            // Find again while the bar is up: the query selected again, as
+            // a browser does.
+            "f" if m.control && !m.alt => {
+                self.find_field.select_all();
+                cx.notify();
             }
             _ => {
                 // Plain characters come as text, so they are not stopped
@@ -596,6 +810,16 @@ impl TermView {
                 let altgr = m.control && m.alt;
                 if plain_char && (altgr || (!m.control && !m.alt && !m.platform)) {
                     return;
+                }
+                // The field's own keys: the caret, the selection, the
+                // clipboard, undo.
+                match self.find_field.key(k, crate::field::clip(cx)) {
+                    crate::field::Key::Edited => {
+                        self.sync_find();
+                        self.search(find::From::Newest, cx);
+                    }
+                    crate::field::Key::Moved => cx.notify(),
+                    crate::field::Key::Not => {}
                 }
             }
         }
@@ -626,15 +850,20 @@ impl TermView {
         true
     }
 
-    fn copy(&mut self, cx: &mut Context<Self>) -> Option<String> {
+    /// Copy the selection. It stays lit, as xterm's does after Ctrl+C,
+    /// unless `clear` (the console's right-click copy, which clears it).
+    pub fn copy(&mut self, clear: bool, cx: &mut Context<Self>) -> Option<String> {
         let text = {
             let mut t = self.term.lock();
             let s = t.selection_to_string();
-            t.selection = None;
+            if clear {
+                t.selection = None;
+            }
             s
         };
         let text = text.filter(|s| !s.is_empty());
         if let Some(text) = &text {
+            crate::paste::push(text);
             cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
         }
         cx.notify();
@@ -663,6 +892,25 @@ impl TermView {
             crate::trace("paste: the clipboard had no text");
             return;
         };
+        self.paste_text(text, cx);
+    }
+
+    /// Every paste comes here: a big one is shown first (the window asks,
+    /// and calls `deliver_paste` on yes), as the app's pasteText.
+    pub fn paste_text(&mut self, text: String, cx: &mut Context<Self>) {
+        if text.is_empty() {
+            return;
+        }
+        if crate::paste::needs_warning(&text, &self.paste_limits) {
+            crate::trace(&format!("paste: asks first, {} lines, {} chars", crate::paste::line_count(&text), text.chars().count()));
+            cx.emit(TermEvent::ConfirmPaste(text));
+            return;
+        }
+        self.deliver_paste(&text, cx);
+    }
+
+    pub fn deliver_paste(&mut self, text: &str, cx: &mut Context<Self>) {
+        crate::paste::push(text);
         crate::trace(&format!("paste: {} chars", text.chars().count()));
         // A paste is not typing: line ends become CR, and a shell that asked
         // for bracketed paste gets it, so a multi-line paste is not run line
@@ -712,6 +960,7 @@ impl TermView {
             s.push((33 + row as u8) as char);
             s
         };
+        crate::trace(&format!("term: report {}", seq.replace('\x1b', "ESC")));
         send_input(&self.daemon, &seq);
         cx.notify();
     }
@@ -722,13 +971,28 @@ impl TermView {
         self.press_at = Some(e.position);
         let Some((point, side, col, row)) = self.point_at(e.position) else { return };
         if self.reporting(e.modifiers.shift) {
-            self.report(0, col, row, true, cx);
+            self.last_report = Some((col, row));
+            self.report(mods_bits(&e.modifiers), col, row, true, cx);
             return;
         }
         self.clicks = e.click_count;
+        self.alt_press = e.modifiers.alt && e.click_count == 1;
+        // Shift+click carries the selection there, as xterm's.
+        if e.modifiers.shift && e.click_count == 1 {
+            let mut t = self.term.lock();
+            if let Some(sel) = t.selection.as_mut().filter(|s| !s.is_empty()) {
+                sel.update(point, side);
+                drop(t);
+                self.selecting = true;
+                cx.notify();
+                return;
+            }
+        }
         let ty = match e.click_count {
             2 => SelectionType::Semantic,
             3 => SelectionType::Lines,
+            // Alt+drag: a column block, as xterm's on Windows.
+            _ if e.modifiers.alt => SelectionType::Block,
             _ => SelectionType::Simple,
         };
         self.term.lock().selection = Some(Selection::new(ty, point, side));
@@ -737,6 +1001,21 @@ impl TermView {
     }
 
     fn on_mouse_move(&mut self, e: &MouseMoveEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.bar_drag.is_some() {
+            if e.pressed_button == Some(MouseButton::Left) {
+                self.bar_drag_to(e.position.y, cx);
+            } else {
+                self.bar_drag = None;
+            }
+            return;
+        }
+        // A selection in the find field, dragged out past the bar.
+        if self.find_field.held() {
+            if self.find_field.drag(e.position) {
+                cx.notify();
+            }
+            return;
+        }
         if e.pressed_button.is_none() {
             let link = self.link_under(e.position, e.modifiers.shift);
             // For checks: what each move found, at the physical pixel it
@@ -753,25 +1032,173 @@ impl TermView {
                 cx.notify();
             }
         }
-        if e.pressed_button != Some(MouseButton::Left) {
-            return;
-        }
-        let Some((point, side, col, row)) = self.point_at(e.position) else { return };
+        // The program's mouse: a drag with any button (1002, 1003), and a
+        // bare move too when it asked for all motion (1003), once per cell,
+        // with the modifiers, as xterm reports them.
         if self.reporting(e.modifiers.shift) {
-            if self.mode().intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
-                self.report(32, col, row, true, cx);
+            let Some((_, _, col, row)) = self.point_at(e.position) else { return };
+            if self.last_report == Some((col, row)) {
+                return;
+            }
+            let mode = self.mode();
+            let code = match e.pressed_button {
+                Some(MouseButton::Left) => Some(32),
+                Some(MouseButton::Middle) => Some(33),
+                Some(MouseButton::Right) => Some(34),
+                _ => None,
+            };
+            let send = match code {
+                Some(_) => mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION),
+                None => mode.contains(TermMode::MOUSE_MOTION),
+            };
+            if send {
+                self.last_report = Some((col, row));
+                self.report(code.unwrap_or(35) | mods_bits(&e.modifiers), col, row, true, cx);
             }
             return;
         }
+        if e.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let Some((point, side, ..)) = self.point_at(e.position) else { return };
         if self.selecting {
             if let Some(sel) = self.term.lock().selection.as_mut() {
                 sel.update(point, side);
+            }
+            self.drag_pos = Some(e.position);
+            if self.edge(e.position) != 0 && !self.autoscroll {
+                self.start_autoscroll(cx);
             }
             cx.notify();
         }
     }
 
+    /// A selection drag let go somewhere the terminal's own release did not
+    /// see: it settles, and is copied if Copy on select is on.
+    fn end_selection(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.selecting) {
+            return;
+        }
+        self.drag_pos = None;
+        self.press_at = None;
+        let text = self.term.lock().selection_to_string().filter(|s| !s.is_empty());
+        if let Some(text) = text.filter(|_| self.copy_on_select) {
+            crate::trace(&format!("copy: on select, {} chars", text.chars().count()));
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        cx.notify();
+    }
+
+    /// Focus in or out, to a program that asked (DECSET 1004), as xterm.js
+    /// reports them; ConPTY asks for it itself when a shell starts.
+    fn report_focus(&mut self, focused: bool) {
+        let asked = self.mode().contains(TermMode::FOCUS_IN_OUT);
+        if asked {
+            send_input(&self.daemon, if focused { "\x1b[I" } else { "\x1b[O" });
+        }
+        crate::trace(&format!("term: focus {}{}", if focused { "in" } else { "out" }, if asked { " reported" } else { ", not asked for" }));
+    }
+
+    /// Whether a point is over the grid, where the element's own handlers
+    /// have it.
+    fn inside(&self, pos: Point<Pixels>) -> bool {
+        let Some(g) = self.geometry.get() else { return true };
+        self.edge(pos) == 0 && pos.x >= g.origin.x && pos.x < g.origin.x + g.cell_w * g.cols as f32
+    }
+
+    /// Where a point is against the rows: above (-1), on them (0), below (1).
+    fn edge(&self, pos: Point<Pixels>) -> i32 {
+        let Some(g) = self.geometry.get() else { return 0 };
+        if pos.y < g.origin.y {
+            -1
+        } else if pos.y >= g.origin.y + g.cell_h * g.rows as f32 {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// A selection held past the top or bottom scrolls the view a line at
+    /// a time and carries the selection with it, as xterm's, until it comes
+    /// back or lets go.
+    fn start_autoscroll(&mut self, cx: &mut Context<Self>) {
+        self.autoscroll = true;
+        crate::trace("term: selection scrolls past the edge");
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
+            let more = this
+                .update(cx, |v, cx| {
+                    let edge = v.drag_pos.map(|p| v.edge(p)).unwrap_or(0);
+                    if !v.selecting || edge == 0 {
+                        v.autoscroll = false;
+                        return false;
+                    }
+                    v.term.lock().scroll_display(Scroll::Delta(-edge));
+                    if let Some((point, side, ..)) = v.drag_pos.and_then(|p| v.point_at(p)) {
+                        if let Some(sel) = v.term.lock().selection.as_mut() {
+                            sel.update(point, side);
+                        }
+                    }
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !more {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    /// The middle button: the program's, when it has the mouse.
+    fn on_middle(&mut self, pos: Point<Pixels>, mods: &gpui::Modifiers, pressed: bool, cx: &mut Context<Self>) {
+        if !self.reporting(mods.shift) {
+            return;
+        }
+        if let Some((_, _, col, row)) = self.point_at(pos) {
+            self.last_report = Some((col, row));
+            self.report(1 | mods_bits(mods), col, row, pressed, cx);
+        }
+    }
+
+    /// Alt+click at the prompt: the cursor taken there by arrow keys, as
+    /// xterm's altClickMovesCursor - not on the alternate screen, where the
+    /// program places it.
+    fn alt_click(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        let Some((point, ..)) = self.point_at(pos) else { return };
+        let (cur, cols) = {
+            let t = self.term.lock();
+            (t.grid().cursor.point, t.columns() as i64)
+        };
+        let delta = (point.line.0 as i64 - cur.line.0 as i64) * cols + (point.column.0 as i64 - cur.column.0 as i64);
+        if delta == 0 {
+            return;
+        }
+        let app = self.mode().contains(TermMode::APP_CURSOR);
+        let key = match (delta > 0, app) {
+            (true, false) => "\x1b[C",
+            (true, true) => "\x1bOC",
+            (false, false) => "\x1b[D",
+            (false, true) => "\x1bOD",
+        };
+        crate::trace(&format!("term: alt+click moves the cursor {delta} cells"));
+        send_input(&self.daemon, &key.repeat(delta.unsigned_abs() as usize));
+        cx.notify();
+    }
+
     fn on_mouse_up(&mut self, e: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, start)) = self.bar_drag.take() {
+            let now = self.term.lock().grid().display_offset();
+            crate::trace(&format!("scrollbar: dragged from {start} to {now}"));
+            return;
+        }
+        if self.find_field.held() {
+            self.find_field.release();
+            return;
+        }
         // What the press was, for the Shift hint: a drag is 12 px of travel
         // (the app's measure), and whether it selected anything.
         if let Some(from) = self.press_at.take() {
@@ -782,19 +1209,45 @@ impl TermView {
         }
         if self.reporting(e.modifiers.shift) {
             if let Some((_, _, col, row)) = self.point_at(e.position) {
-                self.report(0, col, row, false, cx);
+                self.report(mods_bits(&e.modifiers), col, row, false, cx);
             }
+            self.last_report = None;
             return;
         }
-        self.selecting = false;
+        // Whether this release ends a press made here: a menu that closes
+        // on its press lets its release fall through to the terminal, which
+        // is no selection settling.
+        let pressed_here = std::mem::take(&mut self.selecting);
+        self.drag_pos = None;
         // A click - one press, no drag - on a link opens it. The press
         // started an empty selection, which goes.
         let dragged = self.term.lock().selection.as_ref().is_some_and(|s| !s.is_empty());
+        // Copy on select, as the app's: when the selection settles, and
+        // not into the clipboard history, which would fill with the
+        // half-selections a hand makes on the way to the one it wanted.
+        if pressed_here && dragged && self.copy_on_select {
+            if let Some(text) = self.term.lock().selection_to_string().filter(|s| !s.is_empty()) {
+                crate::trace(&format!("copy: on select, {} chars", text.chars().count()));
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+        }
+        if self.alt_press && self.clicks == 1 && !dragged {
+            self.alt_press = false;
+            self.term.lock().selection = None;
+            self.alt_click(e.position, cx);
+            return;
+        }
         if self.clicks == 1 && !dragged {
             if let Some(link) = self.link_under(e.position, e.modifiers.shift) {
                 self.term.lock().selection = None;
                 match link.file {
-                    Some((line, col)) => open_file(&self.editor_command, &link.url, line, col),
+                    // Said over the pane when it fails, as the app's
+                    // openAtLine, not only traced.
+                    Some((line, col)) => {
+                        if let Err(why) = open_file(&self.editor_command, &link.url, line, col) {
+                            cx.emit(TermEvent::Note(format!("Could not open it: {why}")));
+                        }
+                    }
                     None => open_link(&link.url, cx),
                 }
                 cx.notify();
@@ -835,7 +1288,7 @@ impl TermView {
         if self.right_click_paste && !e.modifiers.shift {
             if has_selection {
                 // Its highlight goes as it copies: say what was taken.
-                if let Some(text) = self.copy(cx) {
+                if let Some(text) = self.copy(true, cx) {
                     cx.emit(TermEvent::Note(crate::hints::copied_note(&text)));
                 }
             } else {
@@ -942,9 +1395,10 @@ impl TermView {
     /// Open find on `needle` and land on its first place, as a transcript
     /// opened from a search hit does in the app.
     pub fn find_first(&mut self, needle: &str, cx: &mut Context<Self>) {
-        let mut f = self.find.take().unwrap_or_default();
-        f.query = needle.to_string();
+        let f = self.find.take().unwrap_or_default();
+        self.find_field = crate::field::Field::new(needle);
         self.find = Some(f);
+        self.sync_find();
         self.search(find::From::Oldest, cx);
     }
 
@@ -963,6 +1417,11 @@ impl TermView {
         self.editor_command = style.editor_command;
         self.notify = style.notify;
         self.visual_bell = style.visual_bell;
+        self.copy_on_select = style.copy_on_select;
+        self.cursor_blink = style.cursor_blink;
+        self.ui = style.ui;
+        self.paste_limits = style.paste;
+        self.ruler = style.overview_ruler;
         self.font.family = style.font_family;
         self.font_size = style.font_size;
         self.line_mult = style.line_height;
@@ -972,6 +1431,7 @@ impl TermView {
         self.term.lock().set_options(Config {
             scrolling_history: HISTORY + SLACK,
             default_cursor_style: alacritty_terminal::vte::ansi::CursorStyle { shape: style.cursor, blinking: false },
+            semantic_escape_chars: WORD_SEPARATORS.to_string(),
             ..Config::default()
         });
         crate::trace(&format!("term: restyled, font {} {}px x{}", self.font.family, f32::from(self.font_size), self.line_mult));
@@ -995,7 +1455,14 @@ impl TermView {
         let mut s = Selection::new(SelectionType::Simple, GridPoint::new(top, Column(0)), Side::Left);
         s.update(GridPoint::new(bottom, last), Side::Right);
         t.selection = Some(s);
+        // A settled selection is copied when Copy on select is on, as the
+        // app's onSelectionChange: Select all is one.
+        let text = self.copy_on_select.then(|| t.selection_to_string()).flatten().filter(|s| !s.is_empty());
         drop(t);
+        if let Some(text) = text {
+            crate::trace(&format!("copy: on select, {} chars", text.chars().count()));
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
         cx.notify();
     }
 
@@ -1124,8 +1591,10 @@ impl EntityInputHandler for TermView {
             crate::trace(&format!("text {text:?}"));
         }
         self.marked = None;
-        if let Some(f) = self.find.as_mut() {
-            f.query.extend(text.chars().filter(|c| !c.is_control()));
+        if self.find.is_some() {
+            self.find_field.insert(&text.chars().filter(|c| !c.is_control()).collect::<String>());
+            self.blink_at = std::time::Instant::now();
+            self.sync_find();
             self.search(find::From::Newest, cx);
             return;
         }
@@ -1197,6 +1666,7 @@ fn dump_screen(
     find: Option<serde_json::Value>,
     link: Option<&str>,
     belled: bool,
+    cursor: bool,
 ) {
     static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     let Some(path) = PATH.get_or_init(|| std::env::var_os("GTPROTO_DUMP").map(Into::into)) else { return };
@@ -1221,6 +1691,9 @@ fn dump_screen(
         .collect();
     let v = json!({
         "lines": lines,
+        // Whether the cursor was drawn this frame: off for half of a blink.
+        "cursor": cursor,
+        "cursor_at": [term.grid().cursor.point.column.0, term.grid().cursor.point.line.0],
         "display_offset": term.grid().display_offset(),
         "cols": term.columns(),
         "rows": term.screen_lines(),
@@ -1251,6 +1724,8 @@ struct Run {
     italic: bool,
     underline: bool,
     strike: bool,
+    /// A box-drawing or block character, drawn as shapes (boxdraw.rs).
+    drawn: bool,
 }
 
 impl Render for TermView {
@@ -1264,6 +1739,19 @@ impl Render for TermView {
         let font_size = self.font_size;
         let geometry = self.geometry.clone();
         let focused = self.focus.is_focused(window);
+        // Focus in and out to a program that asked (DECSET 1004), as
+        // xterm.js reports them; ConPTY asks for it itself.
+        // Focus in and out, as the handle's own events say - a tab that is
+        // no longer drawn still loses it - from the first frame on.
+        if self.focus_subs.is_empty() {
+            self.focus_subs = vec![
+                cx.on_focus(&self.focus, window, |v, _w, _cx| v.report_focus(true)),
+                cx.on_blur(&self.focus, window, |v, _w, _cx| v.report_focus(false)),
+            ];
+        }
+        self.was_focused = focused;
+        let blink_off = (self.blink_at.elapsed().as_millis() / BLINK_MS) % 2 == 1;
+        let cursor_off = self.cursor_blink && blink_off;
         let entity = cx.entity();
         let focus = self.focus.clone();
         let marked = self.marked.clone();
@@ -1277,13 +1765,55 @@ impl Render for TermView {
         let finding = self.find.clone();
         let link = self.hover_link.clone();
         let pointer = link.is_some();
-        let bar = self.find.as_ref().map(|f| find_bar(f, &self.palette, &self.font));
+        let bar = self.find.as_ref().map(|f| self.find_bar(f, focused && !blink_off, cx));
+        let gutter = if self.ruler { RULER_W } else { SCROLLBAR_W };
+        let scrollbar = self.scrollbar(gutter, cx);
         // Only built while a screen reader (or other assistive technology)
         // is connected: walking the grid every frame for nobody is waste.
         let spoken = window.is_a11y_active().then(|| screen_text(&self.term.lock()));
+        // A selection held past the terminal: gpui gives an element its
+        // moves and its release only while the pointer is over it, so the
+        // window's own are watched while one is being made. Nothing is
+        // stopped: the release still reaches what it was over (a button
+        // pressed with a drag stuck would otherwise never get its click).
+        let held = self.selecting.then(|| {
+            let me = cx.entity().downgrade();
+            canvas(|_, _, _| {}, move |_, _, window, _| {
+                let moved = me.clone();
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, w, cx| {
+                    if phase != gpui::DispatchPhase::Capture || e.pressed_button != Some(MouseButton::Left) {
+                        return;
+                    }
+                    if let Some(v) = moved.upgrade() {
+                        v.update(cx, |v, cx| {
+                            if v.selecting && !v.inside(e.position) {
+                                v.on_mouse_move(e, w, cx);
+                            }
+                        });
+                    }
+                });
+                let up = me.clone();
+                window.on_mouse_event(move |e: &MouseUpEvent, phase, _w, cx| {
+                    if phase != gpui::DispatchPhase::Capture || e.button != MouseButton::Left {
+                        return;
+                    }
+                    // After the release has gone wherever it goes: if the
+                    // terminal's own handler did not end the drag (it was
+                    // let go off the grid, or over something on top), it
+                    // ends here, once.
+                    let up = up.clone();
+                    cx.defer(move |cx| {
+                        if let Some(v) = up.upgrade() {
+                            v.update(cx, |v, cx| v.end_selection(cx));
+                        }
+                    });
+                });
+            })
+        });
 
         div()
             .id("terminal")
+            .when_some(held, |d, c| d.child(c))
             .role(Role::Terminal)
             .aria_label("Terminal")
             .when_some(spoken, |d, text| d.aria_value(text))
@@ -1295,13 +1825,15 @@ impl Render for TermView {
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_down(MouseButton::Middle, cx.listener(|v, e: &MouseDownEvent, _w, cx| v.on_middle(e.position, &e.modifiers, true, cx)))
+            .on_mouse_up(MouseButton::Middle, cx.listener(|v, e: &MouseUpEvent, _w, cx| v.on_middle(e.position, &e.modifiers, false, cx)))
             .on_scroll(cx.listener(Self::on_scroll))
             .child(
                 canvas(
                     // Size the grid to the space it was given, and tell the
                     // daemon, which resizes the pty.
                     move |bounds, _w, _cx| {
-                        let cols = (((bounds.size.width - px(2.0 * PAD)) / cell_w) as usize).max(2);
+                        let cols = (((bounds.size.width - px(2.0 * PAD) - px(gutter)) / cell_w) as usize).max(2);
                         let rows = (((bounds.size.height - px(2.0 * PAD)) / cell_h) as usize).max(1);
                         let mut t = term.lock();
                         if t.columns() != cols || t.screen_lines() != rows {
@@ -1324,7 +1856,7 @@ impl Render for TermView {
                         // Text input (typed characters, IME, emoji panel) goes to
                         // this view while it has focus.
                         window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
-                        paint_grid(bounds, &term.lock(), &palette, cell_veil, &font, font_size, cell_w, cell_h, focused, finding.as_ref(), link.as_ref(), belled, window, cx);
+                        paint_grid(bounds, &term.lock(), &palette, cell_veil, &font, font_size, cell_w, cell_h, focused, cursor_off, finding.as_ref(), link.as_ref(), belled, window, cx);
                         if let Some(m) = marked.as_deref() {
                             paint_marked(m, &term.lock(), bounds, &palette, &font, font_size, cell_w, cell_h, window, cx);
                         }
@@ -1332,7 +1864,160 @@ impl Render for TermView {
                 )
                 .size_full(),
             )
+            .child(scrollbar)
             .when_some(bar, |d, bar| d.child(bar))
+    }
+}
+
+/// The scrollbar's width (styles.css's 12 px), and the overview ruler's,
+/// which xterm draws over it when on (the app's width: 14).
+const SCROLLBAR_W: f32 = 12.0;
+const RULER_W: f32 = 14.0;
+
+impl TermView {
+    /// Where the view is in the scrollback, as fractions of all of it:
+    /// the thumb's top and height; None with no scrollback.
+    fn thumb(&self) -> Option<(f32, f32, usize, usize)> {
+        let t = self.term.lock();
+        let (history, offset, rows) = (t.grid().history_size(), t.grid().display_offset(), t.screen_lines());
+        if history == 0 {
+            return None;
+        }
+        let total = (history + rows) as f32;
+        Some(((history - offset) as f32 / total, rows as f32 / total, history, offset))
+    }
+
+    /// The find matches' rows as fractions of the scrollback, and the
+    /// current one's: counted again when the search or the output moves.
+    fn found_marks(&mut self) -> (Vec<f32>, Option<f32>) {
+        let Some(f) = self.find.as_ref().filter(|f| !f.query.is_empty()) else {
+            self.found = None;
+            return (Vec::new(), None);
+        };
+        let key = format!("{}|{}{}{}|{:?}", f.query, f.case, f.regex, f.word, f.current.as_ref().map(|m| (m.start().line.0, m.start().column.0)));
+        if let Some((k, at, rows, cur)) = &self.found {
+            if *k == key && *at == self.feeds {
+                return (rows.clone(), *cur);
+            }
+        }
+        let (rows, cur) = {
+            let t = self.term.lock();
+            let history = t.grid().history_size() as i32;
+            let total = (history as usize + t.screen_lines()) as f32;
+            let frac = |line: i32| (line + history) as f32 / total;
+            let mut rows: Vec<f32> = match f.regex() {
+                Some(mut re) => find::all_matches(&t, &mut re).iter().map(|m| frac(m.start().line.0)).collect(),
+                None => Vec::new(),
+            };
+            rows.dedup();
+            (rows, f.current.as_ref().map(|m| frac(m.start().line.0)))
+        };
+        self.found = Some((key, self.feeds, rows.clone(), cur));
+        (rows, cur)
+    }
+
+    /// The scrollbar (styles.css's: a thumb in the text colour at 38%, 60%
+    /// under the mouse, 3 px in from its edges) and, when on, the overview
+    /// ruler over it (xterm's): failed commands in red on its left third,
+    /// find matches in yellow down its middle, the current one orange.
+    fn scrollbar(&mut self, gutter: f32, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let text = self.ui.text;
+        let thumb = self.thumb();
+        let (failed, found, current) = if self.ruler {
+            let t = self.term.lock();
+            let (history, rows) = (t.grid().history_size() as u64, t.screen_lines() as u64);
+            drop(t);
+            let total = (history + rows) as f32;
+            let failed: Vec<f32> = self
+                .blocks
+                .all()
+                .iter()
+                .filter(|b| b.closed && b.exit.is_some_and(|e| e != 0) && b.prompt >= self.dropped)
+                .map(|b| (b.prompt - self.dropped) as f32 / total)
+                .collect();
+            let (found, current) = self.found_marks();
+            (failed, found, current)
+        } else {
+            (Vec::new(), Vec::new(), None)
+        };
+        let said = format!("{} failed, {} found", failed.len(), found.len());
+        if said != self.ruler_said && self.ruler {
+            crate::trace(&format!("ruler: {said}"));
+            self.ruler_said = said.clone();
+        }
+        let label = match thumb {
+            Some((_, _, history, offset)) => format!("Scrollback, {offset} of {history} lines up: {said}"),
+            None => format!("Scrollback, none yet: {said}"),
+        };
+        let spot = self.bar_bounds.clone();
+        let mark = |at: f32, color: u32, left: f32, width: f32| {
+            div().absolute().top(gpui::relative(at.clamp(0.0, 0.995))).left(gpui::relative(left)).w(gpui::relative(width)).h(px(2.0)).bg(gpui::rgb(color))
+        };
+        div()
+            .id("scrollbar")
+            .role(Role::ScrollBar)
+            .aria_label(SharedString::from(label))
+            .absolute()
+            .top_0()
+            .right_0()
+            .bottom_0()
+            .w(px(gutter))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_bar_down))
+            .child(
+                canvas(move |b, _w, _cx| spot.set(Some(b)), |_, _, _, _| {})
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            )
+            .when_some(thumb, |d, (top, h, _, _)| {
+                d.child(
+                    div()
+                        .id("scrollbar-thumb")
+                        .absolute()
+                        .top(gpui::relative(top))
+                        .h(gpui::relative(h.max(0.03)))
+                        .left(px(3.0))
+                        .right(px(3.0))
+                        .rounded(px(3.0))
+                        .bg(crate::alpha(text, 0.38))
+                        .hover(move |s| s.bg(crate::alpha(text, 0.6))),
+                )
+            })
+            .children(found.iter().map(|&at| mark(at, 0xffd54f, 1.0 / 3.0, 1.0 / 3.0)))
+            .when_some(current, |d, at| d.child(mark(at, 0xff9800, 1.0 / 3.0, 1.0 / 3.0)))
+            .children(failed.iter().map(|&at| mark(at, 0xe06c75, 0.0, 1.0 / 3.0)))
+            .into_any_element()
+    }
+
+    /// A press on the scrollbar: on the thumb it starts a drag; elsewhere
+    /// it centres the view there, as a click on a scrollbar's track does.
+    fn on_bar_down(&mut self, e: &MouseDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        let (Some(b), Some((top, h, history, offset))) = (self.bar_bounds.get(), self.thumb()) else { return };
+        let at = ((e.position.y - b.origin.y) / b.size.height).clamp(0.0, 1.0);
+        if at >= top && at <= top + h.max(0.03) {
+            self.bar_drag = Some((e.position.y, offset as i32));
+            return;
+        }
+        let total = history as f32 / (1.0 - h);
+        let want_top = (at - h / 2.0).clamp(0.0, 1.0 - h) * total;
+        let want = (history as f32 - want_top).round().clamp(0.0, history as f32) as i32;
+        self.term.lock().scroll_display(Scroll::Delta(want - offset as i32));
+        crate::trace(&format!("scrollbar: to {want} of {history}"));
+        cx.notify();
+    }
+
+    /// The thumb dragged: the view follows it, line for line.
+    fn bar_drag_to(&mut self, y: Pixels, cx: &mut Context<Self>) {
+        let (Some((from, start)), Some(b), Some((_, h, history, offset))) = (self.bar_drag, self.bar_bounds.get(), self.thumb()) else { return };
+        let total = history as f32 / (1.0 - h);
+        let lines = ((y - from) / b.size.height * total).round() as i32;
+        let want = (start - lines).clamp(0, history as i32);
+        if want != offset as i32 {
+            self.term.lock().scroll_display(Scroll::Delta(want - offset as i32));
+            cx.notify();
+        }
     }
 }
 
@@ -1380,58 +2065,24 @@ fn finished(settings: &notify::Settings, hwnd: isize, command: &str, ran_ms: u64
 /// Open a file at a line in the editor: the program run directly, with no
 /// shell between, so a path with spaces needs no quoting. With
 /// GTPROTO_NO_OPEN it is only logged.
-fn open_file(template: &str, file: &str, line: u32, col: Option<u32>) {
-    let Some((program, args)) = crate::filelinks::editor_argv(template, file, line, col) else { return };
+fn open_file(template: &str, file: &str, line: u32, col: Option<u32>) -> Result<(), String> {
+    let Some((program, args)) = crate::filelinks::editor_argv(template, file, line, col) else { return Ok(()) };
     if std::env::var_os("GTPROTO_NO_OPEN").is_some() {
         crate::trace(&format!("file: open {program} {args:?} (not, GTPROTO_NO_OPEN)"));
-        return;
+        return Ok(());
     }
-    if !std::path::Path::new(file).is_file() {
-        crate::trace(&format!("file: {file} is not a file"));
-        return;
-    }
-    use std::os::windows::process::CommandExt;
-    match std::process::Command::new(&program).args(&args).creation_flags(0x0800_0000).spawn() {
-        Ok(_) => crate::trace(&format!("file: opened {file}:{line}")),
-        Err(e) => crate::trace(&format!("file: could not run {program}: {e}")),
-    }
-}
-
-/// The find bar, over the top right of the terminal: the query with a
-/// caret, how many matches, and the three options, lit when on.
-fn find_bar(f: &find::Find, palette: &ColorPalette, font: &Font) -> impl IntoElement {
-    let fg = palette.resolve(Color::Named(NamedColor::Foreground), &Default::default());
-    let bg = palette.resolve(Color::Named(NamedColor::Background), &Default::default());
-    let option = |label: &'static str, on: bool, key: &'static str| {
-        div()
-            .px_1()
-            .rounded_sm()
-            .text_color(if on { bg } else { Hsla { a: 0.55, ..fg } })
-            .when(on, |d| d.bg(Hsla { a: 0.85, ..fg }))
-            .child(label)
-            .id(key)
+    // The app's open_at_line, its words too.
+    let result = if !std::path::Path::new(file).is_file() {
+        Err(format!("{file} is not a file"))
+    } else {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new(&program).args(&args).creation_flags(0x0800_0000).spawn().map(|_| ()).map_err(|e| format!("could not run {program}: {e}"))
     };
-    div()
-        .absolute()
-        .top(px(6.0))
-        .right(px(14.0))
-        .flex()
-        .gap_2()
-        .items_center()
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .bg(Hsla { a: 0.96, ..bg })
-        .border_1()
-        .border_color(Hsla { a: 0.35, ..fg })
-        .text_color(fg)
-        .font_family(font.family.clone())
-        .text_size(px(13.0))
-        .child(div().min_w(px(140.0)).child(format!("{}\u{258f}", f.query)))
-        .child(div().text_color(Hsla { a: 0.6, ..fg }).child(f.status()))
-        .child(option("Aa", f.case, "find-case"))
-        .child(option(".*", f.regex, "find-regex"))
-        .child(option("ab", f.word, "find-word"))
+    match &result {
+        Ok(()) => crate::trace(&format!("file: opened {file}:{line}")),
+        Err(why) => crate::trace(&format!("file: {why}")),
+    }
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1445,6 +2096,8 @@ fn paint_grid(
     cell_w: Pixels,
     cell_h: Pixels,
     focused: bool,
+    // The blink's off half: a focused cursor is not drawn.
+    cursor_off: bool,
     finding: Option<&find::Find>,
     link: Option<&links::Link>,
     belled: bool,
@@ -1468,7 +2121,7 @@ fn paint_grid(
     let rows = term.screen_lines();
     let cursor = content.cursor;
     let cursor_row = cursor.point.line.0 + offset;
-    let show_cursor = cursor.shape != CursorShape::Hidden && cursor_row >= 0 && (cursor_row as usize) < rows;
+    let show_cursor = cursor.shape != CursorShape::Hidden && cursor_row >= 0 && (cursor_row as usize) < rows && !(focused && cursor_off);
     let selection = content.selection;
 
     let mut runs: Vec<Vec<Run>> = (0..rows).map(|_| Vec::new()).collect();
@@ -1486,7 +2139,14 @@ fn paint_grid(
             continue;
         }
         let width = if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
-        let mut fg = palette.resolve(cell.fg, colors);
+        // Bold in one of the first eight colours is drawn in its bright
+        // twin, as xterm.js's drawBoldTextInBrightColors (on by default).
+        let fg_colour = match cell.fg {
+            Color::Named(n) if cell.flags.contains(Flags::BOLD) && (n as usize) < 8 => Color::Indexed(n as u8 + 8),
+            Color::Indexed(i) if cell.flags.contains(Flags::BOLD) && i < 8 => Color::Indexed(i + 8),
+            c => c,
+        };
+        let mut fg = palette.resolve(fg_colour, colors);
         let mut bg = palette.resolve(cell.bg, colors);
         if cell.flags.contains(Flags::INVERSE) {
             std::mem::swap(&mut fg, &mut bg);
@@ -1499,7 +2159,7 @@ fn paint_grid(
             fg = crate::contrast::for_paint(fg, bg);
         }
         if cell.flags.contains(Flags::DIM) {
-            fg.a *= 0.66;
+            fg.a *= 0.5; // xterm.js's dim
         }
         let selected = selection.is_some_and(|s| s.contains(indexed.point));
         let is_cursor = show_cursor && focused && cursor.shape == CursorShape::Block && indexed.point == cursor.point;
@@ -1525,9 +2185,11 @@ fn paint_grid(
         let line = &mut runs[row];
         // A wide glyph gets a run of its own: forced widths are per glyph,
         // and it needs two cells.
+        let drawn = crate::boxdraw::is_drawn(ch);
         let joins = width == 1
+            && !drawn
             && line.last().is_some_and(|r| {
-                r.col + r.cells == col && r.fg == fg && r.bold == bold && r.italic == italic
+                !r.drawn && r.col + r.cells == col && r.fg == fg && r.bold == bold && r.italic == italic
                     && r.underline == underline && r.strike == strike && r.cells == r.text.chars().count()
             });
         if joins {
@@ -1535,7 +2197,7 @@ fn paint_grid(
             r.text.push(ch);
             r.cells += 1;
         } else {
-            line.push(Run { col, text: ch.to_string(), cells: width, fg, bold, italic, underline, strike });
+            line.push(Run { col, text: ch.to_string(), cells: width, fg, bold, italic, underline, strike, drawn });
         }
         if let Some(zw) = cell.zerowidth() {
             // Combining marks ride on their base character; they make the run
@@ -1575,7 +2237,7 @@ fn paint_grid(
                 "current": current,
             })
         });
-        dump_screen(&runs, term, origin, cell_w, cell_h, window.scale_factor(), find_dump, link.map(|l| l.url.as_str()), belled);
+        dump_screen(&runs, term, origin, cell_w, cell_h, window.scale_factor(), find_dump, link.map(|l| l.url.as_str()), belled, show_cursor);
     }
 
     for (row, col, width, color) in bgs {
@@ -1622,6 +2284,13 @@ fn paint_grid(
     for (row, line) in runs.into_iter().enumerate() {
         for r in line {
             if r.text.trim().is_empty() && !r.underline && !r.strike {
+                continue;
+            }
+            if r.drawn {
+                let at = origin + Point::new(cell_w * r.col as f32, cell_h * row as f32);
+                if let Some(c) = r.text.chars().next() {
+                    crate::boxdraw::paint(window, c, Bounds::new(at, gpui::size(cell_w * r.cells as f32, cell_h)), r.fg, window.scale_factor());
+                }
                 continue;
             }
             let run = TextRun {
@@ -1776,4 +2445,14 @@ mod tests {
         t.scroll_display(Scroll::Delta(2));
         assert_eq!(screen_text(&t), "l2\nl3");
     }
+}
+/// What ends a word for a double-click: xterm.js's default, which the app
+/// keeps, so C:\\path\\file.txt:12 and a URL are one word, where
+/// alacritty's own stops at the colon.
+const WORD_SEPARATORS: &str = " ()[]{}',\"`";
+
+/// The modifier bits a mouse report carries, as xterm's: Shift 4, Alt 8,
+/// Ctrl 16.
+fn mods_bits(m: &gpui::Modifiers) -> u8 {
+    (if m.shift { 4 } else { 0 }) | (if m.alt { 8 } else { 0 }) | (if m.control { 16 } else { 0 })
 }

@@ -23,8 +23,6 @@ pub enum Node {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-// The four edges are for dragging a pane by its grip, not here yet.
-#[allow(dead_code)]
 pub enum Side {
     Left,
     Right,

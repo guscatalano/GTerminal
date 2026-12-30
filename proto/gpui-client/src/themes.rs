@@ -54,9 +54,10 @@ impl Def {
         Some(ArtRef { url, veil_top, veil_bottom })
     }
 
-    /// The first family of the font stack, which is what gpui takes.
+    /// The family the font stack comes to here: its first installed one,
+    /// as CSS falls back along it.
     pub fn font_family(&self) -> String {
-        self.font.split(',').next().unwrap_or("Cascadia Mono").trim().trim_matches(['"', '\'']).to_string()
+        first_installed(&self.font)
     }
 }
 
@@ -169,6 +170,45 @@ impl Reader<'_> {
             }
         }
     }
+}
+
+/// The machine's font families, as gpui's text system lists them; set once
+/// the window's app is up. Until then (and in tests) a stack's first family
+/// is taken.
+static INSTALLED: OnceLock<Vec<String>> = OnceLock::new();
+
+pub fn set_installed(names: Vec<String>) {
+    let _ = INSTALLED.set(names.into_iter().map(|n| n.to_lowercase()).collect());
+}
+
+/// A CSS font stack's family as a browser picks it: the first one this
+/// machine has, the generic names as Windows' browsers map them, and the
+/// first named if none is here (gpui then falls back itself).
+pub fn first_installed(stack: &str) -> String {
+    pick_family(stack, INSTALLED.get().map(Vec::as_slice))
+}
+
+pub fn pick_family(stack: &str, installed: Option<&[String]>) -> String {
+    let families: Vec<String> = stack.split(',').map(|f| f.trim().trim_matches(['"', '\'']).trim().to_string()).filter(|f| !f.is_empty()).collect();
+    let generic = |f: &str| match f.to_ascii_lowercase().as_str() {
+        "monospace" | "ui-monospace" => Some("Consolas"),
+        "sans-serif" | "system-ui" | "ui-sans-serif" => Some("Segoe UI"),
+        "serif" | "ui-serif" => Some("Times New Roman"),
+        "cursive" => Some("Comic Sans MS"),
+        _ => None,
+    };
+    let Some(installed) = installed else {
+        return families.first().map(|f| generic(f).map(str::to_string).unwrap_or(f.clone())).unwrap_or_else(|| "Cascadia Mono".into());
+    };
+    for f in &families {
+        if let Some(g) = generic(f) {
+            return g.to_string();
+        }
+        if installed.iter().any(|i| i.eq_ignore_ascii_case(f)) {
+            return f.clone();
+        }
+    }
+    families.first().cloned().unwrap_or_else(|| "Cascadia Mono".into())
 }
 
 pub fn hex(s: &str) -> Option<u32> {
@@ -291,9 +331,56 @@ pub fn chosen(config: &Value) -> Def {
         .expect("main.ts defines themes")
 }
 
+/// The theme picker's groups, as the app's THEME_GROUPS (read from its
+/// source): each label with its themes, then "Custom", then "Other" for any
+/// the taxonomy missed, so nothing silently vanishes. `all` is (key, label).
+pub fn grouped(all: &[(String, String)]) -> Vec<(String, Vec<(String, String)>)> {
+    static TAXONOMY: OnceLock<Vec<(String, Vec<String>)>> = OnceLock::new();
+    let taxonomy = TAXONOMY.get_or_init(|| {
+        let start = SOURCE.find("const THEME_GROUPS").unwrap_or(0);
+        let end = SOURCE[start..].find("];").map(|e| start + e).unwrap_or(SOURCE.len());
+        Regex::new(r#"\["([^"]+)",\s*\[([^\]]*)\]\]"#)
+            .unwrap()
+            .captures_iter(&SOURCE[start..end])
+            .map(|c| (c[1].to_string(), Regex::new(r#""([^"]+)""#).unwrap().captures_iter(&c[2]).map(|k| k[1].to_string()).collect()))
+            .collect()
+    });
+    let find = |k: &str| all.iter().find(|(key, _)| key == k).cloned();
+    let mut listed: Vec<String> = Vec::new();
+    let mut out: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    for (label, keys) in taxonomy {
+        let valid: Vec<(String, String)> = keys.iter().filter_map(|k| find(k)).collect();
+        listed.extend(valid.iter().map(|(k, _)| k.clone()));
+        if !valid.is_empty() {
+            out.push((label.clone(), valid));
+        }
+    }
+    let custom: Vec<(String, String)> = all.iter().filter(|(k, _)| k.starts_with("custom-")).cloned().collect();
+    let other: Vec<(String, String)> = all.iter().filter(|(k, _)| !k.starts_with("custom-") && !listed.contains(k)).cloned().collect();
+    for (label, list) in [("Custom", custom), ("Other", other)] {
+        if !list.is_empty() {
+            out.push((label.to_string(), list));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_follows_the_apps_taxonomy() {
+        let all: Vec<(String, String)> = builtin().iter().map(|d| (d.key.clone(), d.label.clone())).chain([("custom-0".to_string(), "Mine".to_string())]).collect();
+        let g = grouped(&all);
+        assert_eq!(g[0].0, "Start here");
+        assert_eq!(g[0].1[0].0, "plain");
+        assert_eq!(g[1].0, "Accessibility");
+        assert!(g.iter().any(|(l, ks)| l == "Classics" && ks.iter().any(|(k, _)| k == "dracula")));
+        assert!(g.iter().any(|(l, ks)| l == "Custom" && ks[0].0 == "custom-0"));
+        let n: usize = g.iter().map(|(_, ks)| ks.len()).sum();
+        assert_eq!(n, all.len(), "every theme is in exactly one group");
+    }
     use serde_json::json;
 
     fn get(key: &str) -> &'static Def {
@@ -335,6 +422,16 @@ mod tests {
         assert_eq!(chosen(&json!({})).key, "plain");
         assert_eq!(chosen(&json!({"theme": "dracula"})).key, "dracula");
         assert_eq!(chosen(&json!({"theme": "nope"})).key, "one-dark", "an unknown theme is One Dark, as applyTheme");
+    }
+
+    #[test]
+    fn a_font_stack_falls_back_as_a_browsers_does() {
+        let here = vec!["consolas".to_string(), "segoe ui".to_string()];
+        assert_eq!(pick_family("'JetBrains Mono', Consolas, monospace", Some(&here)), "Consolas");
+        assert_eq!(pick_family("\"Fira Code\", monospace", Some(&here)), "Consolas");
+        assert_eq!(pick_family("Nope, Other", Some(&here)), "Nope");
+        assert_eq!(pick_family("'JetBrains Mono', Consolas", None), "JetBrains Mono");
+        assert_eq!(pick_family("system-ui, sans-serif", Some(&here)), "Segoe UI");
     }
 
     #[test]

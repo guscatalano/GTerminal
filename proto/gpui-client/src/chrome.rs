@@ -66,10 +66,13 @@ pub enum Icon {
     Min,
     Max,
     Close,
+    /// The restore spinner: its track, and the arc that turns on it.
+    Ring,
+    Arc,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 12] = [Icon::Sidebar, Icon::NewTab, Icon::Split, Icon::Restore, Icon::History, Icon::Shortcuts, Icon::Settings, Icon::Zen, Icon::ZenExit, Icon::Min, Icon::Max, Icon::Close];
+    pub const ALL: [Icon; 14] = [Icon::Sidebar, Icon::NewTab, Icon::Split, Icon::Restore, Icon::History, Icon::Shortcuts, Icon::Settings, Icon::Zen, Icon::ZenExit, Icon::Min, Icon::Max, Icon::Close, Icon::Ring, Icon::Arc];
 
     pub fn path(self) -> &'static str {
         match self {
@@ -85,6 +88,8 @@ impl Icon {
             Icon::Min => "icons/min.svg",
             Icon::Max => "icons/max.svg",
             Icon::Close => "icons/close.svg",
+            Icon::Ring => "icons/ring.svg",
+            Icon::Arc => "icons/arc.svg",
         }
     }
 
@@ -104,6 +109,10 @@ impl Icon {
             Icon::Min => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.3" stroke-linecap="round"><line x1="3.5" y1="8" x2="12.5" y2="8"/></svg>"##,
             Icon::Max => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.3" stroke-linejoin="round"><rect x="3.75" y="3.75" width="8.5" height="8.5" rx="1"/></svg>"##,
             Icon::Close => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.3" stroke-linecap="round"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>"##,
+            // A 30 px circle with a 3 px border, as .restore-spinner; the
+            // arc is its border-top, a quarter of it.
+            Icon::Ring => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 30 30" fill="none" stroke="#000" stroke-width="3"><circle cx="15" cy="15" r="13.5"/></svg>"##,
+            Icon::Arc => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 30 30" fill="none" stroke="#000" stroke-width="3"><path d="M5.45 5.45 A 13.5 13.5 0 0 1 24.55 5.45"/></svg>"##,
         }
     }
 
@@ -122,6 +131,7 @@ impl Icon {
             Icon::Min => "Minimize",
             Icon::Max => "Maximize / restore",
             Icon::Close => "Close window — sessions keep running",
+            Icon::Ring | Icon::Arc => "",
         }
     }
 }
@@ -271,7 +281,8 @@ mod tests {
         for i in Icon::ALL {
             let got = Assets.load(i.path()).unwrap().unwrap();
             assert!(got.starts_with(b"<svg"), "{i:?}");
-            assert!(!i.tooltip().is_empty());
+            // Every button's icon has the app's title; the spinner is no button.
+            assert!(!i.tooltip().is_empty() || matches!(i, Icon::Ring | Icon::Arc), "{i:?}");
         }
         assert!(Assets.load("icons/nope.svg").unwrap().is_none());
     }

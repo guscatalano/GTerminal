@@ -117,6 +117,11 @@ use gpui::Keystroke;
 /// assert_eq!(bytes, Some(b"\r".to_vec()));
 /// ```
 pub fn keystroke_to_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
+    // GTerminal: the xterm forms the app's xterm.js sends, before the
+    // vendored table below, which drops every modifier on these keys.
+    if let Some(bytes) = xterm_form(keystroke, mode) {
+        return bytes;
+    }
     // Handle special keys first
     match keystroke.key.as_str() {
         // Basic control characters
@@ -261,9 +266,110 @@ pub fn keystroke_to_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u
     None
 }
 
+/// The keys whose bytes depend on Shift, Alt and Ctrl, as xterm.js's
+/// Keyboard.ts encodes them on Windows: `Some(bytes)` decides the key
+/// (`Some(None)`: nothing is sent), `None` leaves it to the table.
+///
+/// The modifier parameter is xterm's: 1, plus 1 for Shift, 2 for Alt, 4 for
+/// Ctrl - so Ctrl+Left is `ESC[1;5D`, the word jump PSReadLine and readline
+/// bind, and Shift+Right is `ESC[1;2C`, PSReadLine's select.
+fn xterm_form(k: &Keystroke, mode: TermMode) -> Option<Option<Vec<u8>>> {
+    let m = &k.modifiers;
+    let param = 1 + u8::from(m.shift) + 2 * u8::from(m.alt) + 4 * u8::from(m.control);
+    let app = mode.contains(TermMode::APP_CURSOR);
+    let csi = |s: String| Some(Some(format!("\x1b[{s}").into_bytes()));
+    // Letter keys: CSI 1;m X with modifiers, SS3 X in application mode.
+    let letter = |x: char, app_form: bool| {
+        if param > 1 {
+            // xterm.js's hack: Alt+Left/Right move by a word, as Ctrl's do.
+            let p = if param == 3 && (x == 'C' || x == 'D') { 5 } else { param };
+            csi(format!("1;{p}{x}"))
+        } else if app_form {
+            Some(Some(format!("\x1bO{x}").into_bytes()))
+        } else {
+            None
+        }
+    };
+    let tilde = |n: u8| if param > 1 { csi(format!("{n};{param}~")) } else { None };
+    match k.key.as_str() {
+        "up" => letter('A', app),
+        "down" => letter('B', app),
+        "right" => letter('C', app),
+        "left" => letter('D', app),
+        "home" => letter('H', app),
+        "end" => letter('F', app),
+        "f1" => letter('P', false),
+        "f2" => letter('Q', false),
+        "f3" => letter('R', false),
+        "f4" => letter('S', false),
+        "pageup" => tilde(5),
+        "pagedown" => tilde(6),
+        "delete" => tilde(3),
+        // Shift+Insert and Ctrl+Insert are the window's paste and copy
+        // (keys.rs); nothing goes to the shell for them, as xterm.js.
+        "insert" if m.shift || m.control => Some(None),
+        "insert" => tilde(2),
+        "f5" => tilde(15),
+        "f6" => tilde(17),
+        "f7" => tilde(18),
+        "f8" => tilde(19),
+        "f9" => tilde(20),
+        "f10" => tilde(21),
+        "f11" => tilde(23),
+        "f12" => tilde(24),
+        "backspace" => {
+            let b: &[u8] = if m.control { b"\x08" } else { b"\x7f" };
+            Some(Some(if m.alt { [b"\x1b", b].concat() } else { b.to_vec() }))
+        }
+        "enter" if m.alt => Some(Some(b"\x1b\r".to_vec())),
+        "escape" if m.alt => Some(Some(b"\x1b\x1b".to_vec())),
+        "/" if m.control && !m.alt => Some(Some(b"\x1f".to_vec())),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bytes(s: &'static str, mode: TermMode) -> Vec<u8> {
+        let k = Keystroke::parse(s).unwrap_or_else(|_| panic!("not a keystroke: {s}"));
+        keystroke_to_bytes(&k, mode).unwrap_or_default()
+    }
+
+    #[test]
+    fn modified_keys_send_the_xterm_forms() {
+        let none = TermMode::empty();
+        assert_eq!(bytes("ctrl-left", none), b"\x1b[1;5D");
+        assert_eq!(bytes("ctrl-right", none), b"\x1b[1;5C");
+        assert_eq!(bytes("shift-right", none), b"\x1b[1;2C");
+        assert_eq!(bytes("alt-left", none), b"\x1b[1;5D");
+        assert_eq!(bytes("alt-up", none), b"\x1b[1;3A");
+        assert_eq!(bytes("ctrl-shift-end", none), b"\x1b[1;6F");
+        assert_eq!(bytes("ctrl-delete", none), b"\x1b[3;5~");
+        assert_eq!(bytes("shift-f5", none), b"\x1b[15;2~");
+        assert_eq!(bytes("ctrl-f1", none), b"\x1b[1;5P");
+        assert_eq!(bytes("ctrl-backspace", none), b"\x08");
+        assert_eq!(bytes("alt-backspace", none), b"\x1b\x7f");
+        assert_eq!(bytes("ctrl-/", none), b"\x1f");
+        assert_eq!(bytes("alt-enter", none), b"\x1b\r");
+        assert!(bytes("shift-insert", none).is_empty());
+        assert!(bytes("ctrl-insert", none).is_empty());
+    }
+
+    #[test]
+    fn plain_keys_are_as_before_and_home_follows_application_mode() {
+        let none = TermMode::empty();
+        assert_eq!(bytes("left", none), b"\x1b[D");
+        assert_eq!(bytes("left", TermMode::APP_CURSOR), b"\x1bOD");
+        assert_eq!(bytes("home", none), b"\x1b[H");
+        assert_eq!(bytes("home", TermMode::APP_CURSOR), b"\x1bOH");
+        assert_eq!(bytes("end", TermMode::APP_CURSOR), b"\x1bOF");
+        assert_eq!(bytes("backspace", none), b"\x7f");
+        assert_eq!(bytes("delete", none), b"\x1b[3~");
+        assert_eq!(bytes("f1", none), b"\x1bOP");
+        assert_eq!(bytes("ctrl-left", TermMode::APP_CURSOR), b"\x1b[1;5D");
+    }
 
     #[test]
     fn test_enter_key() {

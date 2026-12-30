@@ -242,6 +242,8 @@ pub struct PromptRow {
     pub id: u32,
     pub name: String,
     pub sub: String,
+    /// The folder in full, for the tooltip, as the app's sub.title.
+    pub cwd: String,
 }
 
 /// The prompt's rows, as the app's chooseRestore writes them: repeats of
@@ -262,7 +264,7 @@ pub fn prompt_rows(list: &[Value], now_ms: u64) -> Vec<PromptRow> {
             let gone = if v["alive"] == json!(false) { " · ended, reopens as a new shell" } else { "" };
             let shell = v["shell"].as_str().filter(|s| !s.is_empty()).unwrap_or("shell");
             let sub = format!("{age} · {shell} · {}{running}{gone}", v["cwd"].as_str().unwrap_or_default());
-            Some(PromptRow { id, name, sub })
+            Some(PromptRow { id, name, sub, cwd: v["cwd"].as_str().unwrap_or_default().to_string() })
         })
         .collect()
 }

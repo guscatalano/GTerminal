@@ -11,6 +11,7 @@
 //!   at (100 - transparency)%, and the tab strip a firmer wash so its small
 //!   text stays legible.
 
+use crate::backdrops;
 use crate::themes::{self, Def};
 use crate::vendor::colors::ColorPalette;
 use alacritty_terminal::vte::ansi::CursorShape;
@@ -55,6 +56,18 @@ pub struct Theme {
     /// The Now Playing theme: the album art of whatever is playing goes
     /// behind the window when there is some, and this is how.
     pub live: Option<Live>,
+    /// A Background preset (aurora, nebula, grid), drawn to the window's
+    /// shape where it is painted, under the dim.
+    pub preset: Option<(String, f32)>,
+    /// The grain the theme's CSS lays over its art, and its tile's size.
+    pub grain: Option<(Arc<Image>, f32)>,
+}
+
+impl Theme {
+    /// Whether something is behind the cells: art, a picture or a preset.
+    pub fn backdrop_on(&self) -> bool {
+        self.art.is_some() || self.preset.is_some()
+    }
 }
 
 /// How the Now Playing theme shows a cover, as the app's resolvedBgCss and
@@ -114,11 +127,15 @@ pub enum Backdrop {
     Theme { url: String, veil_top: f32, veil_bottom: f32 },
     /// A picture of the user's, under the bg_dim overlay.
     Picture { path: PathBuf, dim: f32 },
+    /// An https picture: drawn once it has been fetched, as the browser's
+    /// url() is.
+    Remote { url: String, dim: f32 },
+    /// One of the app's CSS presets, under the dim.
+    Preset { name: String, dim: f32 },
     None,
 }
 
-/// The app's resolvedBgCss and its dim, for the settings it can follow.
-/// The CSS gradient presets (aurora, nebula, grid) are not drawn yet.
+/// The app's resolvedBgCss and its dim.
 pub fn backdrop(def: &Def, config: &Value) -> Backdrop {
     let dim = (config["bg_dim"].as_f64().unwrap_or(50.0) / 100.0).clamp(0.0, 0.95) as f32;
     match config["bg_style"].as_str().unwrap_or("theme") {
@@ -126,10 +143,12 @@ pub fn backdrop(def: &Def, config: &Value) -> Backdrop {
             Some(a) => Backdrop::Theme { url: a.url, veil_top: a.veil_top, veil_bottom: a.veil_bottom },
             None => Backdrop::None,
         },
-        "custom" => match config["bg_image"].as_str().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with("http")) {
+        "custom" => match config["bg_image"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(u) if u.to_ascii_lowercase().starts_with("http://") || u.to_ascii_lowercase().starts_with("https://") => Backdrop::Remote { url: u.to_string(), dim },
             Some(p) => Backdrop::Picture { path: PathBuf::from(p), dim },
             None => Backdrop::None,
         },
+        p if backdrops::preset(p).is_some() => Backdrop::Preset { name: p.to_string(), dim },
         _ => Backdrop::None,
     }
 }
@@ -140,16 +159,27 @@ pub fn transparency(def: &Def, config: &Value) -> u32 {
 }
 
 pub fn build(def: &Def, config: &Value) -> Theme {
+    let mut preset = None;
     let art = match backdrop(def, config) {
         Backdrop::Theme { url, veil_top, veil_bottom } => {
             load_image(&assets_dir().join(url.trim_start_matches('/'))).map(|image| Art { image, veil_top, veil_bottom })
         }
         Backdrop::Picture { path, dim } => load_image(&path).map(|image| Art { image, veil_top: dim, veil_bottom: dim }),
+        Backdrop::Remote { url, dim } => backdrops::remote(&url).and_then(|p| load_image(&p)).map(|image| Art { image, veil_top: dim, veil_bottom: dim }),
+        Backdrop::Preset { name, dim } => {
+            preset = Some((name, dim));
+            None
+        }
         Backdrop::None => None,
     };
+    // The theme's grain, over its own art only, as its CSS layers it.
+    let grain = (art.is_some() && config["bg_style"].as_str().unwrap_or("theme") == "theme")
+        .then(|| backdrops::grain(&def.bg_art))
+        .flatten()
+        .and_then(|g| backdrops::grain_image(&g).map(|i| (i, g.size as f32)));
     let t = transparency(def, config) as f32;
     let see_through = ((100.0 - t) / 100.0, (80.0 + (100.0 - t) * 0.2) / 100.0);
-    let (cell_veil, chrome) = if art.is_some() { see_through } else { (1.0, 1.0) };
+    let (cell_veil, chrome) = if art.is_some() || preset.is_some() { see_through } else { (1.0, 1.0) };
     let live = (def.key == "now-playing" && config["bg_style"].as_str().unwrap_or("theme") == "theme").then(|| {
         let spotify = themes::builtin().iter().find(|d| d.key == "spotify");
         let under = spotify.and_then(|s| s.art()).and_then(|a| {
@@ -178,6 +208,8 @@ pub fn build(def: &Def, config: &Value) -> Theme {
         cell_veil,
         chrome,
         live,
+        preset,
+        grain,
     }
 }
 
@@ -209,6 +241,14 @@ mod tests {
         assert!(matches!(backdrop(&def("catppuccin"), &json!({})), Backdrop::Theme { .. }));
         assert!(matches!(backdrop(&def("plain"), &json!({})), Backdrop::None), "plain has no art");
         assert!(matches!(backdrop(&def("catppuccin"), &json!({"bg_style": "none"})), Backdrop::None));
+        assert!(matches!(backdrop(&def("catppuccin"), &json!({"bg_style": "aurora", "bg_dim": 30})), Backdrop::Preset { ref name, dim } if name == "aurora" && (dim - 0.3).abs() < 1e-6));
+        assert!(matches!(backdrop(&def("catppuccin"), &json!({"bg_style": "custom", "bg_image": "https://example.invalid/a.png"})), Backdrop::Remote { .. }));
+        // A preset lets the cells through, as art does; the grain is the
+        // theme's own and goes with its art.
+        let t = build(&def("catppuccin"), &json!({"bg_style": "grid", "bg_transparency": 40}));
+        assert!(t.backdrop_on() && t.art.is_none() && t.cell_veil < 1.0);
+        assert!(build(&def("hermes"), &json!({})).grain.is_some());
+        assert!(build(&def("hermes"), &json!({"bg_style": "none"})).grain.is_none());
         match backdrop(&def("plain"), &json!({"bg_style": "custom", "bg_image": "C:\\pics\\a.png", "bg_dim": 99})) {
             Backdrop::Picture { path, dim } => assert_eq!((path, dim), (PathBuf::from("C:\\pics\\a.png"), 0.95), "dim is capped as the app caps it"),
             _ => panic!("a custom picture"),

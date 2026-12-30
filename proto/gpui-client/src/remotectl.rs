@@ -198,9 +198,29 @@ pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+/// The QR code for a link, as the app's qrDataUrl: the size the link needs
+/// and medium error correction, which survives a photo off a screen. The
+/// side in modules and, row by row, which are dark.
+pub fn qr(text: &str) -> Option<(usize, Vec<bool>)> {
+    let code = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium).ok()?;
+    let n = code.size();
+    Some((n as usize, (0..n).flat_map(|y| (0..n).map(move |x| (x, y))).map(|(x, y)| code.get_module(x, y)).collect()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qr_has_its_finder_squares() {
+        let (n, dark) = qr("https://127.0.0.1:47300/?t=abcdefghijklmnopqrstuvwxyz0123456789").unwrap();
+        assert!(n >= 21 && (n - 17) % 4 == 0, "a QR side is 17 + 4k");
+        let at = |x: usize, y: usize| dark[y * n + x];
+        for (cx, cy) in [(0, 0), (n - 7, 0), (0, n - 7)] {
+            assert!(at(cx, cy) && at(cx + 6, cy + 6) && at(cx + 3, cy + 3), "a finder's corners and middle are dark");
+            assert!(!at(cx + 1, cy + 1), "and its inner ring light");
+        }
+    }
     use serde_json::json;
 
     #[test]

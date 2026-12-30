@@ -27,8 +27,6 @@ pub struct Context {
     /// The `ctrl_f_find` setting: plain Ctrl+F opens find as well as
     /// Ctrl+Shift+F, outside full-screen programs (where it pages forward).
     pub ctrl_f_find: bool,
-    /// Something is selected.
-    pub selection: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,10 +53,14 @@ pub fn route(p: Press, cx: Context) -> Action {
     let only_ctrl = p.ctrl && !p.shift && !p.alt;
     let ctrl_shift = p.ctrl && p.shift && !p.alt;
     let claimed = match p.key {
-        // Windows Terminal's rule: Ctrl+C copies when something is selected
-        // and is ^C otherwise; Ctrl+Shift+C always copies.
-        "c" if ctrl_shift || (only_ctrl && cx.selection) => Action::Copy,
+        // The app's rule: Ctrl+Shift+C copies, and Ctrl+C is always ^C, a
+        // selection or not - an interrupt is never taken for a copy.
+        "c" if ctrl_shift => Action::Copy,
         "v" if ctrl_shift => Action::Paste,
+        // The Windows console's own: Shift+Insert pastes, Ctrl+Insert
+        // copies, as the app's (xterm.js leaves both to the window).
+        "insert" if p.shift && !p.ctrl && !p.alt => Action::Paste,
+        "insert" if only_ctrl => Action::Copy,
         // Plain Ctrl+V only when the setting is on, and never over a
         // full-screen program: vim's visual block, readline's quoted insert.
         "v" if only_ctrl && cx.ctrl_v_paste && !cx.alternate => Action::Paste,
@@ -119,7 +121,7 @@ impl CloseTwice {
 mod tests {
     use super::*;
 
-    const SHELL: Context = Context { alternate: false, ctrl_v_paste: true, ctrl_f_find: true, selection: false };
+    const SHELL: Context = Context { alternate: false, ctrl_v_paste: true, ctrl_f_find: true };
 
     fn ctrl(key: &str) -> Press<'_> {
         Press { key, ctrl: true, ..Default::default() }
@@ -169,9 +171,15 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_copies_only_with_a_selection() {
+    fn the_insert_keys_paste_and_copy() {
+        let shift_insert = Press { key: "insert", shift: true, ..Default::default() };
+        assert_eq!(route(shift_insert, SHELL), Action::Paste);
+        assert_eq!(route(ctrl("insert"), SHELL), Action::Copy);
+    }
+
+    #[test]
+    fn ctrl_c_interrupts_even_with_a_selection() {
         assert_eq!(route(ctrl("c"), SHELL), Action::Pass);
-        assert_eq!(route(ctrl("c"), Context { selection: true, ..SHELL }), Action::Copy);
         assert_eq!(route(ctrl_shift("c"), SHELL), Action::Copy);
     }
 
