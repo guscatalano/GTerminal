@@ -99,6 +99,7 @@ pub const ROWS: &[Row] = &[
     Row { section: "Appearance", title: "Background image", key: "bg_image", kind: Kind::Text { placeholder: "C:\\path\\to\\image.jpg or https://…" } },
     Row { section: "Appearance", title: "Background dim (%)", key: "bg_dim", kind: Kind::Number { min: 0, max: 95, default: 50 } },
     Row { section: "Appearance", title: "Background transparency (%)", key: "bg_transparency", kind: Kind::Number { min: 0, max: 100, default: 100 } },
+    Row { section: "Appearance", title: "Hide button on tabs", key: "tab_hide_button", kind: Kind::Choice(&[("on", "Show"), ("off", "Hide")], Store::Bool { on: "on", default: true }) },
     Row {
         section: "Window",
         title: "When you close",
@@ -216,7 +217,6 @@ pub const DRAWN: &[&str] = &[
 /// The app's rows the prototype does not have yet, and why: the checklist.
 #[allow(dead_code)]
 pub const PENDING: &[(&str, &str)] = &[
-    ("Hide button on tabs", "the prototype's tabs have no hide button"),
     ("Postcode", "weather is not in the status bar yet"),
     ("Country", "weather is not in the status bar yet"),
     ("Units", "weather is not in the status bar yet"),

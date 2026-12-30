@@ -42,6 +42,9 @@ pub struct Theme {
     /// the app's --accent and --danger.
     pub accent: u32,
     pub danger: u32,
+    /// The app's --tint: chrome lightens a dark theme toward white and
+    /// darkens a light one toward black.
+    pub tint_white: bool,
     pub palette: ColorPalette,
     pub art: Option<Art>,
     /// The theme background's opacity over the art in the terminal: 1 is
@@ -169,6 +172,7 @@ pub fn build(def: &Def, config: &Value) -> Theme {
         fg: def.fg,
         accent: def.ansi[4],
         danger: def.ansi[1],
+        tint_white: def.tint != "black",
         palette: palette(def.bg, def.fg, def.ansi),
         art,
         cell_veil,

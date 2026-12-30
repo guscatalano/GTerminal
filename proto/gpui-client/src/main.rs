@@ -24,6 +24,7 @@
 
 mod aititles;
 mod blocks;
+mod chrome;
 mod contrast;
 mod filelinks;
 mod find;
@@ -53,7 +54,7 @@ use anyhow::{anyhow, Context as _, Result};
 use gterminal_core::mux::{self, Request};
 use gpui::{
     div, img, linear_color_stop, DragMoveEvent, linear_gradient, prelude::*, px, rgb, App, Context, Entity, Hsla, KeyDownEvent, ModifiersChangedEvent,
-    ObjectFit, Role, SharedString, Subscription, Window, WindowOptions,
+    ObjectFit, Role, SharedString, Subscription, Window, WindowOptions, svg, AnyView,
 };
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
@@ -105,7 +106,13 @@ fn control(req: Request) -> Result<Value> {
 }
 /// A new session; in `cwd` when given (a split starts where its pane is).
 fn create_session(cwd: Option<String>) -> Result<u32> {
-    let made = control(Request::Create { cols: COLS, rows: ROWS, shell: None, cwd, command: None })?;
+    create_session_with(cwd, None)
+}
+
+/// A new session in a shell of its own ("pwsh", "cmd"...; None is the
+/// default shell), as the new-tab menu and a split ask for.
+fn create_session_with(cwd: Option<String>, shell: Option<String>) -> Result<u32> {
+    let made = control(Request::Create { cols: COLS, rows: ROWS, shell, cwd, command: None })?;
     made["id"].as_u64().map(|i| i as u32).ok_or(anyhow!("create gave no id"))
 }
 
@@ -542,6 +549,13 @@ struct Workspace {
     close_keys: keys::CloseTwice,
     /// F11: full screen, and nothing but the terminal - the tab strip goes.
     zen: bool,
+    /// When zen came on: the exit pill rings for its first ten seconds.
+    zen_since: Option<Instant>,
+    /// The exit pill's top-left, once dragged; at the bottom right until then.
+    zen_pill_at: Option<gpui::Point<gpui::Pixels>>,
+    /// A press on the pill: where the pointer and the pill were, and
+    /// whether it has moved far enough to be a drag rather than a click.
+    zen_pill_press: Option<(gpui::Point<gpui::Pixels>, gpui::Point<gpui::Pixels>, bool)>,
     /// Its last tab has gone; the window removes itself at the next frame.
     closing: bool,
     /// While a tab is dragged: where it would land.
@@ -608,6 +622,18 @@ struct Workspace {
     /// The window's own focus, for when no terminal can have it - the
     /// prompt, before any tab exists - or keys would go nowhere.
     focus: gpui::FocusHandle,
+    /// Panes closed by hand (a tab's ×, Ctrl+Shift+W, the menu): when the
+    /// last of them goes, a new tab opens. A shell that exits on its own
+    /// still takes the window, as the app's removeTab.
+    user_closed: std::collections::HashSet<u32>,
+    /// A tab's × clicked once: it closes on a second click in time.
+    tab_armed: Option<(u32, Instant)>,
+    /// The rename has the whole name selected: the first key replaces it.
+    rename_fresh: bool,
+    /// Whether a WSL distro is there to offer, found once off the UI thread.
+    wsl: bool,
+    /// The window's size, so a menu is kept inside it.
+    viewport: gpui::Size<gpui::Pixels>,
 }
 
 struct Menu {
@@ -638,6 +664,13 @@ enum MenuAction {
     SuggestTitles(u32),
     PickTitle(u32, String),
     AskAi(u32),
+    /// The "+" menu: a tab in this shell, or the default one.
+    NewTab(Option<String>),
+    /// The split button's menu.
+    SplitRow,
+    SplitCol,
+    /// A line between groups of rows; not a row.
+    Sep,
 }
 
 /// The app's terminal menu, in its order: Copy then Paste on top (hands,
@@ -717,6 +750,69 @@ impl Render for TabGhost {
             .opacity(0.9)
             .child(self.0.clone())
     }
+}
+
+/// A tooltip, as the app's title attribute shows one.
+/// A menu label's name and its shortcut: "Split right (Ctrl+Shift+D)"
+/// is ("Split right", Some("Ctrl+Shift+D")). Only a trailing bracket that
+/// names keys counts, so "New tab (2)" stays whole.
+fn menu_keys(label: &str) -> (&str, Option<&str>) {
+    if let Some(open) = label.rfind(" (") {
+        if let Some(inner) = label[open + 2..].strip_suffix(')') {
+            let keys = ["Ctrl+", "Alt+", "Shift+", "F1", "Esc", "Del", "Enter"];
+            if keys.iter().any(|k| inner.starts_with(k)) {
+                return (&label[..open], Some(inner));
+            }
+        }
+    }
+    (label, None)
+}
+
+/// A menu's size, reckoned before layout: rows of 24 px, rules of 9, a
+/// note's line, at about 7 px a character at 12 px type.
+fn menu_size(widest: usize, items: &[(String, MenuAction)], note: bool) -> (f32, f32) {
+    let seps = items.iter().filter(|(_, a)| matches!(a, MenuAction::Sep)).count();
+    let w = (widest as f32 * 7.0 + 60.0).max(220.0);
+    let h = (items.len() - seps) as f32 * 24.0 + seps as f32 * 9.0 + if note { 24.0 } else { 0.0 } + 10.0;
+    (w, h)
+}
+
+/// Where a menu asked for at `at` goes, as the app's placeFloating: below
+/// the point if it fits, flipped above it if it does not and there is
+/// more room above, and 8 px inside the window either way.
+fn clamp_menu(at: gpui::Point<gpui::Pixels>, (w, h): (f32, f32), view: gpui::Size<gpui::Pixels>) -> gpui::Point<gpui::Pixels> {
+    const MARGIN: f32 = 8.0;
+    let (vw, vh) = (f32::from(view.width), f32::from(view.height));
+    if vw <= 0.0 || vh <= 0.0 {
+        return at;
+    }
+    let (x, y) = (f32::from(at.x), f32::from(at.y));
+    let below = vh - y;
+    let top = if h + MARGIN > below && y > below { (y - h).max(MARGIN) } else { y.min(vh - h - MARGIN) };
+    gpui::point(px(x.min(vw - w - MARGIN).max(MARGIN)), px(top.max(MARGIN)))
+}
+
+struct Tip(SharedString);
+
+impl Render for Tip {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(360.0))
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(4.0))
+            .bg(rgb(0x2b2b2b))
+            .border_1()
+            .border_color(rgb(0x4a4a4a))
+            .text_color(rgb(0xf0f0f0))
+            .text_size(px(12.0))
+            .child(self.0.clone())
+    }
+}
+
+fn tip(cx: &mut App, text: impl Into<SharedString>) -> AnyView {
+    let text = text.into();
+    cx.new(|_| Tip(text)).into()
 }
 
 /// A divider drag draws nothing under the pointer: the divider moves.
@@ -934,12 +1030,15 @@ impl Workspace {
 
     fn commit_rename(&mut self, cx: &mut Context<Self>) {
         let Some((id, text)) = self.renaming.take() else { return };
-        restore::set_name(&restore::order_path(&state_dir()), id, &text);
+        self.rename_fresh = false;
         if text.trim().is_empty() {
-            self.names.remove(&id);
-        } else {
-            self.names.insert(id, text.trim().to_string());
+            trace(&format!("rename: tab {id} kept its name"));
+            self.refocus = true;
+            cx.notify();
+            return;
         }
+        restore::set_name(&restore::order_path(&state_dir()), id, text.trim());
+        self.names.insert(id, text.trim().to_string());
         trace(&format!("rename: tab {id} {:?}", text.trim()));
         self.refocus = true;
         cx.notify();
@@ -1203,8 +1302,19 @@ impl Workspace {
     }
 
     fn drop_tab(&mut self, i: usize, cx: &mut Context<Self>) {
-        self.tabs.remove(i);
+        let gone = self.tabs.remove(i);
+        let by_hand = layout::leaves(&gone.layout).iter().any(|l| self.user_closed.remove(l));
         self.save_state();
+        if self.tabs.is_empty() && by_hand {
+            // successor_if_last opens one before the kill; this is for a
+            // close it could not see coming (the window's last panes going
+            // together from more than one tab).
+            trace("tabs: none left after a close, a new one opens");
+            self.new_tab(cx);
+            if !self.tabs.is_empty() {
+                return;
+            }
+        }
         if self.tabs.is_empty() {
             // The window goes with its last tab. The app goes with its last
             // window, which on_window_closed sees to.
@@ -1233,6 +1343,12 @@ impl Workspace {
 
     fn activate(&mut self, i: usize, cx: &mut Context<Self>) {
         if i < self.tabs.len() {
+            if self.settings.is_some() {
+                self.close_settings(cx);
+            }
+            if self.history.is_some() {
+                self.close_history(cx);
+            }
             if self.active != i {
                 trace(&format!("tabs: active {i} ({})", self.tabs[i].id));
             }
@@ -1243,7 +1359,12 @@ impl Workspace {
     }
 
     fn new_tab(&mut self, cx: &mut Context<Self>) {
-        match create_session(None).and_then(|id| self.open_tab(layout::leaf(id), cx)) {
+        self.new_tab_with(None, cx)
+    }
+
+    fn new_tab_with(&mut self, shell: Option<String>, cx: &mut Context<Self>) {
+        trace(&format!("new tab: {}", shell.as_deref().unwrap_or("default shell")));
+        match create_session_with(None, shell).and_then(|id| self.open_tab(layout::leaf(id), cx)) {
             Ok(()) => self.activate(self.tabs.len() - 1, cx),
             Err(e) => trace(&format!("new tab failed: {e}")),
         }
@@ -1258,7 +1379,9 @@ impl Workspace {
         }
         let from = t.focused;
         let cwd = self.panes.get(&from).map(|p| p.view.read(cx).cwd().to_string()).filter(|c| !c.is_empty());
-        let made = create_session(cwd).and_then(|id| self.attach_pane(id, cx).map(|_| id));
+        // The new pane runs the shell its neighbour does, as the app's.
+        let shell = self.panes.get(&from).and_then(|p| p.info.as_ref()).map(|i| i.shell.clone()).filter(|s| !s.is_empty());
+        let made = create_session_with(cwd, shell).and_then(|id| self.attach_pane(id, cx).map(|_| id));
         match made {
             Ok(id) => {
                 let t = &mut self.tabs[self.active];
@@ -1339,6 +1462,9 @@ impl Workspace {
     }
 
     fn menu_choose(&mut self, i: usize, cx: &mut Context<Self>) {
+        if matches!(self.menu.as_ref().and_then(|m| m.items.get(i)), Some((_, MenuAction::Sep))) {
+            return;
+        }
         let Some(m) = self.menu.take() else { return };
         let Some((label, action)) = m.items.get(i).cloned() else { return };
         trace(&format!("menu: chose {label}"));
@@ -1371,10 +1497,7 @@ impl Workspace {
             MenuAction::ClosePane => {
                 let _ = control(Request::Kill { id: m.pane });
             }
-            MenuAction::Rename(id) => {
-                let now = self.tabs.iter().find(|t| t.id == id).map(|t| self.title_of(t).to_string()).unwrap_or_default();
-                self.renaming = Some((id, now));
-            }
+            MenuAction::Rename(id) => self.start_rename(id, cx),
             MenuAction::MoveTo(id, n) => self.move_tab_to(id, n, cx),
             MenuAction::SuggestTitles(id) => self.suggest_titles(id, m.at, cx),
             MenuAction::PickTitle(id, title) => self.pick_title(id, &title, cx),
@@ -1393,12 +1516,11 @@ impl Workspace {
             }
             // Closing a tab is the daemon's soft kill of each of its panes:
             // restorable through its grace window.
-            MenuAction::CloseTab(id) => {
-                let leaves = self.tabs.iter().find(|t| t.id == id).map(|t| layout::leaves(&t.layout)).unwrap_or_default();
-                for l in leaves {
-                    let _ = control(Request::Kill { id: l });
-                }
-            }
+            MenuAction::CloseTab(id) => self.close_tab(id, cx),
+            MenuAction::NewTab(shell) => self.new_tab_with(shell, cx),
+            MenuAction::SplitRow => self.split(layout::Dir::Row, cx),
+            MenuAction::SplitCol => self.split(layout::Dir::Col, cx),
+            MenuAction::Sep => {}
         }
         self.refocus = true;
         cx.notify();
@@ -1571,6 +1693,588 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// The app's chrome colours for the current theme.
+    fn ui(&self) -> chrome::Colors {
+        chrome::colors(self.theme.bg, self.theme.fg, self.theme.tint_white, self.theme.accent, self.theme.danger)
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_on = !self.sidebar_on;
+        restore::set_flag(&restore::order_path(&state_dir()), "sidebar", self.sidebar_on);
+        trace(&format!("sidebar: {}", if self.sidebar_on { "on" } else { "off" }));
+        cx.notify();
+    }
+
+    fn toggle_zen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.zen = !self.zen;
+        self.zen_since = self.zen.then(Instant::now);
+        self.zen_pill_press = None;
+        if self.zen {
+            // The ring stops on its own: one more frame once it is due.
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(ZEN_RING).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
+        if window.is_fullscreen() != self.zen {
+            window.toggle_fullscreen();
+        }
+        trace(&format!("zen: {}", if self.zen { "on" } else { "off" }));
+        self.refocus = true;
+        cx.notify();
+    }
+
+    /// The way out of zen, as the app's #zen-pill: a round button at the
+    /// bottom right (or where it was dragged), ringed in the accent for its
+    /// first ten seconds; a click exits, a drag moves it.
+    fn zen_pill(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let ui = self.ui();
+        let ringing = self.zen_since.is_some_and(|t| t.elapsed() < ZEN_RING);
+        let size = px(42.0);
+        let pill = div()
+            .id("zen-pill")
+            .role(Role::Button)
+            .aria_label("Exit full screen")
+            .occlude()
+            .absolute()
+            .size(size)
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(chrome::mix(ui.panel, 0.92, ui.accent)))
+            .border_2()
+            .border_color(if ringing { rgb(ui.accent).into() } else { alpha(ui.accent, 0.7) })
+            .shadow_lg()
+            .text_color(rgb(ui.text))
+            .opacity(0.85)
+            .cursor_pointer()
+            .hover(move |s| s.opacity(1.0).border_color(rgb(ui.accent)))
+            .tooltip(|_w, cx| tip(cx, chrome::Icon::ZenExit.tooltip()))
+            .child(svg().path(chrome::Icon::ZenExit.path()).size(px(18.0)).text_color(rgb(ui.text)))
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|ws, e: &gpui::MouseDownEvent, _w, cx| {
+                cx.stop_propagation();
+                let start = ws.zen_pill_at.unwrap_or_else(|| zen_pill_home(ws.viewport));
+                ws.zen_pill_press = Some((e.position, start, false));
+            }))
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|ws, _e: &gpui::MouseUpEvent, window, cx| {
+                cx.stop_propagation();
+                ws.zen_pill_release(window, cx);
+            }));
+        let at = self.zen_pill_at.map(|a| zen_pill_clamp(a, self.viewport)).unwrap_or_else(|| zen_pill_home(self.viewport));
+        let pill = pill.left(at.x).top(at.y);
+        if ringing {
+            // The sonar's ring, held still: an accent halo round the pill.
+            let ring = div()
+                .absolute()
+                .left(at.x - px(5.0))
+                .top(at.y - px(5.0))
+                .size(size + px(10.0))
+                .rounded_full()
+                .border_2()
+                .border_color(alpha(ui.accent, 0.55))
+                .into_any_element();
+            div().absolute().top_0().left_0().size_full().child(ring).child(pill).into_any_element()
+        } else {
+            pill.into_any_element()
+        }
+    }
+
+    /// The press on the pill ends: a drag leaves it where it was dropped, a
+    /// plain click exits, as the app's pill.
+    fn zen_pill_release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, _, moved)) = self.zen_pill_press.take() else { return };
+        if moved {
+            let at = self.zen_pill_at.unwrap_or_default();
+            trace(&format!("zen: pill moved to {:.0},{:.0}", f32::from(at.x), f32::from(at.y)));
+            // Remembered, as the app's gterm-zen-pos.
+            let _ = std::fs::write(state_dir().join("proto-zen-pill.json"), format!("[{:.0},{:.0}]", f32::from(at.x), f32::from(at.y)));
+            cx.notify();
+        } else {
+            trace("zen: pill clicked");
+            self.toggle_zen(window, cx);
+        }
+    }
+
+    /// A menu from the strip's buttons, at the pointer: it acts on the
+    /// active tab's focused pane, as the keys do.
+    fn open_strip_menu(&mut self, what: &str, items: Vec<(String, MenuAction)>, at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        let pane = self.tabs.get(self.active).map(|t| t.focused).unwrap_or(0);
+        trace(&format!("{what}: {:?}", items.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>()));
+        self.menu = Some(Menu { pane, at, items, sel: 0, note: None });
+        cx.notify();
+    }
+
+    /// The "+" button's menu (both clicks), as the app's newShellMenu:
+    /// the default shell, then each shell this machine has.
+    fn new_shell_menu(&mut self, at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        let mut items = vec![("New tab — default shell".to_string(), MenuAction::NewTab(None)), (String::new(), MenuAction::Sep)];
+        for (v, label) in chrome::shell_choices(self.wsl) {
+            items.push((format!("New {label} tab"), MenuAction::NewTab(Some(v.to_string()))));
+        }
+        self.open_strip_menu("newtab menu", items, at, cx);
+    }
+
+    /// The split button's right-click menu, as the app's.
+    fn split_menu(&mut self, at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        let items = vec![
+            ("Split right (Ctrl+Shift+D)".to_string(), MenuAction::SplitRow),
+            ("Split down (Alt+Shift+-)".to_string(), MenuAction::SplitCol),
+            (String::new(), MenuAction::Sep),
+            ("Arrange panes… (Ctrl+Shift+A)".to_string(), MenuAction::Arrange),
+            ("Zoom pane (Ctrl+Shift+M)".to_string(), MenuAction::Zoom),
+        ];
+        self.open_strip_menu("split menu", items, at, cx);
+    }
+
+    /// A tab's × clicked: the first click arms it (red "?", two seconds),
+    /// the second closes the tab, as the app's requireConfirm.
+    fn tab_close_click(&mut self, id: u32, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if self.tab_armed.is_some_and(|(t, at)| t == id && now.duration_since(at) < keys::CLOSE_WINDOW) {
+            self.tab_armed = None;
+            trace(&format!("tabs: close {id} by its ×"));
+            self.close_tab(id, cx);
+        } else {
+            self.tab_armed = Some((id, now));
+            trace(&format!("tabs: × armed on {id}"));
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(keys::CLOSE_WINDOW).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// Close a tab by hand: the daemon's soft kill of each of its panes.
+    /// Its going is the user's doing, so the last tab leaves a new one.
+    fn close_tab(&mut self, id: u32, cx: &mut Context<Self>) {
+        let leaves = self.tabs.iter().find(|t| t.id == id).map(|t| layout::leaves(&t.layout)).unwrap_or_default();
+        self.successor_if_last(&leaves, cx);
+        for l in leaves {
+            self.user_closed.insert(l);
+            let _ = control(Request::Kill { id: l });
+        }
+    }
+
+    /// Closing the window's last pane by hand opens a fresh tab, as the
+    /// app: nobody closing a tab is asking to quit. It opens first, before
+    /// the kill, because the daemon exits once it has no sessions and only
+    /// the app can start it again.
+    fn successor_if_last(&mut self, closing: &[u32], cx: &mut Context<Self>) {
+        if self.tabs.len() == 1 && layout::leaves(&self.tabs[0].layout).iter().all(|l| closing.contains(l)) {
+            trace("tabs: the last one closed, a new one opens");
+            self.new_tab(cx);
+        }
+    }
+
+    fn start_rename(&mut self, id: u32, cx: &mut Context<Self>) {
+        let now = self.tabs.iter().find(|t| t.id == id).map(|t| self.title_of(t).to_string()).unwrap_or_default();
+        trace(&format!("rename: start {id} {now:?}"));
+        self.renaming = Some((id, now));
+        self.rename_fresh = true;
+        cx.notify();
+    }
+
+    /// The tab strip, which is the window's title bar, as the app's
+    /// #tabbar-row: the sidebar button, the tabs, the parked pills and the
+    /// remote badge, the buttons, the grip, and the window's own controls.
+    /// The row's empty space moves the window.
+    fn title_strip(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = self.theme.clone();
+        let ui = self.ui();
+        let (art, _, chrome_a) = see_through(&theme, self.cover.is_some());
+        // Over art the strip is the app's chrome wash; the active tab is
+        // see-through like the terminal it belongs to.
+        let strip_bg = alpha(ui.bar, if art { chrome_a } else { 1.0 });
+        let active_bg = alpha(theme.bg, if art { 0.0 } else { 1.0 });
+        let count = self.tabs.len();
+        let now = Instant::now();
+        let armed = self.close_keys.armed(now);
+        let x_armed = self.tab_armed.filter(|(_, at)| now.duration_since(*at) < keys::CLOSE_WINDOW).map(|(t, _)| t);
+        let spot = if cx.has_active_drag() { self.drop_spot } else { None };
+        let marker = alpha(theme.fg, 0.8);
+        let hide_button = mux::read_config()["tab_hide_button"].as_bool() != Some(false);
+        let maximized = window.is_maximized();
+        struct T {
+            id: u32,
+            title: SharedString,
+            label: SharedString,
+            icon: &'static str,
+            badge: Option<(&'static str, u32, &'static str)>,
+            armed: bool,
+            editing: bool,
+        }
+        let tabs: Vec<T> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                let title = self.title_of(t);
+                let editing = self.renaming.as_ref().is_some_and(|(id, _)| *id == t.id);
+                let label: SharedString = match &self.renaming {
+                    Some((id, text)) if *id == t.id => text.clone().into(),
+                    _ if armed == Some(t.focused) => format!("{title} · Ctrl+Shift+W again to close").into(),
+                    _ => title.clone(),
+                };
+                let info = self.panes.get(&t.focused).and_then(|p| p.info.clone()).unwrap_or_default();
+                let split = layout::leaves(&t.layout).len() > 1;
+                T {
+                    id: t.id,
+                    title,
+                    label,
+                    icon: chrome::icon_for(&info.running),
+                    // The app hides the shell badge while a tab is split.
+                    badge: (!split).then(|| chrome::shell_badge(&info.shell)),
+                    armed: armed == Some(t.focused) || x_armed == Some(t.id),
+                    editing,
+                }
+            })
+            .collect();
+        let fresh = self.rename_fresh;
+        let small = |id: SharedString, text: &'static str, tip_text: &'static str| {
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(tip_text)
+                // No occlude: the tab round it already keeps the title bar's
+                // drag area off, and an occluding button would hide the tab
+                // from a tab dropped on its right end.
+                .flex_none()
+                .px(px(4.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .text_size(px(14.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(ui.border2)).text_color(rgb(ui.text)))
+                .tooltip(move |_w, cx| tip(cx, tip_text))
+                .child(text)
+        };
+        let tab_row = div().id("tabs").role(Role::TabList).aria_label("Tabs").flex().flex_row().items_end().gap(px(4.0)).flex_1().min_w_0().overflow_hidden().h_full().on_drop(cx.listener(|ws, d: &DraggedTab, _w, cx| ws.move_tab(d.from, cx))).children(tabs.into_iter().enumerate().map(|(i, t)| {
+            let active = i == self.active;
+            let id = t.id;
+            let title = t.title.clone();
+            let label_el = if t.editing {
+                // The name being typed, selected until the first key
+                // replaces it, as an input's select() on open.
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .px(px(2.0))
+                    .rounded(px(3.0))
+                    .border_1()
+                    .border_color(rgb(ui.accent))
+                    .bg(rgb(ui.panel))
+                    .text_color(rgb(ui.text))
+                    .child(div().when(fresh, |d| d.bg(alpha(ui.accent, 0.45))).child(if t.label.is_empty() { SharedString::from(" ") } else { t.label.clone() }))
+            } else {
+                div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(t.label.clone())
+            };
+            div()
+                .id(("tab", i))
+                .role(Role::Tab)
+                .aria_label(t.label.clone())
+                .aria_selected(active)
+                .aria_position_in_set(i + 1)
+                .aria_size_of_set(count)
+                .occlude()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .flex_basis(px(165.0))
+                .min_w(px(90.0))
+                .max_w(px(220.0))
+                .h(px(28.0))
+                .pl(px(12.0))
+                .pr(px(6.0))
+                .rounded_t(px(8.0))
+                .overflow_hidden()
+                .cursor_pointer()
+                .bg(if active { active_bg } else { alpha(ui.bar, 0.0) })
+                .text_color(rgb(if active { ui.text } else { ui.muted }))
+                .when(!active, |d| d.hover(move |s| s.bg(rgb(ui.panel))))
+                .when(spot == Some(tabs::Spot { target: Some(i), before: true }), |d| d.border_l_2().border_color(marker))
+                .when(spot == Some(tabs::Spot { target: Some(i), before: false }), |d| d.border_r_2().border_color(marker))
+                .children(t.badge.map(|(text, color, why)| {
+                    div()
+                        .id(("tab-badge", i))
+                        .role(Role::Group)
+                        .aria_label(why)
+                        .flex_none()
+                        .px(px(3.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(color))
+                        .text_color(rgb(0xffffff))
+                        .text_size(px(8.0))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .tooltip(move |_w, cx| tip(cx, why))
+                        .child(text)
+                }))
+                .when(!t.icon.is_empty(), |d| d.child(div().flex_none().w(px(16.0)).text_size(px(12.0)).child(t.icon)))
+                .child(label_el)
+                .when(hide_button, |d| {
+                    d.child(small(format!("tab-hide-{id}").into(), "–", "Hide tab — park it aside, still running (Ctrl+Shift+H)").on_click(cx.listener(move |ws, _e, _w, cx| {
+                        cx.stop_propagation();
+                        if let Some(i) = ws.tabs.iter().position(|t| t.id == id) {
+                            ws.active = i;
+                            trace(&format!("tabs: hide {id} by its –"));
+                            ws.park_active(cx);
+                        }
+                    })))
+                })
+                .child({
+                    let x = small(format!("tab-close-{id}").into(), if t.armed { "?" } else { "×" }, "Close tab — restorable from Closing soon until its timer runs out (Ctrl+Shift+W ×2)");
+                    x.when(t.armed, |d| d.bg(rgb(ui.danger)).text_color(rgb(0xffffff))).on_click(cx.listener(move |ws, _e, _w, cx| {
+                        cx.stop_propagation();
+                        ws.tab_close_click(id, cx);
+                    }))
+                })
+                .on_click(cx.listener(move |ws, e: &gpui::ClickEvent, _w, cx| {
+                    if e.click_count() >= 2 {
+                        ws.start_rename(id, cx);
+                    } else if !ws.renaming.as_ref().is_some_and(|(r, _)| *r == id) {
+                        ws.activate(i, cx);
+                    }
+                }))
+                .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |ws, e: &gpui::MouseDownEvent, _w, cx| ws.open_tab_menu(i, e.position, cx)))
+                // The tab occludes the row behind it (so the title bar's drag
+                // area does not take its clicks), which hides the row's drop
+                // from a release over a tab: the tab takes the drop itself.
+                .on_drop(cx.listener(|ws, d: &DraggedTab, _w, cx| ws.move_tab(d.from, cx)))
+                .on_drag(DraggedTab { from: i, title }, |d, _at, _w, cx| {
+                    trace(&format!("tabs: drag {}", d.from));
+                    cx.new(|_| TabGhost(d.title.clone()))
+                })
+                .on_drag_move(cx.listener(move |ws, e: &DragMoveEvent<DraggedTab>, _w, cx| {
+                    // Every tab hears every move, with its own bounds: the
+                    // one under the pointer sets the spot, and the one it
+                    // has just left clears it.
+                    let (b, at) = (e.bounds, e.event.position);
+                    let over = b.contains(&at).then(|| tabs::spot_over(i, f32::from(at.x), f32::from(b.left()), f32::from(b.right())));
+                    let next = match over {
+                        Some(s) => Some(s),
+                        None if ws.drop_spot.is_some_and(|s| s.target == Some(i)) => None,
+                        None => return,
+                    };
+                    if ws.drop_spot != next {
+                        trace(&format!("tabs: drag over {next:?}"));
+                        ws.drop_spot = next;
+                        cx.notify();
+                    }
+                }))
+        }));
+        // A title-bar button: the app's icon, its title as the tooltip.
+        let button = |icon: chrome::Icon, id: &'static str, label: SharedString, tip_text: SharedString| {
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(label)
+                .occlude()
+                .flex_none()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(28.0))
+                .rounded(px(6.0))
+                .text_color(rgb(ui.muted))
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(ui.panel)).text_color(rgb(ui.text)))
+                .tooltip(move |_w, cx| tip(cx, tip_text.clone()))
+                .child(svg().path(icon.path()).size(px(16.0)).text_color(rgb(ui.muted)))
+        };
+        let b = |icon: chrome::Icon, id: &'static str| button(icon, id, icon.tooltip().into(), icon.tooltip().into());
+        // The window's own: Windows answers them (snap layouts on Max).
+        let control = |icon: chrome::Icon, id: &'static str, area: gpui::WindowControlArea| {
+            let close = icon == chrome::Icon::Close;
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(icon.tooltip())
+                .occlude()
+                .window_control_area(area)
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(40.0))
+                .h_full()
+                .text_color(rgb(ui.muted))
+                .hover(move |s| if close { s.bg(rgb(0xe81123)).text_color(rgb(0xffffff)) } else { s.bg(alpha(ui.text, 0.12)).text_color(rgb(ui.text)) })
+                .tooltip(move |_w, cx| tip(cx, icon.tooltip()))
+                .child(svg().path(icon.path()).size(px(16.0)).text_color(rgb(ui.muted)))
+        };
+        let pills: Vec<SharedString> = self.parked.iter().map(|p| p.title.clone()).collect();
+        let pill_row = pills.into_iter().enumerate().map(|(i, title)| {
+            div()
+                .id(("pill", i))
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!("Parked: {title}")))
+                .occlude()
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(px(22.0))
+                .px(px(10.0))
+                .max_w(px(160.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(ui.border2))
+                .text_color(rgb(ui.muted))
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(ui.panel)).text_color(rgb(ui.text)))
+                .tooltip(move |_w, cx| tip(cx, "Restore hidden session"))
+                .child(title)
+                .on_click(cx.listener(move |ws, _e, _w, cx| ws.unpark(i, cx)))
+        });
+        // While remote control is on, the strip says so: the badge is the
+        // warning that a port onto these shells is open. A click opens its
+        // setting.
+        let badge = remotectl::badge(&mux::read_config(), &self.remote_status).map(|(text, level, title)| {
+            let color = match level {
+                "watched" => rgb(0xe06c75),
+                "wide" => rgb(0xd19a66),
+                _ => rgb(theme.accent),
+            };
+            div()
+                .id("remote-badge")
+                .role(Role::Button)
+                .aria_label(SharedString::from(text.clone()))
+                .occlude()
+                .tooltip(move |_w, cx| tip(cx, title.clone()))
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(px(22.0))
+                .px(px(8.0))
+                .rounded_full()
+                .border_1()
+                .border_color(color)
+                .text_color(color)
+                .text_size(px(11.0))
+                .cursor_pointer()
+                .child(text)
+                .on_click(cx.listener(|ws, _e, window, cx| {
+                    ws.open_settings(window, cx);
+                    if let Some(p) = ws.settings.as_mut() {
+                        p.jump = Some("Remote control");
+                    }
+                }))
+        });
+        // The gear's dot: absolutely placed, so it moves nothing.
+        let dot = updates::reminds(self.update.as_ref(), &mux::read_config());
+        let gear_label: SharedString = match (&self.update, dot) {
+            (Some(v), true) => format!("Settings — version {} is available", v.version).into(),
+            _ => "Settings".into(),
+        };
+        let gear_tip: SharedString = match (&self.update, dot) {
+            (Some(v), true) => format!("Version {} is available — click to see it, or to clear this dot", v.version).into(),
+            _ => "Settings".into(),
+        };
+        div()
+            .id("title-bar")
+            .window_control_area(gpui::WindowControlArea::Drag)
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_end()
+            .gap(px(4.0))
+            .h(px(if maximized { 30.0 } else { 36.0 }))
+            .pl(px(8.0))
+            .bg(strip_bg)
+            .text_size(px(12.0))
+            .child(div().h_full().flex().items_center().child(b(chrome::Icon::Sidebar, "sidebar-button").on_click(cx.listener(|ws, _e, _w, cx| ws.toggle_sidebar(cx)))))
+            .child(tab_row)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(4.0))
+                    .h_full()
+                    .children(pill_row)
+                    .children(badge)
+                    .child(
+                        b(chrome::Icon::NewTab, "newtab-button")
+                            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|ws, e: &gpui::MouseDownEvent, _w, cx| ws.new_shell_menu(e.position, cx)))
+                            .on_mouse_down(gpui::MouseButton::Right, cx.listener(|ws, e: &gpui::MouseDownEvent, _w, cx| ws.new_shell_menu(e.position, cx))),
+                    )
+                    .child(
+                        b(chrome::Icon::Split, "split-button")
+                            .on_click(cx.listener(|ws, _e, _w, cx| ws.split(layout::Dir::Row, cx)))
+                            .on_mouse_down(gpui::MouseButton::Right, cx.listener(|ws, e: &gpui::MouseDownEvent, _w, cx| ws.split_menu(e.position, cx))),
+                    )
+                    .child(b(chrome::Icon::Restore, "restore-button").on_click(cx.listener(|ws, _e, _w, cx| ws.open_restore_menu(cx))))
+                    .child(button(chrome::Icon::History, "history-button", "History".into(), chrome::Icon::History.tooltip().into()).on_click(cx.listener(|ws, _e, window, cx| {
+                        if ws.history.is_some() {
+                            ws.close_history(cx);
+                        } else {
+                            ws.open_history(window, cx);
+                        }
+                    })))
+                    .child(button(chrome::Icon::Shortcuts, "shortcuts-button", "Keyboard shortcuts".into(), chrome::Icon::Shortcuts.tooltip().into()).on_click(cx.listener(|ws, _e, _w, cx| {
+                        ws.shortcuts_bubble = false;
+                        if ws.shortcuts_open {
+                            ws.close_overlays(cx);
+                        } else {
+                            ws.shortcuts_open = true;
+                            trace("overlay: shortcuts");
+                            cx.notify();
+                        }
+                    })))
+                    .child(
+                        button(chrome::Icon::Settings, "settings-gear", gear_label, gear_tip)
+                            .when(dot, |d| d.child(div().absolute().top(px(3.0)).right(px(3.0)).size(px(7.0)).rounded_full().bg(rgb(theme.accent))))
+                            .on_click(cx.listener(|ws, _e, window, cx| {
+                                if ws.settings.is_some() {
+                                    ws.close_settings(cx);
+                                } else {
+                                    ws.open_settings(window, cx);
+                                    // With the dot, straight to what it is about.
+                                    let target = settings::gear_target(updates::reminds(ws.update.as_ref(), &mux::read_config()));
+                                    if let Some(p) = ws.settings.as_mut() {
+                                        p.jump = target;
+                                    }
+                                }
+                            })),
+                    )
+                    .child(b(chrome::Icon::Zen, "zen-button").on_click(cx.listener(|ws, _e, window, cx| ws.toggle_zen(window, cx)))),
+            )
+            // The grip: a handle on the window that is always there, however
+            // full the strip gets.
+            .child(
+                div()
+                    .id("win-grip")
+                    .role(Role::Button)
+                    .aria_label("Drag to move the window")
+                    .occlude()
+                    .window_control_area(gpui::WindowControlArea::Drag)
+                    .flex_none()
+                    .w(px(22.0))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .items_center()
+                    .gap(px(3.0))
+                    .tooltip(move |_w, cx| tip(cx, "Drag to move the window"))
+                    .children((0..3).map(|_| div().flex().flex_row().gap(px(3.0)).children((0..2).map(|_| div().size(px(2.0)).rounded_full().bg(alpha(ui.muted, 0.6)))))),
+            )
+            .child(control(chrome::Icon::Min, "win-min", gpui::WindowControlArea::Min))
+            .child(control(chrome::Icon::Max, "win-max", gpui::WindowControlArea::Max))
+            .child(control(chrome::Icon::Close, "win-close", gpui::WindowControlArea::Close))
+            .into_any_element()
+    }
+
     fn close_overlays(&mut self, cx: &mut Context<Self>) {
         if self.arranging || self.shortcuts_open {
             trace(&format!("overlay: closed{}", if self.arranging { " arrange" } else { " shortcuts" }));
@@ -1594,6 +2298,8 @@ impl Workspace {
     fn close_active(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.tabs.get(self.active).map(|t| t.focused) else { return };
         if self.close_keys.press(id, Instant::now()) {
+            self.successor_if_last(&[id], cx);
+            self.user_closed.insert(id);
             let _ = control(Request::Kill { id });
         } else {
             // Show the tab waiting for its second press, and stop showing it
@@ -1669,6 +2375,9 @@ impl Workspace {
             }
         }
         if let Some((_, text)) = self.renaming.as_mut() {
+            // The name starts selected, as an input's select(): the first
+            // key typed replaces it, Backspace clears it, an arrow keeps it.
+            let fresh = std::mem::replace(&mut self.rename_fresh, false);
             match k.key.as_str() {
                 "escape" => {
                     self.renaming = None;
@@ -1677,14 +2386,30 @@ impl Workspace {
                 }
                 "enter" => self.commit_rename(cx),
                 "backspace" => {
-                    text.pop();
+                    if fresh {
+                        text.clear();
+                    } else {
+                        text.pop();
+                    }
                     cx.notify();
+                }
+                "v" if ctrl => {
+                    if let Some(p) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        if fresh {
+                            text.clear();
+                        }
+                        text.push_str(p.lines().next().unwrap_or(""));
+                        cx.notify();
+                    }
                 }
                 _ if !ctrl && !alt => {
                     if let Some(ch) = k.key_char.as_deref() {
+                        if fresh {
+                            text.clear();
+                        }
                         text.push_str(ch);
-                        cx.notify();
                     }
+                    cx.notify();
                 }
                 _ => {}
             }
@@ -1699,12 +2424,14 @@ impl Workspace {
                     self.refocus = true;
                     cx.notify();
                 }
-                "up" if count > 0 => {
-                    m.sel = (m.sel + count - 1) % count;
-                    cx.notify();
-                }
-                "down" if count > 0 => {
-                    m.sel = (m.sel + 1) % count;
+                "up" | "down" if count > 0 => {
+                    let step = if k.key == "up" { count - 1 } else { 1 };
+                    for _ in 0..count {
+                        m.sel = (m.sel + step) % count;
+                        if !matches!(m.items[m.sel].1, MenuAction::Sep) {
+                            break;
+                        }
+                    }
                     cx.notify();
                 }
                 "enter" => {
@@ -1769,11 +2496,11 @@ impl Workspace {
             trace(&format!("key {:?} ctrl {ctrl} shift {shift} alt {alt} char {:?}", k.key, k.key_char));
         }
         let handled = match k.key.as_str() {
-            "t" if ctrl && shift => {
+            "t" if ctrl && shift && !e.is_held => {
                 self.new_tab(cx);
                 true
             }
-            "n" if ctrl && shift => {
+            "n" if ctrl && shift && !e.is_held => {
                 // Another window, on a session of its own.
                 match create_session(None) {
                     Ok(id) => {
@@ -1786,14 +2513,14 @@ impl Workspace {
                 true
             }
             "f11" if !ctrl && !shift && !alt => {
-                self.zen = !self.zen;
-                if window.is_fullscreen() != self.zen {
-                    window.toggle_fullscreen();
-                }
-                cx.notify();
+                self.toggle_zen(window, cx);
                 true
             }
-            "w" if ctrl && shift => {
+            "escape" if self.zen && !ctrl && !shift && !alt => {
+                self.toggle_zen(window, cx);
+                true
+            }
+            "w" if ctrl && shift && !e.is_held => {
                 self.close_active(cx);
                 true
             }
@@ -1855,10 +2582,7 @@ impl Workspace {
                 true
             }
             "b" if ctrl && shift && !alt && !e.is_held => {
-                self.sidebar_on = !self.sidebar_on;
-                restore::set_flag(&restore::order_path(&state_dir()), "sidebar", self.sidebar_on);
-                trace(&format!("sidebar: {}", if self.sidebar_on { "on" } else { "off" }));
-                cx.notify();
+                self.toggle_sidebar(cx);
                 true
             }
             "a" if ctrl && shift && !alt && split_tab => {
@@ -2305,6 +3029,9 @@ impl Workspace {
                         .flex_row()
                         .gap(px(10.0))
                         .py(px(4.0))
+                        .px(px(4.0))
+                        .rounded(px(4.0))
+                        .hover(move |s| s.bg(alpha(fg, 0.08)))
                         .cursor_pointer()
                         .child(div().flex_1().child(titles.get(&id).cloned().unwrap_or_else(|| format!("session {id}"))))
                         .child(div().text_color(rgb(accent)).child("● open"))
@@ -2350,8 +3077,10 @@ impl Workspace {
                     .flex_row()
                     .gap(px(12.0))
                     .py(px(5.0))
+                    .px(px(4.0))
                     .border_b_1()
                     .border_color(alpha(fg, 0.06))
+                    .hover(move |s| s.bg(alpha(fg, 0.08)))
                     .cursor_pointer()
                     .child(div().w(px(230.0)).text_color(alpha(fg, 0.6)).child(when))
                     .child(div().flex_1().min_w_0().overflow_hidden().child(en.cwd.clone()))
@@ -2886,6 +3615,7 @@ impl Workspace {
                 .rounded(px(4.0))
                 .text_color(alpha(fg, if present { 0.9 } else { 0.35 }))
                 .bg(alpha(fg, 0.06))
+                .hover(move |s| s.bg(alpha(fg, 0.14)))
                 .cursor_pointer()
                 .child(g)
                 .on_click(cx.listener(move |ws, _e, _w, cx| {
@@ -3071,6 +3801,7 @@ impl Workspace {
                                     .py(px(2.0))
                                     .rounded(px(4.0))
                                     .bg(alpha(fg, 0.1))
+                                    .hover(move |s| s.bg(alpha(fg, 0.2)))
                                     .cursor_pointer()
                                     .child(name)
                                     .on_click(cx.listener(move |ws, _e, _w, cx| ws.status_button(&b, cx)))
@@ -3080,6 +3811,7 @@ impl Workspace {
                 );
             }
             let id = id.clone();
+            let tip_text: SharedString = format!("{} — click for details", item.label).into();
             bar = bar.child(
                 div()
                     .id(SharedString::from(format!("status-{id}")))
@@ -3088,6 +3820,8 @@ impl Workspace {
                     .px(px(6.0))
                     .rounded(px(3.0))
                     .when(open, |d| d.bg(alpha(fg, 0.12)))
+                    .hover(move |s| s.bg(alpha(fg, 0.12)))
+                    .tooltip(move |_w, cx| tip(cx, tip_text.clone()))
                     .cursor_pointer()
                     .child(item.text)
                     .on_click(cx.listener(move |ws, _e, _w, cx| {
@@ -3119,6 +3853,14 @@ impl Workspace {
         let parked: Vec<u32> = self.parked.iter().flat_map(|p| layout::leaves(&p.tree)).collect();
         let active: Vec<u32> = self.tabs.get(self.active).map(|t| layout::leaves(&t.layout)).unwrap_or_default();
         let sections = sidebar::sections(&self.sessions, &open, &parked, &|id, v| self.session_name(id, v), now_ms());
+        let ui = self.ui();
+        // Each row's program icon and shell badge, from the daemon's list.
+        let looks = |id: u32| {
+            let v = self.sessions.iter().find(|v| v["id"].as_u64() == Some(id as u64));
+            let running: Vec<String> = v.and_then(|v| v["running"].as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+            let shell = v.and_then(|v| v["shell"].as_str()).unwrap_or("").to_string();
+            (chrome::icon_for(&running), chrome::shell_badge(&shell))
+        };
         let mut n: usize = 0;
         div()
             .id("sidebar")
@@ -3141,19 +3883,36 @@ impl Workspace {
                         n += 1;
                         let (id, state) = (r.id, r.state);
                         let lit = active.contains(&id);
+                        let (icon, (badge, badge_bg, badge_why)) = looks(id);
+                        let why = r.why;
                         div()
                             .id(("side-row", n))
                             .role(Role::ListItem)
                             .aria_label(SharedString::from(format!("{} — {}", r.label, r.why)))
                             .flex()
                             .flex_row()
+                            .items_center()
                             .gap(px(6.0))
                             .px(px(10.0))
                             .py(px(3.0))
-                            .when(lit, |d| d.bg(alpha(fg, 0.1)))
+                            .when(lit, |d| d.bg(rgb(ui.hover)))
+                            .hover(move |s| s.bg(rgb(ui.hover)))
                             .cursor_pointer()
-                            .child(div().text_color(alpha(fg, 0.6)).child(r.dot))
-                            .child(div().flex_1().overflow_hidden().child(r.label))
+                            .child(div().id(("side-dot", n)).text_color(rgb(ui.muted)).tooltip(move |_w, cx| tip(cx, why)).child(r.dot))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px(px(3.0))
+                                    .rounded(px(3.0))
+                                    .bg(rgb(badge_bg))
+                                    .text_color(rgb(0xffffff))
+                                    .text_size(px(8.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child(badge),
+                            )
+                            .when(!icon.is_empty(), |d| d.child(div().flex_none().w(px(16.0)).child(icon)))
+                            .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_ellipsis().child(r.label))
+                            .tooltip(move |_w, cx| tip(cx, badge_why))
                             .on_click(cx.listener(move |ws, _e, _w, cx| ws.sidebar_pick(id, state, cx)))
                     }))
             }))
@@ -3163,26 +3922,46 @@ impl Workspace {
     /// The right-click menu, at the pointer.
     fn context_menu(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let fg = self.theme.fg;
+        let ui = self.ui();
         let Some(m) = self.menu.as_ref() else { return div().into_any_element() };
-        let count = m.items.len();
-        let rows = m.items.iter().enumerate().map(|(i, (label, action))| {
+        let count = m.items.iter().filter(|(_, a)| !matches!(a, MenuAction::Sep)).count();
+        let mut pos = 0;
+        let rows: Vec<gpui::AnyElement> = m.items.iter().enumerate().map(|(i, (label, action))| {
+            if matches!(action, MenuAction::Sep) {
+                // A rule between groups, as the app's menu separators.
+                return div().id(("menu-sep", i)).my(px(4.0)).mx(px(6.0)).h(px(1.0)).bg(rgb(ui.border2)).into_any_element();
+            }
+            pos += 1;
             let danger = matches!(action, MenuAction::ClosePane);
-            let label: SharedString = label.clone().into();
+            // "Split right (Ctrl+Shift+D)": the name on the left and the
+            // keys in their own column on the right, as the app's menus.
+            let (name, keys) = menu_keys(label);
             div()
                 .id(("menu-row", i))
                 .role(Role::MenuItem)
-                .aria_label(label.clone())
-                .aria_position_in_set(i + 1)
+                .aria_label(SharedString::from(label.clone()))
+                .aria_position_in_set(pos)
                 .aria_size_of_set(count)
+                .flex()
+                .items_center()
+                .gap(px(24.0))
                 .px(px(10.0))
                 .py(px(4.0))
                 .rounded_sm()
-                .when(i == m.sel, |d| d.bg(alpha(fg, 0.12)))
-                .when(danger, |d| d.text_color(rgb(0xe06c75)))
+                .when(i == m.sel, |d| d.bg(rgb(ui.hover)))
+                .hover(move |s| s.bg(rgb(ui.hover)))
+                .when(danger, |d| d.text_color(rgb(ui.danger)))
                 .cursor_pointer()
-                .child(label)
+                .child(div().flex_1().whitespace_nowrap().child(SharedString::from(name)))
+                .children(keys.map(|k| div().flex_none().text_color(rgb(ui.muted)).child(SharedString::from(k))))
                 .on_click(cx.listener(move |ws, _e, _w, cx| ws.menu_choose(i, cx)))
-        });
+                .into_any_element()
+        }).collect();
+        // Kept inside the window, as the app's clampMenu: the size is
+        // reckoned from the rows, since the menu is laid out after this.
+        let widest = m.items.iter().map(|(l, _)| l.chars().count()).max().unwrap_or(0);
+        let (w, h) = menu_size(widest, &m.items, m.note.is_some());
+        let at = clamp_menu(m.at, (w, h), self.viewport);
         div()
             .id("menu-veil")
             .absolute()
@@ -3200,15 +3979,16 @@ impl Workspace {
                     .role(Role::Menu)
                     .aria_label("Terminal menu")
                     .absolute()
-                    .left(m.at.x)
-                    .top(m.at.y)
+                    .left(at.x)
+                    .top(at.y)
                     .min_w(px(220.0))
                     .p(px(4.0))
                     .rounded_md()
-                    .bg(alpha(self.theme.bg, 1.0))
+                    .bg(rgb(ui.panel))
                     .border_1()
-                    .border_color(alpha(fg, 0.25))
-                    .text_color(alpha(fg, 0.95))
+                    .border_color(rgb(ui.border2))
+                    .shadow_lg()
+                    .text_color(rgb(ui.text))
                     .text_size(px(12.0))
                     .on_mouse_down(gpui::MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
                     .children(m.note.map(|n| {
@@ -3230,6 +4010,7 @@ impl Workspace {
     /// The restore menu: a row per session no window has open.
     fn restore_list(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let fg = self.theme.fg;
+        let ui = self.ui();
         let Some(m) = self.restore_menu.as_ref() else { return div().into_any_element() };
         let count = m.entries.len();
         let rows = m.entries.iter().enumerate().map(|(i, e)| {
@@ -3243,12 +4024,42 @@ impl Workspace {
                 .aria_selected(i == m.sel)
                 .aria_position_in_set(i + 1)
                 .aria_size_of_set(count)
+                .flex()
+                .items_center()
+                .gap(px(8.0))
                 .px(px(10.0))
                 .py(px(5.0))
                 .rounded_md()
-                .when(i == m.sel, |d| d.bg(alpha(fg, 0.12)))
+                .when(i == m.sel, |d| d.bg(rgb(ui.hover)))
+                .hover(move |s| s.bg(rgb(ui.hover)))
                 .cursor_pointer()
-                .child(label)
+                .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label))
+                .child(
+                    // The app's menu-kill: × on the row, twice to end it.
+                    div()
+                        .id(("restore-kill", i))
+                        .role(Role::Button)
+                        .aria_label(if armed { "Kill session — click again" } else { "Kill session (click twice)" })
+                        .flex_none()
+                        .px(px(5.0))
+                        .rounded(px(4.0))
+                        .text_color(rgb(if armed { 0xffffff } else { ui.muted }))
+                        .when(armed, |d| d.bg(rgb(ui.danger)))
+                        .hover(move |s| s.bg(rgb(ui.danger)).text_color(rgb(0xffffff)))
+                        .tooltip(|_w, cx| tip(cx, "Kill session (click twice)"))
+                        .child(if armed { "?" } else { "×" })
+                        .on_click(cx.listener(move |ws, _e, _w, cx| {
+                            cx.stop_propagation();
+                            if let Some(m) = ws.restore_menu.as_mut() {
+                                m.sel = i;
+                                if m.armed.is_some_and(|a| a != id) {
+                                    m.armed = None;
+                                }
+                            }
+                            trace(&format!("restore: × on {id}"));
+                            ws.restore_kill(cx);
+                        })),
+                )
                 .on_click(cx.listener(move |ws, _e, _w, cx| ws.restore_pick(id, cx)))
         });
         div()
@@ -3275,10 +4086,11 @@ impl Workspace {
                     .overflow_y_scroll()
                     .p(px(8.0))
                     .rounded_lg()
-                    .bg(alpha(self.theme.bg, 1.0))
+                    .bg(rgb(ui.panel))
                     .border_1()
-                    .border_color(alpha(fg, 0.25))
-                    .text_color(alpha(fg, 0.95))
+                    .border_color(rgb(ui.border2))
+                    .shadow_lg()
+                    .text_color(rgb(ui.text))
                     .text_size(px(12.0))
                     .on_click(cx.listener(|_ws, _e, _w, cx| cx.stop_propagation()))
                     .child(div().px(px(10.0)).pb(px(6.0)).text_color(alpha(fg, 0.55)).child("Restore · Enter opens · Delete twice ends · Esc"))
@@ -3410,10 +4222,24 @@ impl Workspace {
                 let here = path.clone();
                 let divider = div()
                     .id(SharedString::from(format!("divider-{tab}-{path:?}")))
+                    .role(Role::Splitter)
+                    .aria_label("Divider")
                     .flex_shrink_0()
                     .bg(line)
                     .when(row, |d| d.w(px(DIVIDER)).h_full().cursor_col_resize())
                     .when(!row, |d| d.h(px(DIVIDER)).w_full().cursor_row_resize())
+                    .tooltip(|_w, cx| tip(cx, "Drag to resize — double-click to even out"))
+                    .on_click({
+                        let at = path.clone();
+                        cx.listener(move |ws, e: &gpui::ClickEvent, _w, cx| {
+                            // A double-click evens the split out, as the app's.
+                            if e.click_count() >= 2 {
+                                ws.resize_split(tab, &at, 0.5, cx);
+                                trace(&format!("panes: evened out {at:?}"));
+                                ws.save_state();
+                            }
+                        })
+                    })
                     .on_drag(DraggedDivider { tab, path: path.clone() }, |_, _, _, cx| cx.new(|_| NoGhost));
                 div()
                     .size_full()
@@ -3465,87 +4291,9 @@ impl Render for Workspace {
                 _ => self.focus.clone().focus(window, cx),
             }
         }
+        self.viewport = window.viewport_size();
         let theme = self.theme.clone();
-        let (art, _, chrome) = see_through(&theme, self.cover.is_some());
-        // Over art the strip is the app's chrome wash: the theme background
-        // at 80%, so its small text stays legible over any picture. The
-        // active tab is see-through like the terminal it belongs to.
-        let (strip_bg, tab_bg, active_bg) = if art {
-            (alpha(theme.bg, chrome), alpha(theme.bg, 0.0), alpha(theme.bg, 0.0))
-        } else {
-            (rgb(0x1b1b1b).into(), rgb(0x1b1b1b).into(), alpha(theme.bg, 1.0))
-        };
-        let count = self.tabs.len();
-        // The pane one Ctrl+Shift+W has armed says so on its tab, in words a
-        // screen reader reads too: the second press is what closes it.
-        let armed = self.close_keys.armed(Instant::now());
-        let spot = if cx.has_active_drag() { self.drop_spot } else { None };
-        let marker = alpha(theme.fg, 0.8);
-        let labels: Vec<(SharedString, SharedString)> = self
-            .tabs
-            .iter()
-            .map(|t| {
-                let title = self.title_of(t);
-                let label = match &self.renaming {
-                    Some((id, text)) if *id == t.id => format!("{text}▏").into(),
-                    _ if armed == Some(t.focused) => format!("{title} · Ctrl+Shift+W again to close").into(),
-                    _ => title.clone(),
-                };
-                (title, label)
-            })
-            .collect();
-        let strip = div()
-            .id("tabs")
-            .role(Role::TabList)
-            .aria_label("Tabs")
-            .flex()
-            .flex_row()
-            .h(px(30.0))
-            .bg(strip_bg)
-            .text_size(px(12.0))
-            .on_drop(cx.listener(|ws, d: &DraggedTab, _w, cx| ws.move_tab(d.from, cx)))
-            .children(labels.into_iter().enumerate().map(|(i, (title, label))| {
-                let active = i == self.active;
-                div()
-                    .id(("tab", i))
-                    .role(Role::Tab)
-                    .aria_label(label.clone())
-                    .aria_selected(active)
-                    .aria_position_in_set(i + 1)
-                    .aria_size_of_set(count)
-                    .flex()
-                    .items_center()
-                    .px(px(12.0))
-                    .h_full()
-                    .max_w(px(220.0))
-                    .overflow_hidden()
-                    .bg(if active { active_bg } else { tab_bg })
-                    .text_color(if active { alpha(theme.fg, 1.0) } else { alpha(theme.fg, 0.55) })
-                    .border_r_1()
-                    .border_color(alpha(theme.fg, 0.12))
-                    .when(spot == Some(tabs::Spot { target: Some(i), before: true }), |d| d.border_l_2().border_color(marker))
-                    .when(spot == Some(tabs::Spot { target: Some(i), before: false }), |d| d.border_r_2().border_color(marker))
-                    .child(label)
-                    .on_click(cx.listener(move |ws, _e, _w, cx| ws.activate(i, cx)))
-                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |ws, e: &gpui::MouseDownEvent, _w, cx| ws.open_tab_menu(i, e.position, cx)))
-                    .on_drag(DraggedTab { from: i, title }, |d, _at, _w, cx| cx.new(|_| TabGhost(d.title.clone())))
-                    .on_drag_move(cx.listener(move |ws, e: &DragMoveEvent<DraggedTab>, _w, cx| {
-                        // Every tab hears every move, with its own bounds: the
-                        // one under the pointer sets the spot, and the one it
-                        // has just left clears it.
-                        let (b, at) = (e.bounds, e.event.position);
-                        let over = b.contains(&at).then(|| tabs::spot_over(i, f32::from(at.x), f32::from(b.left()), f32::from(b.right())));
-                        let next = match over {
-                            Some(s) => Some(s),
-                            None if ws.drop_spot.is_some_and(|s| s.target == Some(i)) => None,
-                            None => return,
-                        };
-                        if ws.drop_spot != next {
-                            ws.drop_spot = next;
-                            cx.notify();
-                        }
-                    }))
-            }));
+        let strip = self.title_strip(window, cx);
         let content = self.tabs.get(self.active).map(|t| (t.id, t.focused, t.layout.clone()));
         let side = (self.sidebar_on && !self.zen && self.settings.is_none() && self.history.is_none()).then(|| self.sidebar(cx));
         let page = if self.settings.is_some() {
@@ -3555,7 +4303,9 @@ impl Render for Workspace {
         } else {
             None
         };
-        let (status_bar, status_panel) = match (self.status_on && !self.zen).then(|| self.status_bar(cx)) {
+        // Zen keeps the status bar, as the app: it is the one piece of
+        // chrome worth keeping there.
+        let (status_bar, status_panel) = match self.status_on.then(|| self.status_bar(cx)) {
             Some((b, p)) => (Some(b), p),
             None => (None, None),
         };
@@ -3607,140 +4357,46 @@ impl Render for Workspace {
         } else {
             self.shortcuts_open.then(|| self.shortcut_list(cx))
         };
-        let pills: Vec<SharedString> = self.parked.iter().map(|p| p.title.clone()).collect();
-        let strip = strip.child(div().flex_1()).children(pills.into_iter().enumerate().map(|(i, title)| {
-            div()
-                .id(("pill", i))
-                .role(Role::Button)
-                .aria_label(SharedString::from(format!("Parked: {title}")))
-                .flex()
-                .items_center()
-                .my(px(5.0))
-                .mr(px(6.0))
-                .px(px(10.0))
-                .max_w(px(160.0))
-                .overflow_hidden()
-                .rounded_full()
-                .border_1()
-                .border_color(alpha(theme.fg, 0.3))
-                .text_color(alpha(theme.fg, 0.7))
-                .cursor_pointer()
-                .child(title)
-                .on_click(cx.listener(move |ws, _e, _w, cx| ws.unpark(i, cx)))
-        }));
-        // While remote control is on, the strip says so: the badge is the
-        // warning that a port onto these shells is open. A click opens its
-        // setting.
-        let strip = strip.children(remotectl::badge(&mux::read_config(), &self.remote_status).map(|(text, level, title)| {
-            let color = match level {
-                "watched" => rgb(0xe06c75),
-                "wide" => rgb(0xd19a66),
-                _ => rgb(theme.accent),
-            };
-            div()
-                .id("remote-badge")
-                .role(Role::Button)
-                .aria_label(SharedString::from(text.clone()))
-                .tooltip(move |_w, cx| cx.new(|_| TabGhost(title.clone().into())).into())
-                .flex()
-                .items_center()
-                .my(px(6.0))
-                .mr(px(6.0))
-                .px(px(8.0))
-                .rounded_full()
-                .border_1()
-                .border_color(color)
-                .text_color(color)
-                .text_size(px(11.0))
-                .cursor_pointer()
-                .child(text)
-                .on_click(cx.listener(|ws, _e, window, cx| {
-                    ws.open_settings(window, cx);
-                    if let Some(p) = ws.settings.as_mut() {
-                        p.jump = Some("Remote control");
-                    }
-                }))
-        }));
-        // The shortcuts button, History and the gear, as the app's
-        // title-bar buttons.
-        let strip = strip.child(
-            div()
-                .id("shortcuts-button")
-                .role(Role::Button)
-                .aria_label("Keyboard shortcuts")
-                .flex()
-                .items_center()
-                .px(px(8.0))
-                .text_color(alpha(theme.fg, 0.7))
-                .cursor_pointer()
-                .child("⌨")
-                .on_click(cx.listener(|ws, _e, _w, cx| {
-                    ws.shortcuts_bubble = false;
-                    if ws.shortcuts_open {
-                        ws.close_overlays(cx);
-                    } else {
-                        ws.shortcuts_open = true;
-                        trace("overlay: shortcuts");
-                        cx.notify();
-                    }
-                })),
-        );
-        let strip = strip.child(
-            div()
-                .id("history-button")
-                .role(Role::Button)
-                .aria_label("History")
-                .flex()
-                .items_center()
-                .px(px(8.0))
-                .text_color(alpha(theme.fg, 0.7))
-                .cursor_pointer()
-                .child("🕘")
-                .on_click(cx.listener(|ws, _e, window, cx| {
-                    if ws.history.is_some() {
-                        ws.close_history(cx);
-                    } else {
-                        ws.open_history(window, cx);
-                    }
-                })),
-        );
-        // The dot: absolutely placed, so it moves nothing on the strip.
-        let dot = updates::reminds(self.update.as_ref(), &mux::read_config());
-        let gear_label: SharedString = match (&self.update, dot) {
-            (Some(v), true) => format!("Settings — version {} is available", v.version).into(),
-            _ => "Settings".into(),
-        };
-        let strip = strip.child(
-            div()
-                .id("settings-gear")
-                .role(Role::Button)
-                .aria_label(gear_label)
-                .relative()
-                .flex()
-                .items_center()
-                .px(px(10.0))
-                .text_color(alpha(theme.fg, 0.7))
-                .cursor_pointer()
-                .child("⚙")
-                .when(dot, |d| d.child(div().absolute().top(px(6.0)).right(px(5.0)).size(px(8.0)).rounded_full().bg(rgb(theme.accent))))
-                .on_click(cx.listener(|ws, _e, window, cx| {
-                    if ws.settings.is_some() {
-                        ws.close_settings(cx);
-                    } else {
-                        ws.open_settings(window, cx);
-                        // With the dot, straight to what it is about.
-                        let target = settings::gear_target(updates::reminds(ws.update.as_ref(), &mux::read_config()));
-                        if let Some(p) = ws.settings.as_mut() {
-                            p.jump = target;
-                        }
-                    }
-                })),
-        );
         // Only while no terminal can have the keys: tracked always, a click
         // on the tab strip would take them from the terminal.
         let own_focus = self.prompt.is_some() || self.tabs.is_empty() || self.settings.is_some() || self.history.as_ref().is_some_and(|h| h.viewer.is_none());
         root.when(own_focus, |r| r.track_focus(&self.focus))
             .capture_key_down(cx.listener(Self::on_key))
+            // A click anywhere else ends a rename, keeping what was typed.
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|ws, _e, _w, cx| {
+                if ws.renaming.is_some() {
+                    ws.commit_rename(cx);
+                }
+            }))
+            // With GTPROTO_TRACE_MOVES, every press and every move with a
+            // button held, as the window got them: a drag that never starts
+            // shows here which half never came.
+            .when(std::env::var_os("GTPROTO_TRACE_MOVES").is_some(), |r| {
+                // Registered with the window, not an element, so a press is
+                // logged whatever is over the point.
+                r.child(gpui::canvas(|_, _, _| {}, |_, _, window, _| {
+                    window.on_mouse_event(|e: &gpui::MouseDownEvent, phase, _w, _cx| {
+                        if phase == gpui::DispatchPhase::Capture {
+                            trace(&format!("mouse: down {:?} at {:.0},{:.0}", e.button, f32::from(e.position.x), f32::from(e.position.y)));
+                        }
+                    });
+                    window.on_mouse_event(|e: &gpui::MouseUpEvent, phase, _w, _cx| {
+                        if phase == gpui::DispatchPhase::Capture {
+                            trace(&format!("mouse: up {:?} at {:.0},{:.0}", e.button, f32::from(e.position.x), f32::from(e.position.y)));
+                        }
+                    });
+                    window.on_mouse_event(|e: &gpui::ScrollEvent, phase, _w, _cx| {
+                        if phase == gpui::DispatchPhase::Capture {
+                            trace(&format!("mouse: wheel {:?} at {:.0},{:.0}", e.delta, f32::from(e.position.x), f32::from(e.position.y)));
+                        }
+                    });
+                }).absolute().size_0())
+                    .on_mouse_move(|e: &gpui::MouseMoveEvent, _w, cx| {
+                        if e.pressed_button.is_some() {
+                            trace(&format!("mouse: held move to {:.0},{:.0}, dragging {}", f32::from(e.position.x), f32::from(e.position.y), cx.has_active_drag()));
+                        }
+                    })
+            })
             .on_modifiers_changed(cx.listener(|ws, e: &ModifiersChangedEvent, _w, cx| {
                 // Alt alone, over a split tab: number the panes.
                 let m = e.modifiers;
@@ -3785,8 +4441,48 @@ impl Render for Workspace {
                         cx.notify();
                     }))
             }))
+            .children(self.zen.then(|| self.zen_pill(cx)))
             .children(overlay)
+            .on_mouse_move(cx.listener(|ws, e: &gpui::MouseMoveEvent, _w, cx| {
+                let Some((from, start, moved)) = ws.zen_pill_press else { return };
+                if !e.dragging() {
+                    return;
+                }
+                let (dx, dy) = (f32::from(e.position.x - from.x), f32::from(e.position.y - from.y));
+                if !moved && dx.abs() < 5.0 && dy.abs() < 5.0 {
+                    return;
+                }
+                let at = zen_pill_clamp(gpui::point(start.x + px(dx), start.y + px(dy)), ws.viewport);
+                ws.zen_pill_press = Some((from, start, true));
+                ws.zen_pill_at = Some(at);
+                cx.notify();
+            }))
+            // A release away from the pill (it lags a fast drag) ends the press too.
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|ws, _e: &gpui::MouseUpEvent, window, cx| ws.zen_pill_release(window, cx)))
     }
+}
+
+/// How long the zen pill rings to announce itself, as the app's sonar.
+const ZEN_RING: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Where the pill was last dragged to, if it was.
+fn read_zen_pill() -> Option<gpui::Point<gpui::Pixels>> {
+    let raw = std::fs::read_to_string(state_dir().join("proto-zen-pill.json")).ok()?;
+    let v: Vec<f32> = serde_json::from_str(&raw).ok()?;
+    (v.len() == 2).then(|| gpui::point(px(v[0]), px(v[1])))
+}
+
+/// Where the pill sits until dragged: 18 px in from the bottom right.
+fn zen_pill_home(view: gpui::Size<gpui::Pixels>) -> gpui::Point<gpui::Pixels> {
+    gpui::point(view.width - px(60.0), view.height - px(60.0))
+}
+
+/// The pill kept in the window, 4 px from the left and top and its own
+/// width (and a little) from the right and bottom, as the app's.
+fn zen_pill_clamp(at: gpui::Point<gpui::Pixels>, view: gpui::Size<gpui::Pixels>) -> gpui::Point<gpui::Pixels> {
+    let x = f32::from(at.x).min(f32::from(view.width) - 46.0).max(4.0);
+    let y = f32::from(at.y).min(f32::from(view.height) - 46.0).max(4.0);
+    gpui::point(px(x), px(y))
 }
 
 /// A window holding these sessions as its tabs: those that were in a split
@@ -3794,7 +4490,14 @@ impl Render for Workspace {
 fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut App) -> Result<()> {
     let number = NEXT_WINDOW.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let options = WindowOptions {
-        titlebar: Some(gpui::TitlebarOptions { title: Some(format!("GTerminal GPUI proto — {}", window_name(number)).into()), ..Default::default() }),
+        // The tab strip is the title bar, as the app's frameless window:
+        // Windows keeps the frame (resize, snap, the shadow), gpui hit-tests
+        // the strip's empty space as the caption and its own buttons as
+        // minimize, maximize and close.
+        titlebar: Some(gpui::TitlebarOptions { title: Some(format!("GTerminal GPUI proto — {}", window_name(number)).into()), appears_transparent: true, ..Default::default() }),
+        // The app's 1100 x 720 (tauri.conf.json), centred: gpui's own default
+        // is the whole of a small screen, under the taskbar.
+        window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(None, gpui::size(px(1100.0), px(720.0)), cx))),
         ..Default::default()
     };
     let trees = restore::group(&ids, &restore::load_layouts(&restore::order_path(&state_dir())));
@@ -3819,7 +4522,7 @@ fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut 
         });
         cx.new(|cx| {
             let theme = Rc::new(theme::from_config(&state_dir()));
-            trace(&format!("theme {} ({}), font {}, art {}, veil {:.2}, chrome {:.2}{}", theme.name, theme.label, theme.font_family, if theme.art.is_some() { "yes" } else { "no" }, theme.cell_veil, theme.chrome, match &theme.live { Some(l) => format!(", live: dim {:.2}, veil {:.2} under a cover", l.dim, l.cell_veil), None => String::new() }));
+            trace(&format!("theme {} ({}), bar #{:06x}, font {}, art {}, veil {:.2}, chrome {:.2}{}", theme.name, theme.label, chrome::colors(theme.bg, theme.fg, theme.tint_white, theme.accent, theme.danger).bar, theme.font_family, if theme.art.is_some() { "yes" } else { "no" }, theme.cell_veil, theme.chrome, match &theme.live { Some(l) => format!(", live: dim {:.2}, veil {:.2} under a cover", l.dim, l.cell_veil), None => String::new() }));
             let mut ws = Workspace {
                 tabs: Vec::new(),
                 panes: HashMap::new(),
@@ -3828,6 +4531,9 @@ fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut 
                 theme,
                 close_keys: Default::default(),
                 zen: false,
+                zen_since: None,
+                zen_pill_at: read_zen_pill(),
+                zen_pill_press: None,
                 closing: false,
                 drop_spot: None,
                 numbers: false,
@@ -3862,6 +4568,11 @@ fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut 
                 track: None,
                 track_fetched: false,
                 cover: None,
+                user_closed: Default::default(),
+                tab_armed: None,
+                rename_fresh: false,
+                wsl: false,
+                viewport: gpui::size(px(1100.0), px(720.0)),
             };
             trace(&format!("window number {number}"));
             ws.first_run(cx);
@@ -3884,6 +4595,12 @@ fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut 
                 if ok.is_err() {
                     break;
                 }
+            })
+            .detach();
+            // Is there a WSL distro to offer: wsl.exe, off the UI thread.
+            cx.spawn(async move |this, cx| {
+                let found = cx.background_executor().spawn(async { chrome::wsl_available() }).await;
+                let _ = this.update(cx, |ws, _| ws.wsl = found);
             })
             .detach();
             // Auto-titles, every two minutes (GTPROTO_AI_TICK_MS for checks).
@@ -4096,7 +4813,7 @@ fn main() -> Result<()> {
     let Startup { ids, ask } = startup_sessions()?;
     trace(&format!("sessions {ids:?}"));
 
-    gpui_platform::application().run(move |cx: &mut App| {
+    gpui_platform::application().with_assets(chrome::Assets).run(move |cx: &mut App| {
         // Closing a window detaches its sessions; the app ends with its last
         // window, not its first.
         cx.on_window_closed(|cx, _| {
@@ -4119,4 +4836,35 @@ fn main() -> Result<()> {
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+
+    #[test]
+    fn a_shortcut_gets_its_own_column() {
+        assert_eq!(menu_keys("Split right (Ctrl+Shift+D)"), ("Split right", Some("Ctrl+Shift+D")));
+        assert_eq!(menu_keys("Split down (Alt+Shift+-)"), ("Split down", Some("Alt+Shift+-")));
+        assert_eq!(menu_keys("New tab (2)"), ("New tab (2)", None), "a bracket that names no keys stays");
+        assert_eq!(menu_keys("Copy"), ("Copy", None));
+    }
+
+    #[test]
+    fn a_menu_is_kept_inside_the_window() {
+        let view = gpui::size(px(800.0), px(600.0));
+        let at = |x: f32, y: f32| gpui::point(px(x), px(y));
+        assert_eq!(clamp_menu(at(100.0, 100.0), (220.0, 200.0), view), at(100.0, 100.0), "room: where asked");
+        assert_eq!(clamp_menu(at(700.0, 500.0), (220.0, 200.0), view), at(572.0, 300.0), "flipped above the point, and in from the right");
+        assert_eq!(clamp_menu(at(100.0, 250.0), (220.0, 400.0), view), at(100.0, 192.0), "more room below: pushed up, not flipped");
+        assert_eq!(clamp_menu(at(10.0, 10.0), (900.0, 700.0), view), at(8.0, 8.0), "never past the margin at the top-left");
+        assert_eq!(clamp_menu(at(700.0, 500.0), (220.0, 200.0), gpui::size(px(0.0), px(0.0))), at(700.0, 500.0), "no size yet: as asked");
+    }
+
+    #[test]
+    fn a_menu_size_counts_rules_and_rows() {
+        let items = vec![("a".to_string(), MenuAction::Paste), (String::new(), MenuAction::Sep), ("b".to_string(), MenuAction::Paste)];
+        assert_eq!(menu_size(1, &items, false), (220.0, 2.0 * 24.0 + 9.0 + 10.0));
+        assert_eq!(menu_size(40, &items, true).0, 40.0 * 7.0 + 60.0);
+    }
 }

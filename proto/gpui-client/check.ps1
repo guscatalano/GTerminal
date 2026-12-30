@@ -34,6 +34,15 @@ public static IntPtr[] FindAll(int pid) {
 [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
 [StructLayout(LayoutKind.Sequential)] struct MONITORINFO { public int cb; public RECT mon, work; public uint flags; }
 [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+[DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+[DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out RECT r);
+public static string ClientSize(IntPtr h) { RECT r; GetClientRect(h, out r); return r.R + "x" + r.B; }
+public static bool InClient(IntPtr h, int x, int y) { RECT r; GetClientRect(h, out r); return x >= 0 && y >= 0 && x < r.R && y < r.B; }
+public static int ClientH(IntPtr h) { RECT r; GetClientRect(h, out r); return r.B; }
+public static int ClientW(IntPtr h) { RECT r; GetClientRect(h, out r); return r.R; }
+public static bool Alive(IntPtr h) { return IsWindow(h); }
+// How far below the window's top its client area starts: a Windows caption's height, or about nothing.
+public static int TopGap(IntPtr h) { RECT r; GetWindowRect(h, out r); POINT p = new POINT(); ClientToScreen(h, ref p); return p.Y - r.T; }
 [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h, uint f);
 [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr m, ref MONITORINFO i);
 // Full screen: the window is exactly its monitor, taskbar included.
@@ -61,6 +70,9 @@ public static System.Collections.Generic.List<string> ChordLog = new System.Coll
 // has focus. gpui reads modifiers from its thread's keyboard state, so that
 // state says they are held while the key's messages are posted, and is put
 // back after. Only the window's own thread is touched.
+// Key repeats for the next chord, as a held key sends them.
+static int Repeats = 0;
+public static void ChordHeld(IntPtr h, uint vk, uint[] mods, int repeats) { Repeats = repeats; try { Chord(h, vk, mods); } finally { Repeats = 0; } }
 public static void Chord(IntPtr h, uint vk, uint[] mods) {
   uint pid; uint target = GetWindowThreadProcessId(h, out pid); uint me = GetCurrentThreadId();
   bool attached = AttachThreadInput(me, target, true);
@@ -81,6 +93,7 @@ public static void Chord(IntPtr h, uint vk, uint[] mods) {
     bool extended = (vk >= 0x21 && vk <= 0x28) || vk == 0x2D || vk == 0x2E;
     uint ext = extended ? 0x01000000u : 0u;
     PostMessage(h, down, new IntPtr(vk), new IntPtr(unchecked((int)(1 | (scan << 16) | ctx | ext))));
+    for (int r = 0; r < Repeats; r++) PostMessage(h, down, new IntPtr(vk), new IntPtr(unchecked((int)(1 | (scan << 16) | ctx | ext | 0x40000000u))));
     PostMessage(h, up, new IntPtr(vk), new IntPtr(unchecked((int)(1 | (scan << 16) | ctx | ext | 0xC0000000u))));
     // The modifiers are only held while the keyboard state says so, and the
     // window reads that state when it gets to the key, not when it was
@@ -314,7 +327,7 @@ $(Text $s)" }
   # sees the tabs as a tab list. Read through UI Automation, as Narrator and
   # NVDA do: nothing is typed or clicked, and connecting is what switches the
   # app's accessibility tree on.
-  Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+  Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
   $A = [System.Windows.Automation.AutomationElement]
   $root = $A::FromHandle($script:hwnd)
   $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
@@ -581,6 +594,7 @@ $(Text $s)" }
   else {
     $from = & $client $rects[0] 0.5
     $to = & $client $rects[-1] 0.8
+    $dragMark = (Get-Content $trace).Count
     [void][Chk.W]::PostMessage($script:hwnd, 0x201, [IntPtr]1, (LParam $from[0] $from[1]))
     Start-Sleep -Milliseconds 60
     foreach ($k in 1..12) {
@@ -594,7 +608,8 @@ $(Text $s)" }
     $deadline = (Get-Date).AddSeconds(3)
     do { Start-Sleep -Milliseconds 100; $saved = @((Get-Content $orderFile -Raw | ConvertFrom-Json).order) } until (($saved -join ',') -eq ($moved -join ',') -or (Get-Date) -gt $deadline)
     $said = [string](Get-Content $trace | Where-Object { $_ -match 'tabs: moved' } | Select-Object -Last 1)
-    if (($saved -join ',') -ne ($moved -join ',')) { Fail "tab drag: order is [$($saved -join ',')], wanted [$($moved -join ',')]. trace: $said" }
+    $dragSaid = @(Get-Content $trace | Select-Object -Skip $dragMark | Where-Object { $_ -match 'tabs: |mouse' } | Select-Object -First 12) -join ' | '
+    if (($saved -join ',') -ne ($moved -join ',')) { Fail "tab drag: order is [$($saved -join ',')], wanted [$($moved -join ',')]. From $($from -join ',') to $($to -join ',') in $([Chk.W]::ClientSize($script:hwnd)), tabs $($rects -join '; '). After: $dragSaid" }
     elseif ($said -notmatch [regex]::Escape("now [$($moved -join ', ')]")) { Fail "tab drag: the window's tabs are not in the saved order: $said" }
     else { Pass "tab drag: the first tab, dropped on the last one's right half, went after it, and the order was saved" }
   }
@@ -676,7 +691,9 @@ $(Text $s)" }
   Set-Content (Join-Path $state "config.json") '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0,"notify_done":true,"notify_after_seconds":5,"notify_when_focused":true,"bell":"visual"}'
   Press 0x54 @(0x11, 0x10)    # Ctrl+Shift+T
   $s = Wait-Screen { param($s) (Text $s) -match '[A-Z]:\\[^>]*>\s*$' } 15000
-  Type-Line "ping -n 7 127.0.0.1 >nul"
+  # No ">nul": Windows PowerShell 5.1 refuses it (a FileStream on a
+  # device) before ping runs, so there the command ended at once.
+  Type-Line "ping -n 7 127.0.0.1"
   $sent = $null; $deadline = (Get-Date).AddSeconds(15)
   do { Start-Sleep -Milliseconds 200; $sent = [string](Get-Content $trace | Where-Object { $_ -match 'notify: sent' } | Select-Object -Last 1) } until ($sent -or (Get-Date) -gt $deadline)
   Type-Line "echo quick"
@@ -686,7 +703,7 @@ $(Text $s)" }
   $s = Wait-Screen { param($s) $s.belled -eq $true } 10000; $flashed = $s.belled -eq $true
   $s = Wait-Screen { param($s) $s.belled -eq $false } 2000; $stopped = $s.belled -eq $false
   Set-Content (Join-Path $state "config.json") '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0}'
-  if ($sent -notmatch [regex]::Escape('notify: sent Command finished / ping -n 7 127.0.0.1 >nul — 6s')) { Fail "notify: a 6 s command gave '$sent'" }
+  if ($sent -notmatch [regex]::Escape('notify: sent Command finished / ping -n 7 127.0.0.1 — 6s')) { Fail "notify: a 6 s command gave '$sent'" }
   elseif (-not $skip -or $skip -notmatch 'ran \d{1,4}ms') { Fail "notify: a quick command was not skipped: '$skip'" }
   elseif (-not $flashed) { Fail "bell: a BEL did not flash the terminal. $(Get-Content $trace | Where-Object { $_ -match 'bell' } | Select-Object -Last 1)" }
   elseif (-not $stopped) { Fail "bell: the flash did not stop" }
@@ -946,6 +963,8 @@ $(Text $s)" }
   Start-Sleep -Milliseconds 800
   $tabRect = {
     param($h, $i)
+    # A window that has closed has no tabs (and UI Automation throws on it).
+    if (-not [Chk.W]::Alive($h)) { return $null }
     $cond = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ControlTypeProperty), ([System.Windows.Automation.ControlType]::TabItem)
     $all = @($A::FromHandle($h).FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond))
     if ($all.Count -le $i) { return $null }
@@ -1129,12 +1148,54 @@ $(Text $s)" }
   Press 0x31 @(0x11)    # Ctrl+1
   $firstTab = [string](& $waitSince 'tabs: active 0 \(\d+\)')
   $firstId = if ($firstTab -match 'active 0 \((\d+)\)') { [int]$Matches[1] } else { -1 }
-  $byName = { param($h, $re) @($A::FromHandle($h).FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -match $re }) }
+  # Nothing, for a window that has closed: UI Automation throws on one.
+  $byName = { param($h, $re) if (-not [Chk.W]::Alive($h)) { return , @() }; @($A::FromHandle($h).FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -match $re }) }
   $clickEl = {
     param($el)
     $r = $el.Current.BoundingRectangle
     $o = New-Object Chk.W+POINT; [void][Chk.W]::ClientToScreen($script:hwnd, [ref]$o)
-    $at = LParam ([int]($r.X + $r.Width / 2 - $o.X)) ([int]($r.Y + $r.Height / 2 - $o.Y))
+    $cx = [int]($r.X + $r.Width / 2 - $o.X); $cy = [int]($r.Y + $r.Height / 2 - $o.Y)
+    # UI Automation lists what is scrolled out of view too, as on a small
+    # screen, and gives its place unclipped, so a page's element can be out
+    # of the window or under the title bar or the status bar. Its own hit
+    # test is no help there (gpui's tree is unclipped too), but it does
+    # tell the bars' own items, which sit at the edges, from a page's: so
+    # an element that starts out of the window, or under something else of
+    # this window, is wheeled into the window's middle third, clear of the
+    # bars and of a page's own fixed header, as a person would; anything
+    # else is clicked where it is.
+    $clear = { $ch = [Chk.W]::ClientH($script:hwnd); $cx -ge 0 -and $cx -lt [Chk.W]::ClientW($script:hwnd) -and $cy -ge $ch / 3 -and $cy -le $ch * 2 / 3 }
+    $edge = { $ch = [Chk.W]::ClientH($script:hwnd); $cy -ge 40 -and $cy -lt $ch - 40 }
+    $mine = {
+      if (-not [Chk.W]::InClient($script:hwnd, $cx, $cy)) { return $false }
+      try { $hit = [System.Windows.Automation.AutomationElement]::FromPoint((New-Object System.Windows.Point ($cx + $o.X), ($cy + $o.Y))) } catch { return $true }
+      # Another program on top (the taskbar, say) is not something a
+      # scroll fixes: left as it is.
+      if (-not $hit -or $hit.Current.ProcessId -ne $el.Current.ProcessId) { return $true }
+      $want = $el.GetRuntimeId() -join '.'
+      $walk = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+      for ($k = 0; $hit -and $k -lt 10; $k++) { if (($hit.GetRuntimeId() -join '.') -eq $want) { return $true }; $hit = $walk.GetParent($hit) }
+      $false
+    }
+    $scrolled = 0
+    $scroll = -not ((& $edge) -or (& $mine))
+    while ($scroll -and -not (& $clear) -and $scrolled -lt 20) {
+      $scrolled++
+      $mid = New-Object Chk.W+POINT; $mid.X = [int]([Chk.W]::ClientW($script:hwnd) / 2); $mid.Y = [int]([Chk.W]::ClientH($script:hwnd) / 2)
+      [void][Chk.W]::ClientToScreen($script:hwnd, [ref]$mid)
+      $delta = if ($cy -ge [Chk.W]::ClientH($script:hwnd) / 2) { -120 } else { 120 }
+      [void][Chk.W]::PostMessage($script:hwnd, 0x20A, [IntPtr]([int]($delta -shl 16)), (LParam $mid.X $mid.Y))
+      Start-Sleep -Milliseconds 120
+      $r = $el.Current.BoundingRectangle
+      $was = $cy
+      $cx = [int]($r.X + $r.Width / 2 - $o.X); $cy = [int]($r.Y + $r.Height / 2 - $o.Y)
+      # The page's end: it goes no further.
+      if ($cy -eq $was) { break }
+    }
+    if ($scrolled) { Write-Host "  clickEl: scrolled '$($el.Current.Name)' $scrolled notches, now at $cx,$cy, $(if (& $clear) { 'clear' } else { 'still not clear' })" }
+    if ($scrolled) { Start-Sleep -Milliseconds 150 }
+    if (-not [Chk.W]::InClient($script:hwnd, $cx, $cy)) { Write-Host "  clickEl: '$($el.Current.Name)' is at $cx,$cy, outside the window's $([Chk.W]::ClientSize($script:hwnd)) client area" -ForegroundColor Yellow }
+    $at = LParam $cx $cy
     [void][Chk.W]::PostMessage($script:hwnd, 0x201, [IntPtr]1, $at); Start-Sleep -Milliseconds 50
     [void][Chk.W]::PostMessage($script:hwnd, 0x202, [IntPtr]0, $at)
   }
@@ -1602,7 +1663,7 @@ $(Text $s)" }
   elseif (-not $start -or -not $start.code) { Fail "remote: the device could not ask to pair: $startErr" }
   elseif (-not $waiting.Count) { Fail "remote: the waiting device is not listed with its code $($start.code): $($timeline -join ' | '); $($treeAt.Count) elements, $((@($treeAt | Where-Object { $_.Current.Name } | Select-Object -Last 25 | ForEach-Object { '[' + $_.Current.Name + ']' })) -join ' '); trace $(& $lastTrace 'remote: ')" }
   elseif ($before.state -ne 'waiting' -or $before.token) { Fail "remote: before Allow the device got '$($before.state)' $(if ($before.token) { 'and a token' })" }
-  elseif (-not $allowed -or $after.state -ne 'approved' -or $after.token -ne $tok) { Fail "remote: Allow did not hand over the token ('$allowed', state '$($after.state)')" }
+  elseif (-not $allowed -or $after.state -ne 'approved' -or $after.token -ne $tok) { Fail "remote: Allow did not hand over the token ('$allowed', state '$($after.state)'). Allow at $(if ($allow.Count) { $allow[0].Current.BoundingRectangle }), last: $(@(Get-Content $trace | Where-Object { $_ -match 'mouse: down|remote|settings: (open|closed)' } | Select-Object -Last 8) -join ' | ')" }
   elseif (-not $off -or $stillUp -or -not $badgeGone) { Fail "remote: Off did not close the port and drop the badge ('$off', still up $stillUp ($offSaid), badge gone $badgeGone)" }
   else { Pass "remote: On starts the app's server with a new token on this machine only, the badge says so, a pairing device is listed with its code and gets the token only on Allow, and Off closes the port" }
 
@@ -1639,6 +1700,162 @@ $(Text $s)" }
   if (-not $listPill.Count -or -not $setTo -or $saved -ne 'list') { Fail "predictor: the setting did not take 'Smart dropdown' (pill $($listPill.Count), '$setTo', saved '$saved')" }
   elseif ($view -ne 'ListView') { Fail "predictor: a new PowerShell has view '$view', wanted ListView. Screen: $((@((Screen).lines) | Where-Object { $_ } | Select-Object -Last 3) -join ' | ')" }
   else { Pass "predictor: Smart dropdown is saved as the app saves it, and the next PowerShell the daemon starts shows its suggestions as a list" }
+
+  # 41. The title bar, as the app's. The tab strip is the window's title bar,
+  # with no Windows caption above it, and carries the app's buttons and
+  # window controls. "+" offers each shell, and a Command Prompt tab wears
+  # the >_ badge. A tab's × closes it on a second click; the last tab closed
+  # by hand leaves a new one. A tab click leaves Settings. A held
+  # Ctrl+Shift+T opens one tab, not one per repeat. A double-click renames
+  # in place, the typing replacing the name. Esc leaves full screen. A light
+  # theme gets light chrome.
+  & $fresh
+  Set-Content (Join-Path $state "config.json") '{"default_shell":"pwsh","restore_prompt":false,"grace_minutes":0,"theme":"solarized-light"}'
+  & $restart
+  $null = & $waitSince 'window open, tabs' 10000
+  Start-Sleep -Milliseconds 1200
+  $themeLine = [string](& $lastTrace '^\s*[\d.]+ms theme ')
+  $captionGap = [Chk.W]::TopGap($script:hwnd)
+  $controls = @(& $byName $script:hwnd '^(Minimize|Maximize / restore|Close window — sessions keep running|Toggle session sidebar \(Ctrl\+Shift\+B\)|Split the terminal.*|Restore a detached session.*|Full screen \(F11\).*|Drag to move the window)$' | ForEach-Object { $_.Current.Name } | Sort-Object -Unique)
+  # "+": its menu, and a Command Prompt tab from it.
+  $plus = & $waitEl '^New tab \(Ctrl\+Shift\+T\)'
+  $mark = (Get-Content $trace).Count
+  if ($plus.Count) { & $clickEl $plus[0] }
+  $plusMenu = [string](& $waitSince 'newtab menu: ')
+  $cmdRow = & $waitEl '^New Command Prompt tab$'
+  $mark = (Get-Content $trace).Count
+  if ($cmdRow.Count) { & $clickEl $cmdRow[0] }
+  $cmdTab = [string](& $waitSince 'new tab: cmd')
+  $badge = & $waitEl '^Command Prompt$' 6000
+  $tabsAfterPlus = (& $tabRect $script:hwnd 0).count
+  # The new tab's ×: armed by one click, closed by the second.
+  $xs = @(& $byName $script:hwnd '^Close tab — restorable')
+  $mark = (Get-Content $trace).Count
+  if ($xs.Count -ge 2) { & $clickEl $xs[1] }
+  $armedX = [string](& $waitSince 'tabs: × armed on')
+  $stillAfterOne = (& $tabRect $script:hwnd 0).count
+  $xs = @(& $byName $script:hwnd '^(Close tab — restorable|\?$)')
+  $xq = @(& $byName $script:hwnd '^Close tab — restorable')
+  if ($xq.Count -ge 2) { & $clickEl $xq[1] }
+  $closedX = [string](& $waitSince 'tabs: close \d+ by its ×')
+  Start-Sleep -Milliseconds 1500
+  $tabsAfterX = (& $tabRect $script:hwnd 0).count
+  # The last tab, closed by hand: a new one, and the window stays.
+  $mark = (Get-Content $trace).Count
+  Press 0x57 @(0x11, 0x10); Start-Sleep -Milliseconds 300; Press 0x57 @(0x11, 0x10)
+  $lastNew = [string](& $waitSince 'tabs: the last one closed, a new one opens' 6000)
+  Start-Sleep -Milliseconds 1500
+  $stillOpen = [Chk.W]::Alive($script:hwnd)
+  $tabsAfterLast = (& $tabRect $script:hwnd 0).count
+  # A tab click leaves Settings.
+  Press 0x54 @(0x11, 0x10); Start-Sleep -Milliseconds 1500
+  $gear = & $waitEl '^Settings$'
+  if ($gear.Count) { & $clickEl $gear[0] }
+  $null = & $waitSince 'settings: open'
+  $mark = (Get-Content $trace).Count
+  $t0 = & $tabRect $script:hwnd 0
+  if ($t0) { [void][Chk.W]::PostMessage($script:hwnd, 0x201, [IntPtr]1, (LParam $t0.x $t0.y)); Start-Sleep -Milliseconds 50; [void][Chk.W]::PostMessage($script:hwnd, 0x202, [IntPtr]0, (LParam $t0.x $t0.y)) }
+  $leftSettings = [string](& $waitSince 'settings: closed' 3000)
+  # Held Ctrl+Shift+T: one tab, however many repeats.
+  Start-Sleep -Milliseconds 800
+  $before = (& $tabRect $script:hwnd 0).count
+  [Chk.W]::ChordHeld($script:hwnd, 0x54, @(0x11, 0x10), 6)
+  Start-Sleep -Milliseconds 2500
+  $afterHeld = (& $tabRect $script:hwnd 0).count
+  # Double-click the first tab: rename, the typing replacing the name.
+  $t0 = & $tabRect $script:hwnd 0
+  $mark = (Get-Content $trace).Count
+  if ($t0) {
+    foreach ($k in 1..2) { [void][Chk.W]::PostMessage($script:hwnd, 0x201, [IntPtr]1, (LParam $t0.x $t0.y)); Start-Sleep -Milliseconds 30; [void][Chk.W]::PostMessage($script:hwnd, 0x202, [IntPtr]0, (LParam $t0.x $t0.y)); Start-Sleep -Milliseconds 60 }
+  }
+  $renameStart = [string](& $waitSince 'rename: start' 3000)
+  [Chk.W]::Text($script:hwnd, 'gt41')
+  [Chk.W]::Chord($script:hwnd, 0x0D, @())
+  $renamed = [string](& $waitSince 'rename: tab \d+ "gt41"' 3000)
+  # A tab's – parks it; the restore menu's × on its row arms on the first
+  # click and ends the session on the second.
+  $mark = (Get-Content $trace).Count
+  $hideBtn = @(& $byName $script:hwnd '^Hide tab — park it aside')
+  if ($hideBtn.Count) { & $clickEl $hideBtn[0] }
+  $hid = [string](& $waitSince 'tabs: hide \d+ by its –')
+  Start-Sleep -Milliseconds 400
+  $mark = (Get-Content $trace).Count
+  Press 0x5A @(0x11, 0x10)    # Ctrl+Shift+Z
+  $null = & $waitSince 'restore menu: '
+  $kx = @(& $waitEl '^Kill session \(click twice\)$')
+  if ($kx.Count) { & $clickEl $kx[$kx.Count - 1] }
+  $xOn = [string](& $waitSince 'restore: × on')
+  $killedAtOnce = [string](& $waitSince 'restore: killed' 600)
+  $kx2 = @(& $waitEl '^Kill session — click again$')
+  if ($kx2.Count) { & $clickEl $kx2[0] }
+  $xKilled = [string](& $waitSince 'restore: killed \d+')
+  Press 0x1B; Start-Sleep -Milliseconds 300
+  # The Split button splits the tab; a double-click on the divider evens
+  # the split out.
+  $mark = (Get-Content $trace).Count
+  $splitBtn = @(& $byName $script:hwnd '^Split the terminal')
+  if ($splitBtn.Count) { & $clickEl $splitBtn[0] }
+  $splitDone = [string](& $waitSince 'panes: split \d+ Row')
+  $div = @(& $waitEl '^Divider$')
+  if ($div.Count) {
+    $r = $div[0].Current.BoundingRectangle
+    $o = New-Object Chk.W+POINT; [void][Chk.W]::ClientToScreen($script:hwnd, [ref]$o)
+    $at = LParam ([int]($r.X + $r.Width / 2 - $o.X)) ([int]($r.Y + $r.Height / 2 - $o.Y))
+    foreach ($k in 1..2) { [void][Chk.W]::PostMessage($script:hwnd, 0x201, [IntPtr]1, $at); Start-Sleep -Milliseconds 30; [void][Chk.W]::PostMessage($script:hwnd, 0x202, [IntPtr]0, $at); Start-Sleep -Milliseconds 60 }
+  }
+  $evened = [string](& $waitSince 'panes: evened out')
+  # F11, then Esc. In zen the status bar stays and the exit pill is up;
+  # a second F11 and a click on the pill leaves it too.
+  $mark = (Get-Content $trace).Count
+  Press 0x7A; $zenOn = [string](& $waitSince 'zen: on' 3000)
+  Start-Sleep -Milliseconds 400
+  $zenStatus = @(& $byName $script:hwnd '^Status bar$').Count
+  $zenPill = @(& $waitEl '^Exit full screen$')
+  Press 0x1B; $zenOff = [string](& $waitSince 'zen: off' 3000)
+  $mark = (Get-Content $trace).Count
+  Press 0x7A; $null = & $waitSince 'zen: on' 3000
+  $pill = @(& $waitEl '^Exit full screen$')
+  # Drag it up and left: it moves there and is remembered.
+  $pillMoved = ''; $pillFrom = $null; $pillTo = $null
+  if ($pill.Count) {
+    $pillFrom = $pill[0].Current.BoundingRectangle
+    $o = New-Object Chk.W+POINT; [void][Chk.W]::ClientToScreen($script:hwnd, [ref]$o)
+    $px0 = [int]($pillFrom.X + $pillFrom.Width / 2 - $o.X); $py0 = [int]($pillFrom.Y + $pillFrom.Height / 2 - $o.Y)
+    [void][Chk.W]::PostMessage($script:hwnd, 0x201, [IntPtr]1, (LParam $px0 $py0)); Start-Sleep -Milliseconds 50
+    foreach ($k in 1..10) { [void][Chk.W]::PostMessage($script:hwnd, 0x200, [IntPtr]1, (LParam ($px0 - 20 * $k) ($py0 - 10 * $k))); Start-Sleep -Milliseconds 30 }
+    [void][Chk.W]::PostMessage($script:hwnd, 0x202, [IntPtr]0, (LParam ($px0 - 200) ($py0 - 100)))
+    $pillMoved = [string](& $waitSince 'zen: pill moved to' 3000)
+    Start-Sleep -Milliseconds 300
+    $pill = @(& $waitEl '^Exit full screen$')
+    if ($pill.Count) { $pillTo = $pill[0].Current.BoundingRectangle }
+  }
+  $pillSaved = Test-Path (Join-Path $state "proto-zen-pill.json")
+  if ($pill.Count) { & $clickEl $pill[0] }
+  $pillOff = [string](& $waitSince 'zen: off' 3000)
+  Start-Sleep -Milliseconds 600
+  Set-Content (Join-Path $state "config.json") $std
+  $bar = if ($themeLine -match 'bar #([0-9a-f]{6})') { [Convert]::ToInt32($Matches[1], 16) } else { -1 }
+  $barLight = $bar -ge 0 -and ((($bar -shr 16) -band 0xff) + (($bar -shr 8) -band 0xff) + ($bar -band 0xff)) -gt 600
+  if ($captionGap -gt 4) { Fail "title bar: the client area starts $captionGap px under the window's top: a Windows caption is still there" }
+  elseif ($controls.Count -lt 8) { Fail "title bar: missing the app's buttons and controls, have: $($controls -join ' | ')" }
+  elseif ($plusMenu -notmatch 'New tab — default shell' -or $plusMenu -notmatch 'New Command Prompt tab' -or $plusMenu -notmatch 'New Windows PowerShell tab') { Fail "title bar: the + menu is '$plusMenu'" }
+  elseif (-not $cmdTab -or -not $badge.Count) { Fail "title bar: + did not open a Command Prompt tab with its badge ('$cmdTab', badge $($badge.Count))" }
+  elseif (-not $armedX -or $stillAfterOne -ne $tabsAfterPlus) { Fail "tabs: one click on × should arm it and close nothing ('$armedX', $tabsAfterPlus then $stillAfterOne)" }
+  elseif (-not $closedX -or $tabsAfterX -ne $tabsAfterPlus - 1) { Fail "tabs: the second click on × did not close the tab ('$closedX', $tabsAfterPlus then $tabsAfterX)" }
+  elseif (-not $lastNew -or -not $stillOpen -or $tabsAfterLast -ne 1) { Fail "tabs: closing the last tab should leave a new one in the window ('$lastNew', open $stillOpen, tabs $tabsAfterLast)" }
+  elseif (-not $leftSettings) { Fail "tabs: a tab click left Settings open" }
+  elseif ($afterHeld -ne $before + 1) { Fail "keys: a held Ctrl+Shift+T went from $before tabs to $afterHeld" }
+  elseif (-not $renameStart -or -not $renamed) { Fail "tabs: a double-click should rename, the typing replacing the name ('$renameStart', '$renamed')" }
+  elseif (-not $hid) { Fail "tabs: the – on a tab did not park it ($($hideBtn.Count) buttons)" }
+  elseif (-not $xOn -or $killedAtOnce) { Fail "restore menu: one click on a row's × should arm it and end nothing ('$xOn', '$killedAtOnce', $($kx.Count) ×)" }
+  elseif (-not $xKilled) { Fail "restore menu: the second click on × did not end the session ($($kx2.Count) armed ×)" }
+  elseif (-not $splitDone -or -not $evened) { Fail "panes: the Split button should split and a double-click on the divider even it out ('$splitDone', $($div.Count) dividers, '$evened')" }
+  elseif (-not $zenOn -or -not $zenOff) { Fail "zen: Esc did not leave full screen ('$zenOn', '$zenOff')" }
+  elseif (-not $zenStatus -or -not $zenPill.Count) { Fail "zen: the status bar ($zenStatus) and the exit pill ($($zenPill.Count)) should both be up in full screen" }
+  elseif (-not $pillMoved -or -not $pillTo -or [Math]::Abs(($pillFrom.X - $pillTo.X) - 200) -gt 8 -or -not $pillSaved) { Fail "zen: dragging the pill should move it 200 px left and keep that ('$pillMoved', from $pillFrom to $pillTo, saved $pillSaved)" }
+  elseif (-not $pillOff) { Fail "zen: a click on the exit pill did not leave full screen ($($pill.Count) pill)" }
+  elseif (-not $barLight) { Fail "title bar: Solarized Light's chrome is not light: '$themeLine'" }
+  else { Pass "title bar: the strip is the title bar with the app's buttons and controls; + offers each shell and a cmd tab wears >_; × closes on a second click; the last tab leaves a new one; a tab click leaves Settings; a held Ctrl+Shift+T is one tab; a double-click renames; – parks a tab and the restore menu's × ends it on a second click; Split splits and a double-click on the divider evens it; full screen keeps the status bar and its pill, which a drag moves, and Esc or the pill leaves it; a light theme's chrome is light" }
 
   # 27. The summon hotkey and the tray. A window with a hotkey set (one
   # nobody uses) registers it and puts up a tray icon that names it.
