@@ -3158,18 +3158,20 @@ $(Text $s)" }
   $reset55 = [string](& $waitSince 'tabs: \d+ back to the setting' 3000)
   Start-Sleep -Milliseconds 400
   $back55 = & $tabW
-  # Ctrl+wheel up over the strip, twice: the setting goes 220 -> 244.
+  # Ctrl+wheel up over the strip, twice - once over the first tab, once
+  # over the empty end of the row (a tab hides the row's own handler, as
+  # the app's does not): the setting goes 220 -> 244.
   $tabsEl = @(& $byName $script:hwnd '^Tabs$')
   if ($tabsEl.Count) {
     $r = $tabsEl[0].Current.BoundingRectangle
-    foreach ($k in 1, 2) { [Chk.W]::ModWheel($script:hwnd, 120, [int]($r.X + $r.Width - 40), [int]($r.Y + $r.Height / 2), @(0x11)); Start-Sleep -Milliseconds 200 }
+    foreach ($wx in [int]($r.X + 60), [int]($r.X + $r.Width - 40)) { [Chk.W]::ModWheel($script:hwnd, 120, $wx, [int]($r.Y + $r.Height / 2), @(0x11)); Start-Sleep -Milliseconds 200 }
   }
   $wheel55 = [string](& $waitSince 'tabs: width 244' 3000)
   $cfg55 = (Get-Content (Join-Path $state "config.json") -Raw | ConvertFrom-Json).tab_width
   if (-not $edge.Count -or -not $saved55 -or $after55.Count -lt 1 -or [math]::Abs($after55[0] - $before55[0] - 80) -gt 8) { Fail "tab width: dragging a tab's edge 80 px should widen it by that ('$saved55', $($before55 -join ',') -> $($after55 -join ','))" }
   elseif (-not $stored55 -or $again55[0] -ne $after55[0]) { Fail "tab width: a tab's width should be kept for the next window (stored $([bool]$stored55), $($after55[0]) then $($again55[0]))" }
   elseif (-not $reset55 -or [math]::Abs($back55[0] - $before55[0]) -gt 4) { Fail "tab width: a double-click on the edge should give the tab back to the setting ('$reset55', $($before55[0]) -> $($back55[0]))" }
-  elseif (-not $wheel55 -or $cfg55 -ne 244) { Fail "tab width: Ctrl+wheel over the strip should change the setting ('$wheel55', stored $cfg55)" }
+  elseif (-not $wheel55 -or $cfg55 -ne 244) { Fail "tab width: Ctrl+wheel over a tab and over the row should each change the setting ('$wheel55', stored $cfg55, wanted 244)" }
   else { Pass "tab width: an edge drag sizes one tab and is kept, a double-click resets it, Ctrl+wheel changes the setting" }
 
   }

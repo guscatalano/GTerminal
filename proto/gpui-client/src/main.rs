@@ -2493,6 +2493,29 @@ impl Workspace {
 
     /// A tab let go on the strip: folded into the tab under its middle, or
     /// moved.
+    /// Ctrl+wheel over the tab strip, a tab or the row between them: every
+    /// tab 12 px wider (up) or narrower (down), within 110 to 400 - the
+    /// "Tab width" setting itself, as the app's.
+    fn wheel_tab_width(&mut self, e: &gpui::ScrollEvent, cx: &mut Context<Self>) {
+        if !e.modifiers.control {
+            return;
+        }
+        let dy = f32::from(e.delta.pixel_delta(px(16.0)).y);
+        if dy == 0.0 {
+            return;
+        }
+        let next = (self.tab_w + if dy > 0.0 { 12.0 } else { -12.0 }).clamp(110.0, 400.0);
+        if next != self.tab_w {
+            self.tab_w = next;
+            let mut config = mux::read_config();
+            config["tab_width"] = serde_json::json!(next as u32);
+            let _ = mux::write_config(&config);
+            trace(&format!("tabs: width {next:.0}"));
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
     fn tab_dropped(&mut self, from: usize, cx: &mut Context<Self>) {
         if let Some(into) = self.merge_into.take() {
             self.drop_spot = None;
@@ -4226,26 +4249,9 @@ impl Workspace {
         let tab_w_of = move |id: u32| widths.get(&id).copied();
         let tab_row = div().id("tabs").role(Role::TabList).aria_label("Tabs").flex().flex_row().items_end().gap(px(4.0)).flex_1().min_w_0().overflow_hidden().h_full()
             // Ctrl+wheel over the strip: every tab wider or narrower, the
-            // "Tab width" setting itself, as the app's.
-            .on_scroll(cx.listener(|ws, e: &gpui::ScrollEvent, _w, cx| {
-                if !e.modifiers.control {
-                    return;
-                }
-                let dy = f32::from(e.delta.pixel_delta(px(16.0)).y);
-                if dy == 0.0 {
-                    return;
-                }
-                let next = (ws.tab_w + if dy > 0.0 { 12.0 } else { -12.0 }).clamp(110.0, 400.0);
-                if next != ws.tab_w {
-                    ws.tab_w = next;
-                    let mut config = mux::read_config();
-                    config["tab_width"] = serde_json::json!(next as u32);
-                    let _ = mux::write_config(&config);
-                    trace(&format!("tabs: width {next:.0}"));
-                    cx.notify();
-                }
-                cx.stop_propagation();
-            }))
+            // "Tab width" setting itself, as the app's. Each tab takes it
+            // too: a tab occludes the row behind it.
+            .on_scroll(cx.listener(|ws, e: &gpui::ScrollEvent, _w, cx| ws.wheel_tab_width(e, cx)))
             .on_drop(cx.listener(|ws, d: &DraggedTab, _w, cx| ws.tab_dropped(d.from, cx))).relative().child(measure).children(tabs.into_iter().enumerate().flat_map(|(i, t)| {
             let chip = chips.remove(&i);
             if overflowed.contains(&i) || folded.contains(&i) {
@@ -4385,8 +4391,10 @@ impl Workspace {
                 .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |ws, e: &gpui::MouseDownEvent, _w, cx| ws.open_tab_menu(i, e.position, cx)))
                 // The tab occludes the row behind it (so the title bar's drag
                 // area does not take its clicks), which hides the row's drop
-                // from a release over a tab: the tab takes the drop itself.
+                // from a release over a tab, and its Ctrl+wheel: the tab
+                // takes both itself.
                 .on_drop(cx.listener(|ws, d: &DraggedTab, _w, cx| ws.tab_dropped(d.from, cx)))
+                .on_scroll(cx.listener(|ws, e: &gpui::ScrollEvent, _w, cx| ws.wheel_tab_width(e, cx)))
                 .on_drag_move(cx.listener(|ws, e: &DragMoveEvent<DraggedPane>, _w, cx| {
                     let over = e.bounds.contains(&e.event.position);
                     if over && ws.pane_to_strip.is_none() {
