@@ -49,20 +49,64 @@ pub struct Row {
 const ON_OFF: &[(&str, &str)] = &[("on", "On"), ("off", "Off")];
 const OFF_ON: &[(&str, &str)] = &[("off", "Off"), ("on", "On")];
 
-/// The app's groups (SETTINGS_GROUPS): each a tab across the top.
-pub const GROUPS: &[(&str, &[&str])] = &[
-    ("Appearance", &["Appearance", "Tab titles", "AI titles", "Status bar", "Weather"]),
-    ("Terminal", &["Keyboard and input", "Sessions"]),
-    ("Window", &["Window"]),
-    ("Remote control", &["Remote control"]),
-    ("System", &["Updates", "Keyboard shortcuts", "Diagnostics", "About"]),
+/// The app's pages (SETTINGS_GROUPS): each an entry in the sidebar, with
+/// the line under its title and the sections it gathers. A test holds this
+/// to the app's own list.
+pub const GROUPS: &[(&str, &str, &[&str])] = &[
+    ("Appearance", "Theme, type and background.", &["Theme", "Text", "Background"]),
+    ("Tabs & titles", "What tabs look like and what they are called.", &["Tabs", "Tab titles", "AI titles"]),
+    ("Terminal", "How output is drawn and what you can click in it.", &["Terminal"]),
+    ("Input & clipboard", "Keys, the mouse and pasting.", &["Keys", "Mouse", "Paste"]),
+    ("Agents", "A mark on the tab saying what a coding agent is doing.", &["Agents"]),
+    ("Notifications", "When GTerminal tells you something has finished.", &["Notifications"]),
+    ("Sessions", "New terminals, templates and history.", &["Sessions"]),
+    ("Window", "Closing, restoring and the summon hotkey.", &["Window"]),
+    ("Status bar", "The strip along the bottom of the window.", &["Status bar", "Weather"]),
+    ("Remote control", "Use this window from another device.", &["Remote control"]),
+    ("Keyboard shortcuts", "Every shortcut in one list.", &["Keyboard shortcuts"]),
+    ("Updates & about", "Version, updates and diagnostics.", &["Updates", "Diagnostics", "About"]),
 ];
 
+/// A row's description split as the app's splitDesc (src/settingstext.ts)
+/// splits it: the first sentence on show, the rest behind More. A sentence
+/// ends at . ! or ? before a space and a capital, a bracket or a quote, and
+/// one under 24 characters takes the next with it.
+pub fn split_desc(desc: &str) -> (&str, &str) {
+    for (i, c) in desc.char_indices() {
+        if !matches!(c, '.' | '!' | '?') {
+            continue;
+        }
+        let after = &desc[i + 1..];
+        let trimmed = after.trim_start();
+        if trimmed.len() == after.len() {
+            continue; // no space after it
+        }
+        let next = trimmed.chars().next();
+        if !next.is_some_and(|n| n.is_ascii_uppercase() || matches!(n, '(' | '`' | '"' | '\u{2018}' | '\u{201C}')) {
+            continue;
+        }
+        let lead = &desc[..i + 1];
+        if lead.chars().count() < 24 {
+            continue;
+        }
+        return (lead, trimmed);
+    }
+    (desc, "")
+}
+
+/// A choice of just on and off, which the page draws as a switch, as the
+/// app's isOnOff.
+pub fn is_on_off(row: &Row) -> bool {
+    match row.kind {
+        Kind::Choice(opts, _) => opts.len() == 2 && opts.iter().any(|(v, _)| *v == "on") && opts.iter().any(|(v, _)| *v == "off"),
+        _ => false,
+    }
+}
+
 pub const ROWS: &[Row] = &[
-    Row { section: "Appearance", title: "Theme", key: "theme", kind: Kind::Theme },
+    Row { section: "Theme", title: "Theme", key: "theme", kind: Kind::Theme },
     Row {
-        section: "Appearance",
-        title: "Font",
+        section: "Text", title: "Font",
         key: "font_family",
         kind: Kind::Choice(
             &[
@@ -76,44 +120,39 @@ pub const ROWS: &[Row] = &[
             Store::Str { unset: "" },
         ),
     },
-    Row { section: "Appearance", title: "Font size", key: "font_size", kind: Kind::Number { min: 9, max: 24, default: 14 } },
+    Row { section: "Text", title: "Font size", key: "font_size", kind: Kind::Number { min: 9, max: 24, default: 14 } },
     Row {
-        section: "Appearance",
-        title: "Line height",
+        section: "Text", title: "Line height",
         key: "line_height",
         kind: Kind::Choice(&[("", "Theme default"), ("1", "1.0"), ("1.1", "1.1"), ("1.2", "1.2"), ("1.3", "1.3"), ("1.4", "1.4")], Store::Num),
     },
     Row {
-        section: "Appearance",
-        title: "Cursor style",
+        section: "Text", title: "Cursor style",
         key: "cursor_style",
         kind: Kind::Choice(&[("", "Theme default"), ("bar", "Bar"), ("block", "Block"), ("underline", "Underline")], Store::Str { unset: "" }),
     },
-    Row { section: "Appearance", title: "Tab width (px)", key: "tab_width", kind: Kind::Number { min: 110, max: 400, default: 220 } },
-    Row { section: "Appearance", title: "Cursor blink", key: "cursor_blink", kind: Kind::Choice(&[("on", "On"), ("off", "Off")], Store::Bool { on: "on", default: true }) },
+    Row { section: "Tabs", title: "Tab width (px)", key: "tab_width", kind: Kind::Number { min: 110, max: 400, default: 220 } },
+    Row { section: "Text", title: "Cursor blink", key: "cursor_blink", kind: Kind::Choice(&[("on", "On"), ("off", "Off")], Store::Bool { on: "on", default: true }) },
     Row {
-        section: "Appearance",
-        title: "Background",
+        section: "Background", title: "Background",
         key: "bg_style",
         kind: Kind::Choice(
             &[("theme", "Theme default"), ("none", "Plain color"), ("aurora", "Aurora"), ("nebula", "Nebula"), ("grid", "Synth grid"), ("custom", "Custom image")],
             Store::Str { unset: "theme" },
         ),
     },
-    Row { section: "Appearance", title: "Background image", key: "bg_image", kind: Kind::Text { placeholder: "C:\\path\\to\\image.jpg or https://…" } },
-    Row { section: "Appearance", title: "Background dim (%)", key: "bg_dim", kind: Kind::Number { min: 0, max: 95, default: 50 } },
-    Row { section: "Appearance", title: "Background transparency (%)", key: "bg_transparency", kind: Kind::Number { min: 0, max: 100, default: 100 } },
-    Row { section: "Appearance", title: "Decoration gutter", key: "overview_ruler", kind: Kind::Choice(&[("on", "Show"), ("off", "Hide")], Store::Bool { on: "on", default: true }) },
-    Row { section: "Appearance", title: "Hide button on tabs", key: "tab_hide_button", kind: Kind::Choice(&[("on", "Show"), ("off", "Hide")], Store::Bool { on: "on", default: true }) },
+    Row { section: "Background", title: "Background image", key: "bg_image", kind: Kind::Text { placeholder: "C:\\path\\to\\image.jpg or https://…" } },
+    Row { section: "Background", title: "Background dim (%)", key: "bg_dim", kind: Kind::Number { min: 0, max: 95, default: 50 } },
+    Row { section: "Background", title: "Background transparency (%)", key: "bg_transparency", kind: Kind::Number { min: 0, max: 100, default: 100 } },
+    Row { section: "Terminal", title: "Decoration gutter", key: "overview_ruler", kind: Kind::Choice(&[("on", "Show"), ("off", "Hide")], Store::Bool { on: "on", default: true }) },
+    Row { section: "Tabs", title: "Hide button on tabs", key: "tab_hide_button", kind: Kind::Choice(&[("on", "Show"), ("off", "Hide")], Store::Bool { on: "on", default: true }) },
     Row {
-        section: "Window",
-        title: "Window engine",
+        section: "Window", title: "Window engine",
         key: "window_engine",
         kind: Kind::Choice(&[("classic", "Classic"), ("gpui", "New (GPU)")], Store::Str { unset: "classic" }),
     },
     Row {
-        section: "Window",
-        title: "When you close",
+        section: "Window", title: "When you close",
         key: "close_action",
         kind: Kind::Choice(
             &[("hide", "Hide to tray"), ("keep", "Keep them running"), ("remember", "Close but remember"), ("close", "Close them")],
@@ -125,37 +164,34 @@ pub const ROWS: &[Row] = &[
     Row { section: "Window", title: "Ask when more than", key: "restore_prompt_at", kind: Kind::Number { min: 1, max: 50, default: 3 } },
     Row { section: "Window", title: "Summon animation", key: "summon_animation", kind: Kind::Choice(&[("fade", "Fade"), ("none", "Instant")], Store::Str { unset: "fade" }) },
     Row { section: "Window", title: "Summon hotkey", key: "summon_hotkey", kind: Kind::Hotkey },
-    Row { section: "Keyboard and input", title: "Ctrl+F finds", key: "ctrl_f_find", kind: Kind::Choice(ON_OFF, Store::Bool { on: "on", default: true }) },
-    Row { section: "Keyboard and input", title: "Agent status", key: "agent_status", kind: Kind::Choice(OFF_ON, Store::Bool { on: "on", default: false }) },
-    Row { section: "Keyboard and input", title: "Say when a long command finishes", key: "notify_done", kind: Kind::Choice(OFF_ON, Store::Bool { on: "on", default: false }) },
-    Row { section: "Keyboard and input", title: "…after this long", key: "notify_after_seconds", kind: Kind::Number { min: 5, max: 3600, default: 30 } },
+    Row { section: "Keys", title: "Ctrl+F finds", key: "ctrl_f_find", kind: Kind::Choice(ON_OFF, Store::Bool { on: "on", default: true }) },
+    Row { section: "Agents", title: "Agent status", key: "agent_status", kind: Kind::Choice(OFF_ON, Store::Bool { on: "on", default: false }) },
+    Row { section: "Notifications", title: "Say when a long command finishes", key: "notify_done", kind: Kind::Choice(OFF_ON, Store::Bool { on: "on", default: false }) },
+    Row { section: "Notifications", title: "…after this long", key: "notify_after_seconds", kind: Kind::Number { min: 5, max: 3600, default: 30 } },
     Row {
-        section: "Keyboard and input",
-        title: "…even when you are looking at it",
+        section: "Notifications", title: "…even when you are looking at it",
         key: "notify_when_focused",
         kind: Kind::Choice(&[("off", "Only when away"), ("on", "Always")], Store::Bool { on: "on", default: false }),
     },
-    Row { section: "Keyboard and input", title: "Clickable file paths", key: "file_links", kind: Kind::Choice(ON_OFF, Store::Bool { on: "on", default: true }) },
-    Row { section: "Keyboard and input", title: "…opened with", key: "editor_command", kind: Kind::Text { placeholder: "code -g {file}:{line}:{col}" } },
+    Row { section: "Terminal", title: "Clickable file paths", key: "file_links", kind: Kind::Choice(ON_OFF, Store::Bool { on: "on", default: true }) },
+    Row { section: "Terminal", title: "…opened with", key: "editor_command", kind: Kind::Text { placeholder: "code -g {file}:{line}:{col}" } },
     // Stored for the app's sake, as the app's own description says: Windows
     // drops pictures on the way to the window, so neither draws one.
-    Row { section: "Keyboard and input", title: "Pictures in the terminal", key: "images", kind: Kind::Choice(ON_OFF, Store::Bool { on: "on", default: false }) },
-    Row { section: "Keyboard and input", title: "…and how much to keep", key: "images_storage_mb", kind: Kind::Number { min: 1, max: 256, default: 32 } },
-    Row { section: "Keyboard and input", title: "Copy on select", key: "copy_on_select", kind: Kind::Choice(OFF_ON, Store::Bool { on: "on", default: false }) },
+    Row { section: "Terminal", title: "Pictures in the terminal", key: "images", kind: Kind::Choice(ON_OFF, Store::Bool { on: "on", default: false }) },
+    Row { section: "Terminal", title: "…and how much to keep", key: "images_storage_mb", kind: Kind::Number { min: 1, max: 256, default: 32 } },
+    Row { section: "Mouse", title: "Copy on select", key: "copy_on_select", kind: Kind::Choice(OFF_ON, Store::Bool { on: "on", default: false }) },
     Row {
-        section: "Keyboard and input",
-        title: "Right-click",
+        section: "Mouse", title: "Right-click",
         key: "right_click",
         kind: Kind::Choice(&[("menu", "Menu"), ("paste", "Copy / paste")], Store::Str { unset: "\u{0}" }),
     },
-    Row { section: "Keyboard and input", title: "Ctrl+V pastes", key: "ctrl_v_paste", kind: Kind::Choice(ON_OFF, Store::Bool { on: "on", default: true }) },
-    Row { section: "Keyboard and input", title: "Warn before big pastes", key: "paste_warn", kind: Kind::Choice(ON_OFF, Store::Bool { on: "on", default: true }) },
-    Row { section: "Keyboard and input", title: "Warn at (lines)", key: "paste_warn_lines", kind: Kind::Number { min: 2, max: 200, default: 3 } },
-    Row { section: "Keyboard and input", title: "Warn at (characters)", key: "paste_warn_chars", kind: Kind::Number { min: 100, max: 100000, default: 2000 } },
-    Row { section: "Keyboard and input", title: "Clickable links", key: "clickable_links", kind: Kind::Choice(ON_OFF, Store::Bool { on: "on", default: true }) },
+    Row { section: "Keys", title: "Ctrl+V pastes", key: "ctrl_v_paste", kind: Kind::Choice(ON_OFF, Store::Bool { on: "on", default: true }) },
+    Row { section: "Paste", title: "Warn before big pastes", key: "paste_warn", kind: Kind::Choice(ON_OFF, Store::Bool { on: "on", default: true }) },
+    Row { section: "Paste", title: "Warn at (lines)", key: "paste_warn_lines", kind: Kind::Number { min: 2, max: 200, default: 3 } },
+    Row { section: "Paste", title: "Warn at (characters)", key: "paste_warn_chars", kind: Kind::Number { min: 100, max: 100000, default: 2000 } },
+    Row { section: "Terminal", title: "Clickable links", key: "clickable_links", kind: Kind::Choice(ON_OFF, Store::Bool { on: "on", default: true }) },
     Row {
-        section: "Keyboard and input",
-        title: "Terminal bell",
+        section: "Terminal", title: "Terminal bell",
         key: "bell",
         kind: Kind::Choice(&[("audible", "Beep"), ("visual", "Flash"), ("none", "Silent")], Store::Str { unset: "\u{0}" }),
     },
@@ -165,8 +201,7 @@ pub const ROWS: &[Row] = &[
     Row { section: "Status bar", title: "Status bar", key: "status_bar", kind: Kind::Choice(ON_OFF, Store::Bool { on: "on", default: true }) },
     Row { section: "Status bar", title: "Refresh (ms)", key: "status_interval_ms", kind: Kind::Number { min: 250, max: 60000, default: 2000 } },
     Row {
-        section: "Tab titles",
-        title: "Title style",
+        section: "Tab titles", title: "Title style",
         key: "title_mode",
         kind: Kind::Choice(
             &[
@@ -186,8 +221,7 @@ pub const ROWS: &[Row] = &[
     Row { section: "AI titles", title: "Model", key: "ai_model", kind: Kind::Text { placeholder: "claude-opus-5" } },
     Row { section: "AI titles", title: "Auto-titles", key: "ai_auto_titles", kind: Kind::Choice(&[("off", "Off"), ("on", "On")], Store::Bool { on: "on", default: false }) },
     Row {
-        section: "Sessions",
-        title: "Default shell",
+        section: "Sessions", title: "Default shell",
         key: "default_shell",
         kind: Kind::Choice(
             &[
@@ -203,8 +237,7 @@ pub const ROWS: &[Row] = &[
     // The predictor itself is the daemon's (gterminal-core): it reads this
     // when it starts a PowerShell, so a new tab takes the change.
     Row {
-        section: "Sessions",
-        title: "Autocomplete suggestions",
+        section: "Sessions", title: "Autocomplete suggestions",
         key: "prediction",
         kind: Kind::Choice(
             &[
@@ -222,8 +255,7 @@ pub const ROWS: &[Row] = &[
     Row { section: "Sessions", title: "Keep history (days)", key: "history_days", kind: Kind::Number { min: 0, max: 365, default: 14 } },
     Row { section: "Sessions", title: "Undo window (minutes)", key: "grace_minutes", kind: Kind::Number { min: 0, max: 120, default: 5 } },
     Row {
-        section: "Diagnostics",
-        title: "Log what this window does",
+        section: "Diagnostics", title: "Log what this window does",
         key: "ui_log",
         kind: Kind::Choice(&[("errors", "Errors only"), ("full", "Everything"), ("off", "Nothing")], Store::Str { unset: "errors" }),
     },
@@ -362,7 +394,7 @@ pub fn description(title: &str) -> &'static str {
 }
 
 pub fn group_of(section: &str) -> &'static str {
-    GROUPS.iter().find(|(_, s)| s.contains(&section)).map(|(g, _)| *g).unwrap_or("Other")
+    GROUPS.iter().find(|(_, _, s)| s.contains(&section)).map(|(g, _, _)| *g).unwrap_or("Other")
 }
 
 /// Rows the app shows only when another setting makes them mean
@@ -485,14 +517,14 @@ mod tests {
     #[test]
     fn rows_are_drawn_in_the_apps_order() {
         let app = app_titles();
-        let mut rows: Vec<&Row> = ROWS.iter().filter(|r| r.section == "Keyboard and input").collect();
+        let mut rows: Vec<&Row> = ROWS.iter().filter(|r| r.section == "Terminal").collect();
         in_app_order(&mut rows);
         let titles: Vec<&str> = rows.iter().map(|r| r.title).collect();
         let expect: Vec<&str> = app.iter().map(String::as_str).filter(|t| titles.contains(t)).collect();
         assert_eq!(titles, expect);
         let opened = titles.iter().position(|t| *t == "…opened with").unwrap();
         assert_eq!(titles[opened + 1], "Pictures in the terminal");
-        assert_eq!(titles[opened + 3], "Copy on select");
+        assert_eq!(titles[opened + 3], "Clickable links");
     }
 
     #[test]
@@ -519,7 +551,7 @@ mod tests {
         }
         for r in ROWS {
             assert!(app.iter().any(|t| t == r.title), "\"{}\" is not a row of the app's page any more", r.title);
-            assert!(GROUPS.iter().any(|(_, s)| s.contains(&r.section)), "{} has no group", r.section);
+            assert!(GROUPS.iter().any(|(_, _, s)| s.contains(&r.section)), "{} has no group", r.section);
         }
         for (p, _) in PENDING {
             assert!(app.iter().any(|t| t == p), "pending \"{p}\" is not a row of the app's page any more");
@@ -532,7 +564,8 @@ mod tests {
         assert!(description("When you close").starts_with("What the × does with your terminals."));
         assert!(description("Window engine").starts_with("Which window GTerminal opens."), "inside an if, still read");
         assert!(description("Terminal bell").ends_with("instead of making a sound."), "joined across + lines");
-        assert_eq!(group_of("Keyboard and input"), "Terminal");
+        assert_eq!(group_of("Agents"), "Agents");
+        assert_eq!(group_of("Paste"), "Input & clipboard");
     }
 
     #[test]
@@ -568,7 +601,7 @@ mod tests {
         let none: Vec<String> = Vec::new();
         assert!(matches(row("Font size"), "", &none));
         assert!(matches(row("Font size"), "FONT", &none));
-        assert!(matches(row("Ctrl+F finds"), "terminal", &none), "by its group");
+        assert!(matches(row("Ctrl+F finds"), "clipboard", &none), "by its page");
         assert!(matches(row("Right-click"), "copy / paste", &labels(row("Right-click"), &[])), "by its control's labels");
         assert!(!matches(row("Font size"), "weather", &none));
     }
@@ -577,5 +610,51 @@ mod tests {
     fn the_gear_goes_to_updates_when_one_is_waiting() {
         assert_eq!(gear_target(true), Some("Updates"));
         assert_eq!(gear_target(false), None);
+    }
+
+    #[test]
+    fn the_pages_are_the_apps() {
+        // SETTINGS_GROUPS in main.ts, read as the app's tests read it.
+        let block = &SOURCE[SOURCE.find("const SETTINGS_GROUPS").unwrap()..];
+        let block = &block[..block.find("\n];").unwrap()];
+        let re = regex::Regex::new(r#"\{ name: "([^"]+)", sub: "([^"]*)", sections: \[([^\]]*)\] \}"#).unwrap();
+        let app: Vec<(String, String, Vec<String>)> = re
+            .captures_iter(block)
+            .map(|c| (c[1].to_string(), c[2].to_string(), regex::Regex::new(r#""([^"]+)""#).unwrap().captures_iter(&c[3]).map(|s| s[1].to_string()).collect()))
+            .collect();
+        let here: Vec<(String, String, Vec<String>)> = GROUPS.iter().map(|(n, s, x)| (n.to_string(), s.to_string(), x.iter().map(|t| t.to_string()).collect())).collect();
+        assert_eq!(here, app);
+    }
+
+    #[test]
+    fn each_row_is_in_the_apps_section() {
+        // The section each settingRow sits under in main.ts, in source order;
+        // the Hide button's row is built in a function of its own.
+        let re = regex::Regex::new(r#"settingsSection\("([^"]+)"\)|settingRow\(\s*"([^"]+)""#).unwrap();
+        let mut at: HashMap<String, String> = HashMap::new();
+        let mut sec = String::new();
+        for c in re.captures_iter(SOURCE) {
+            if let Some(s) = c.get(1) {
+                sec = s.as_str().to_string();
+            } else if let Some(t) = c.get(2) {
+                at.entry(t.as_str().to_string()).or_insert(sec.clone());
+            }
+        }
+        at.insert("Hide button on tabs".into(), "Tabs".into());
+        for r in ROWS {
+            assert_eq!(at.get(r.title).map(String::as_str), Some(r.section), "{}", r.title);
+        }
+    }
+
+    #[test]
+    fn descriptions_split_as_the_apps() {
+        assert_eq!(split_desc("Open the find bar with Ctrl+F. Full-screen programs still get it."), ("Open the find bar with Ctrl+F.", "Full-screen programs still get it."));
+        assert_eq!(split_desc("Off by default. Turn it on to see marks beside commands."), ("Off by default. Turn it on to see marks beside commands.", ""));
+        assert_eq!(split_desc("Click a path like src/main.ts:4821 to open it. Only real paths.").0, "Click a path like src/main.ts:4821 to open it.");
+        assert_eq!(split_desc("One sentence only."), ("One sentence only.", ""));
+        assert!(is_on_off(row("Ctrl+V pastes")) && is_on_off(row("Decoration gutter")));
+        assert!(!is_on_off(row("When you close")) && !is_on_off(row("Font size")));
+        let three = Row { section: "Keys", title: "x", key: "x", kind: Kind::Choice(&[("on", "On"), ("off", "Off"), ("auto", "Auto")], Store::Str { unset: "auto" }) };
+        assert!(!is_on_off(&three), "on, off and a third stays a choice");
     }
 }

@@ -201,12 +201,15 @@ for (const m of html.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)) {
     }
     return null;
   };
-  const section = margin(".settings-section-title");
-  const group = margin(".settings-group-title");
+  // The settings page has no sticky header over its list any more (the
+  // search moved to the sidebar), so a jumped-to heading needs only a
+  // little room above it, and the page title the same.
+  const section = margin("#settings-page .settings-section-title");
+  const pane = margin(".settings-pane-title");
   check(
-    "a jumped-to section heading clears the sticky header",
-    section !== null && group !== null && section >= group,
-    `.settings-section-title scroll-margin-top is ${section}px, .settings-group-title's is ${group}px`
+    "a jumped-to heading lands with room above it",
+    section !== null && pane !== null && section > 0 && pane > 0,
+    `section ${section}px, page title ${pane}px`
   );
 }
 if (failed) {

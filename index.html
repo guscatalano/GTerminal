@@ -79,16 +79,20 @@
           </div>
         </div>
         <div id="settings-page">
-          <div class="settings-inner">
+          <nav class="settings-side" aria-label="Settings pages">
             <div class="settings-h1">
               <span>Settings</span>
               <button id="settings-close" title="Close (Esc)">×</button>
             </div>
             <div class="settings-searchbar">
-              <input id="settings-search" type="text" placeholder="Search settings…" />
+              <input id="settings-search" type="text" placeholder="Search settings" aria-label="Search settings" />
             </div>
             <div id="settings-tabs" class="settings-tabs"></div>
-            <div id="settings-list"></div>
+          </nav>
+          <div class="settings-main">
+            <div class="settings-inner">
+              <div id="settings-list"></div>
+            </div>
           </div>
         </div>
         <div id="history-page">
