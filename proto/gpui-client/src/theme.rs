@@ -15,7 +15,7 @@ use crate::backdrops;
 use crate::themes::{self, Def};
 use crate::vendor::colors::ColorPalette;
 use alacritty_terminal::vte::ansi::CursorShape;
-use gpui::{Image, ImageFormat, SharedString};
+use gpui::{Hsla, Image, ImageFormat, SharedString};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -47,6 +47,8 @@ pub struct Theme {
     /// darkens a light one toward black.
     pub tint_white: bool,
     pub palette: ColorPalette,
+    /// The selection, as the app's xterm.selectionBackground.
+    pub selection: Hsla,
     pub art: Option<Art>,
     /// The theme background's opacity over the art in the terminal: 1 is
     /// solid, 0 lets the art through whole.
@@ -80,6 +82,12 @@ pub struct Live {
     pub dim: f32,
     pub cell_veil: f32,
     pub chrome: f32,
+}
+
+/// 0xRRGGBBAA as a colour.
+pub fn rgba_hsla(c: u32) -> Hsla {
+    let f = |s: u32| ((c >> s) & 0xff) as f32 / 255.0;
+    gpui::Rgba { r: f(24), g: f(16), b: f(8), a: f(0) }.into()
 }
 
 fn rgb3(c: u32) -> (u8, u8, u8) {
@@ -204,6 +212,7 @@ pub fn build(def: &Def, config: &Value) -> Theme {
         danger: def.ansi[1],
         tint_white: def.tint != "black",
         palette: palette(def.bg, def.fg, def.ansi),
+        selection: rgba_hsla(def.selection),
         art,
         cell_veil,
         chrome,

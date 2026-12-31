@@ -422,6 +422,7 @@ fn term_style(theme: &Theme) -> term::Style {
         font_size: px(config["font_size"].as_f64().filter(|s| *s > 0.0).unwrap_or(14.0) as f32),
         line_height: config["line_height"].as_f64().filter(|h| *h > 0.0).map(|h| h as f32).unwrap_or(theme.line_height),
         palette: theme.palette.clone(),
+        selection: theme.selection,
         cursor: match config["cursor_style"].as_str() {
             Some("bar") => CursorShape::Beam,
             Some("block") => CursorShape::Block,
