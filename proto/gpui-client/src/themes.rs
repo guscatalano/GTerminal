@@ -31,6 +31,14 @@ pub struct Def {
     pub ansi: [u32; 16],
     /// How see-through the terminal is over the art, 0-100; None is 100.
     pub transparency: Option<u32>,
+    /// The selection, 0xRRGGBBAA: mkTheme's `${ansi[4]}55` unless the theme
+    /// sets xterm.selectionBackground of its own after it.
+    pub selection: u32,
+}
+
+/// mkTheme's selection: the theme's blue at 0x55.
+pub fn default_selection(blue: u32) -> u32 {
+    blue << 8 | 0x55
 }
 
 /// The art a theme paints behind the window, from its CSS background.
@@ -233,6 +241,7 @@ fn def_from(key: &str, args: &[Lit]) -> Option<Def> {
     let (Some(Lit::Str(font)), Some(Lit::Num(lh)), Some(Lit::Str(cursor))) = (look.first(), look.get(1), look.get(2)) else { return None };
     let Some(Lit::Arr(ansi)) = args.get(6) else { return None };
     let ansi: Vec<u32> = ansi.iter().filter_map(|a| if let Lit::Str(v) = a { hex(v) } else { None }).collect();
+    let ansi: [u32; 16] = ansi.try_into().ok()?;
     Some(Def {
         key: key.to_string(),
         label: s(0)?,
@@ -243,8 +252,9 @@ fn def_from(key: &str, args: &[Lit]) -> Option<Def> {
         bg_art: s(3)?,
         bg: hex(&s(4)?)?,
         fg: hex(&s(5)?)?,
-        ansi: ansi.try_into().ok()?,
+        ansi,
         transparency: None,
+        selection: default_selection(ansi[4]),
     })
 }
 
@@ -257,6 +267,17 @@ fn parse(src: &str) -> Vec<Def> {
         if let Some(d) = r.args().and_then(|a| def_from(key, &a)) {
             out.retain(|o| o.key != d.key);
             out.push(d);
+        }
+    }
+    // Selections a theme sets after mkTheme: `THEMES.x.xterm.selectionBackground
+    // = "#rrggbbaa";`, the alpha 0xff when it has none.
+    let sel = Regex::new(r##"THEMES(?:\.([\w-]+)|\["([^"]+)"\])\.xterm\.selectionBackground\s*=\s*"#([0-9a-fA-F]{6})([0-9a-fA-F]{2})?";"##).unwrap();
+    for c in sel.captures_iter(src) {
+        let key = c.get(1).or(c.get(2)).unwrap().as_str();
+        let rgb = u32::from_str_radix(&c[3], 16).unwrap();
+        let a = c.get(4).map_or(0xff, |a| u32::from_str_radix(a.as_str(), 16).unwrap());
+        if let Some(d) = out.iter_mut().find(|d| d.key == key) {
+            d.selection = rgb << 8 | a;
         }
     }
     // The per-theme transparency table: `for (const [k, v] of
@@ -303,8 +324,13 @@ pub fn custom(config: &Value) -> Vec<Def> {
             if let Some(fg) = ct["fg"].as_str().and_then(hex) {
                 d.fg = fg;
             }
+            // registerCustomThemes makes it with mkTheme from the base's
+            // colours, so the base's own selection override is not carried;
+            // an accent then sets both the blue and the selection.
+            d.selection = default_selection(d.ansi[4]);
             if let Some(a) = ct["accent"].as_str().and_then(hex) {
                 d.ansi[4] = a;
+                d.selection = default_selection(a);
             }
             if let Some(f) = ct["font"].as_str().filter(|f| !f.is_empty()) {
                 d.font = f.to_string();
@@ -449,5 +475,23 @@ mod tests {
         assert_eq!(t.art(), None, "a changed background drops the art");
         assert_eq!(t.font_family(), "Fira Code");
         assert_eq!(t.line_height, get("dracula").line_height);
+    }
+
+    #[test]
+    fn selections_are_the_apps() {
+        // mkTheme's default, and the ones themes set after it.
+        assert_eq!(get("bladerunner").selection, 0x45b8d855);
+        assert_eq!(get("matrix").selection, 0x00ff6633);
+        assert_eq!(get("nous").selection, 0x0471a935);
+        // Every override in the app's source lands on its theme.
+        let overrides = SOURCE.matches(".xterm.selectionBackground = \"").count();
+        let set = builtin().iter().filter(|d| d.selection != default_selection(d.ansi[4])).count();
+        assert!(overrides >= 15 && set == overrides, "{set} themes of {overrides} overrides");
+        // A custom theme starts from the base's blue, not its override,
+        // and an accent takes over both.
+        let cfg = serde_json::json!({"custom_themes": [{"base": "matrix"}, {"base": "matrix", "accent": "#ff8800"}]});
+        let c = custom(&cfg);
+        assert_eq!(c[0].selection, default_selection(get("matrix").ansi[4]));
+        assert_eq!(c[1].selection, 0xff880055);
     }
 }

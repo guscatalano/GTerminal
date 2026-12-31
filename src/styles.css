@@ -734,6 +734,40 @@ body,
    are different things and must not read as the same one. The shell
    badge goes while split: one shell can't stand for several panes, and
    showing one of them was the thing that read as arbitrary. */
+/* What a coding agent in the tab is doing (agents.ts). A glyph as well as a
+   colour, so the state does not rest on colour alone. Blocked takes the
+   danger colour: it is the one that needs you. */
+.tab-agent {
+  flex: none;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  margin-right: 4px;
+}
+.tab-agent.agent-working {
+  color: var(--muted);
+  animation: agent-pulse 1.6s ease-in-out infinite;
+}
+.tab-agent.agent-blocked {
+  color: var(--danger);
+}
+.tab-agent.agent-done {
+  color: var(--accent);
+}
+.tab-agent.agent-unknown {
+  color: var(--muted2);
+}
+@keyframes agent-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tab-agent.agent-working {
+    animation: none;
+  }
+}
+
 .tab-dot {
   flex: none;
   width: 8px;
@@ -1208,13 +1242,13 @@ input.set-control {
   display: none;
   flex: 1;
   min-height: 0;
-  overflow-y: auto;
+  overflow: hidden;
   /* translucent wash: the theme background art on #main shows through */
   background: color-mix(in srgb, var(--bg) var(--wash-pct, 55%), transparent);
 }
 
 #app.settings-on #settings-page {
-  display: block;
+  display: flex;
 }
 
 #app.settings-on #panes {
@@ -3346,3 +3380,215 @@ input.set-control {
   align-self: flex-start;
 }
 
+
+/* Settings: Claude's hooks, and the exact change installing makes. */
+.claude-hooks { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; max-width: 420px; }
+.claude-hooks-preview { margin: 0; padding: 8px; max-width: 100%; overflow-x: auto; font-size: 11px; line-height: 1.4; white-space: pre; background: var(--bg2, rgba(127,127,127,0.12)); border-radius: 4px; }
+
+/* ── settings: a sidebar of pages and one page at a time ─────────────────
+   The page was one long scroll of thirteen sections with a paragraph under
+   every row; asked for "less text, less scrolling, less dated". Now the
+   sidebar lists the pages, one shows at a time in a centred column, its
+   sections sit in cards, and each row shows its first sentence with the
+   rest behind More. A search shows every page's matches at once. Scoped to
+   #settings-page: History reuses .settings-inner and .settings-h1. */
+#settings-page .settings-side {
+  width: 232px;
+  flex: none;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 18px 12px;
+  overflow-y: auto;
+  border-right: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg) var(--chrome-wash, 100%), transparent);
+}
+#settings-page .settings-side .settings-h1 {
+  font-size: 17px;
+  padding: 0 4px 0 10px;
+  margin-bottom: 10px;
+}
+#settings-page .settings-searchbar {
+  position: static;
+  padding: 0 0 12px;
+  background: none;
+  backdrop-filter: none;
+}
+#settings-page #settings-search {
+  height: 32px;
+  border-radius: 6px;
+}
+#settings-page .settings-tabs {
+  position: static;
+  display: flex;
+  flex-direction: column;
+  flex-wrap: nowrap;
+  gap: 2px;
+  padding: 0;
+  background: none;
+  backdrop-filter: none;
+}
+#settings-page .settings-tab {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: left;
+}
+#settings-page .settings-tab:hover {
+  background: var(--panel);
+  color: var(--text);
+}
+#settings-page .settings-tab.active {
+  background: var(--panel);
+  color: var(--text);
+  border: none;
+}
+#settings-page .settings-tab::before {
+  content: "";
+  width: 3px;
+  height: 14px;
+  border-radius: 2px;
+  background: transparent;
+  flex: none;
+}
+#settings-page .settings-tab.active::before {
+  background: var(--accent, #d98c3f);
+}
+#settings-page .settings-tab-count {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted2);
+}
+#settings-page .settings-tab.dim {
+  opacity: 0.38;
+}
+#settings-page .settings-main {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+}
+#settings-page .settings-inner {
+  max-width: 780px;
+  margin: 0 auto;
+  padding: 26px 36px 56px;
+}
+.settings-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.settings-pane + .settings-pane {
+  margin-top: 30px;
+}
+.settings-pane-title {
+  font: 600 22px var(--ui-font, "Segoe UI", sans-serif);
+  color: var(--text);
+  scroll-margin-top: 16px;
+}
+.settings-pane-sub {
+  margin: -4px 0 6px;
+  font: 13px var(--ui-font, "Segoe UI", sans-serif);
+  color: var(--muted);
+}
+#settings-page .settings-section-title {
+  margin: 14px 0 0;
+  padding: 0 4px;
+  border: none;
+  font: 600 12px var(--ui-font, "Segoe UI", sans-serif);
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--muted);
+  scroll-margin-top: 16px;
+}
+.settings-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0 18px;
+  background: color-mix(in srgb, var(--panel) 45%, transparent);
+}
+#settings-page .settings-card > .setting {
+  padding: 12px 0;
+  min-height: 34px;
+  border-bottom: none;
+}
+#settings-page .settings-card > * + * {
+  border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+}
+#settings-page .setting-title {
+  font-size: 14px;
+}
+#settings-page .setting-desc {
+  max-width: 460px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.setting-more {
+  border: none;
+  background: none;
+  padding: 0 0 0 4px;
+  color: var(--accent, #d98c3f);
+  font: inherit;
+  cursor: pointer;
+}
+.setting-more:hover {
+  text-decoration: underline;
+}
+/* An On/Off choice drawn as a switch. The select stays in the row, hidden,
+   and is what the switch sets: everything that reads or listens to it is
+   unchanged. */
+.set-switch {
+  position: relative;
+  width: 40px;
+  height: 22px;
+  flex: none;
+  border: none;
+  border-radius: 11px;
+  padding: 0;
+  background: var(--border2);
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.set-switch::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 8px;
+  background: var(--text);
+  transition: left 0.15s;
+}
+.set-switch[aria-checked="true"] {
+  background: var(--accent, #d98c3f);
+}
+.set-switch[aria-checked="true"]::after {
+  left: 21px;
+  background: var(--bg);
+}
+.set-switch:focus-visible {
+  outline: 2px solid var(--accent, #d98c3f);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .set-switch,
+  .set-switch::after {
+    transition: none;
+  }
+}
+/* A section that is its page's only one: the page title already says it. */
+#settings-page .settings-section-same {
+  display: none;
+}
+.set-switch-wrap {
+  display: flex;
+  align-items: center;
+}

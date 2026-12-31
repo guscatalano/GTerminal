@@ -1639,6 +1639,185 @@ if ($replay -like "*SURVIVED-THE-CRASH-1357*") { Pass "and a new window attaches
 else { Fail "crash" "a new window attached but the replay did not carry the old output" }
 $nextWin.Client.Close()
 
+# ── agent status: the session variable, report and seen, and the agent's end ──
+# docs/agent-status.md. Every shell knows its session from GTERMINAL_SESSION;
+# an agent's hooks report through `report`; a window's `seen` turns done
+# into idle; and an agent that ends without a word is not left "working".
+function Wait-For { param([scriptblock]$ok, [int]$ms = 5000)
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  do { if (& $ok) { return $true }; Start-Sleep -Milliseconds 200 } while ($sw.ElapsedMilliseconds -lt $ms)
+  $false
+}
+$agPort = Start-Daemon
+$list0 = Request2 $agPort '{"cmd":"list"}'
+if ((@($list0.can) -contains "report") -and (@($list0.can) -contains "seen")) { Pass "agent: report and seen are advertised" }
+else { Fail "agent-can" "can = $($list0.can -join ',')" }
+$agId = (Request2 $agPort '{"cmd":"create","cols":100,"rows":30,"shell":"cmd"}').id
+$ag = New-Conn $agPort
+$ag.Writer.WriteLine("{""cmd"":""attach"",""id"":$agId}")
+$null = Read-Line2 $ag
+$ag.Writer.WriteLine('{"cmd":"write","data":"\u001b[1;1R"}')
+Start-Sleep -Seconds 2
+$ag.Writer.WriteLine('{"cmd":"write","data":"echo GTS=[%GTERMINAL_SESSION%]\r"}')
+$seenVar = Wait-For { (Request2 $agPort ('{"cmd":"peek","id":' + $agId + '}')).data -like "*GTS=``[$agId``]*" } 8000
+if ($seenVar) { Pass "agent: the shell knows its session (GTERMINAL_SESSION=$agId)" }
+else { Fail "agent-env" "no GTS=[$agId] in the session's output" }
+
+function Agent-Of { param($id) (Get-Sessions $agPort | Where-Object id -eq $id).agent }
+$r = Request2 $agPort ('{"cmd":"report","id":' + $agId + ',"agent":"claude","state":"working","conversation":"conv-1"}')
+$a = Agent-Of $agId
+if ($r.ok -and $a.state -eq "working" -and $a.agent -eq "claude" -and $a.conversation -eq "conv-1") { Pass "agent: a report shows in list" }
+else { Fail "agent-report" "reply $($r | ConvertTo-Json -Compress); list $($a | ConvertTo-Json -Compress)" }
+$null = Request2 $agPort ('{"cmd":"report","id":' + $agId + ',"agent":"claude","state":"blocked","message":"needs permission for Bash"}')
+$null = Request2 $agPort ('{"cmd":"seen","id":' + $agId + '}')
+$a = Agent-Of $agId
+if ($a.state -eq "blocked" -and $a.message -eq "needs permission for Bash" -and $a.conversation -eq "conv-1") { Pass "agent: seeing a blocked agent leaves it blocked, conversation kept" }
+else { Fail "agent-blocked" ($a | ConvertTo-Json -Compress) }
+$null = Request2 $agPort ('{"cmd":"report","id":' + $agId + ',"agent":"claude","state":"done"}')
+$doneState = (Agent-Of $agId).state
+$null = Request2 $agPort ('{"cmd":"seen","id":' + $agId + '}')
+$a = Agent-Of $agId
+if ($doneState -eq "done" -and $a.state -eq "idle") { Pass "agent: done becomes idle once seen" }
+else { Fail "agent-seen" "after done: $doneState; after seen: $($a.state)" }
+$null = Request2 $agPort ('{"cmd":"report","id":' + $agId + ',"agent":"claude","state":"none"}')
+if ($null -eq (Agent-Of $agId)) { Pass "agent: none clears it" } else { Fail "agent-none" "still $((Agent-Of $agId) | ConvertTo-Json -Compress)" }
+$bad = Request2 $agPort ('{"cmd":"report","id":' + $agId + ',"agent":"claude","state":"asleep"}')
+$gone = Request2 $agPort '{"cmd":"report","id":99999,"agent":"claude","state":"working"}'
+if ($bad.ok -eq $false -and $gone.ok -eq $false -and $null -eq (Agent-Of $agId)) { Pass "agent: an unknown state or session is refused" }
+else { Fail "agent-refuse" "bad: $($bad | ConvertTo-Json -Compress); gone: $($gone | ConvertTo-Json -Compress)" }
+
+# The agent's end. A program run at the prompt, with the reporter below it
+# (cmd → ping here, as claude → bash → reporter would be): the report names
+# the reporter, the daemon watches the shell's child, and when that ends
+# the state goes, with nobody reporting it.
+$shellPid = (Get-Sessions $agPort | Where-Object id -eq $agId).pid
+$ag.Writer.WriteLine('{"cmd":"write","data":"cmd /c ping -n 120 127.0.0.1 >nul\r"}')
+$fakeAgent = $null; $reporter = $null
+foreach ($i in 1..50) {
+  Start-Sleep -Milliseconds 200
+  $fakeAgent = Get-CimInstance Win32_Process -Filter "ParentProcessId=$shellPid AND Name='cmd.exe'" | Select-Object -First 1
+  if ($fakeAgent) { $reporter = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($fakeAgent.ProcessId) AND Name='PING.EXE'" | Select-Object -First 1 }
+  if ($reporter) { break }
+}
+if (-not $reporter) { Fail "agent-watch" "the stand-in agent never started under shell $shellPid" }
+else {
+  $r = Request2 $agPort ('{"cmd":"report","id":' + $agId + ',"agent":"claude","state":"working","pid":' + $reporter.ProcessId + '}')
+  if ($r.watching -ne $fakeAgent.ProcessId -or (Agent-Of $agId).state -ne "working") { Fail "agent-watch" "watching $($r.watching), wanted the shell's child $($fakeAgent.ProcessId); state $((Agent-Of $agId).state)" }
+  else {
+    Pass "agent: the watched process is the shell's child, not the reporter"
+    # Ended the way a crash ends it: no SessionEnd, no report.
+    Stop-Process -Id $reporter.ProcessId -Force
+    $cleared = Wait-For { $null -eq (Agent-Of $agId) } 6000
+    if ($cleared) { Pass "agent: the state clears when the agent ends without a word" }
+    else { Fail "agent-watch" "still $((Agent-Of $agId) | ConvertTo-Json -Compress) after the agent ended" }
+  }
+}
+# The reporter, as an agent's hook runs it: a hook payload on stdin, from a
+# process below the agent. The stand-in agent here is a PowerShell that runs
+# it and then stays, as claude does between hooks.
+$reporterExe = Join-Path (Split-Path $exe) "gterminal-report.exe"
+if (-not (Test-Path $reporterExe)) { Fail "reporter" "not built: $reporterExe (cargo build -p gterminal-core)" }
+else {
+  $payloadFile = Join-Path $env:TEMP "gterminal-report-payload.json"
+  Set-Content $payloadFile '{"hook_event_name":"PermissionRequest","session_id":"conv-9","tool_name":"Bash"}' -NoNewline -Encoding ascii
+  $reportLog = Join-Path $env:TEMP "gterminal-report-e2e.log"; Remove-Item $reportLog -ErrorAction SilentlyContinue
+  # agent (powershell) → a shell of its own (cmd) → the reporter, as claude → bash → hook.
+  $line = "powershell -NoProfile -Command ""`$env:GTERMINAL_REPORT_LOG='$reportLog'; cmd /c '""$reporterExe"" --agent claude < ""$payloadFile""'; Start-Sleep 60""`r"
+  $ag.Writer.WriteLine((@{ cmd = "write"; data = $line } | ConvertTo-Json -Compress))
+  $reported = Wait-For { (Agent-Of $agId).state -eq "blocked" } 15000
+  $a = Agent-Of $agId
+  if ($reported -and $a.message -eq "needs permission for Bash" -and $a.conversation -eq "conv-9" -and $a.agent -eq "claude") { Pass "reporter: a hook payload becomes the session's state" }
+  else {
+    $tail = (Request2 $agPort ('{"cmd":"peek","id":' + $agId + '}')).data; if ($tail.Length -gt 800) { $tail = $tail.Substring($tail.Length - 800) }
+    Fail "reporter" "state after the hook: $($a | ConvertTo-Json -Compress)`n  reporter log: $(Get-Content $reportLog -Raw -ErrorAction SilentlyContinue)`n  screen: $tail"
+  }
+
+  # It must never cost the agent anything.
+  function Time-Reporter { param([hashtable] $envs, [string] $stdin = '{"hook_event_name":"Stop","session_id":"x"}')
+    $psi = [Diagnostics.ProcessStartInfo]::new($reporterExe, "--agent claude")
+    $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.CreateNoWindow = $true
+    $psi.Environment.Remove("GTERMINAL_SESSION") | Out-Null; $psi.Environment.Remove("GTERMINAL_DIR") | Out-Null
+    foreach ($k in $envs.Keys) { $psi.Environment[$k] = $envs[$k] }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $pr = [Diagnostics.Process]::Start($psi); $pr.StandardInput.Write($stdin); $pr.StandardInput.Close()
+    if (-not $pr.WaitForExit(5000)) { $pr.Kill(); return @{ ms = 99999; code = -1 } }
+    @{ ms = $sw.ElapsedMilliseconds; code = $pr.ExitCode }
+  }
+  $outside = Time-Reporter @{}
+  $emptyDir = Join-Path $env:TEMP "gterminal-report-nodaemon"; New-Item -ItemType Directory -Force $emptyDir | Out-Null
+  $noDaemon = Time-Reporter @{ GTERMINAL_SESSION = "1"; GTERMINAL_DIR = $emptyDir }
+  # A daemon that takes the connection and never answers.
+  $mute = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0); $mute.Start()
+  $muteDir = Join-Path $env:TEMP "gterminal-report-mute"; New-Item -ItemType Directory -Force $muteDir | Out-Null
+  Set-Content (Join-Path $muteDir "daemon.port") $mute.LocalEndpoint.Port
+  $silent = Time-Reporter @{ GTERMINAL_SESSION = "1"; GTERMINAL_DIR = $muteDir }
+  $garbage = Time-Reporter @{ GTERMINAL_SESSION = "1"; GTERMINAL_DIR = $muteDir } "not json at all"
+  $mute.Stop()
+  $all = @($outside, $noDaemon, $silent, $garbage)
+  if (@($all | Where-Object { $_.code -ne 0 }).Count -eq 0 -and @($all | Where-Object { $_.ms -gt 1500 }).Count -eq 0) {
+    Pass "reporter: exits 0 at once outside a session, with no daemon, with a mute one, and on garbage ($(($all | % { "$($_.ms)ms" }) -join ', '))"
+  } else { Fail "reporter-budget" ($all | % { "exit $($_.code) in $($_.ms)ms" }) -join '; ' }
+}
+# Pushed to the window holding the session, at once rather than at its next
+# poll; and on attach, so a window reopening on a blocked agent shows it.
+$null = Drain2 $ag 300
+$null = Request2 $agPort ('{"cmd":"report","id":' + $agId + ',"agent":"codex","state":"blocked","message":"pushed-7731"}')
+$pushed = Drain2 $ag 1000
+if ($pushed -match '"ev":"agent"' -and $pushed -match 'pushed-7731') { Pass "agent: a change is pushed to the attached window" }
+else { Fail "agent-push" "nothing about the agent arrived on the attached connection: $($pushed.Substring(0, [math]::Min(300, $pushed.Length)))" }
+$ag2 = New-Conn $agPort
+$ag2.Writer.WriteLine("{""cmd"":""attach"",""id"":$agId}")
+$onAttach = Drain2 $ag2 1500
+if ($onAttach -match '"ev":"agent"' -and $onAttach -match 'pushed-7731') { Pass "agent: and a window attaching is told straight away" }
+else { Fail "agent-push" "attaching did not bring the agent's state" }
+$ag2.Client.Close()
+$ag.Client.Close()
+# Exact resume, across a reboot. A program called claude is running when the
+# daemon dies; the agent had reported its conversation; the session brought
+# back pre-types `claude --resume <that id>`, not `--continue`, which takes
+# the newest conversation in the folder - the wrong one when two agents
+# shared it.
+$fakeDir = Join-Path $env:TEMP "gterminal-fake-claude"; New-Item -ItemType Directory -Force $fakeDir | Out-Null
+$fakeClaude = Join-Path $fakeDir "claude.exe"
+# Ours to stop: an earlier run that failed part-way may have left one running.
+Get-CimInstance Win32_Process -Filter "Name='claude.exe'" | Where-Object { $_.ExecutablePath -eq $fakeClaude } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Copy-Item "$env:SystemRoot\System32\PING.EXE" $fakeClaude -Force
+$rbPort = Start-Daemon
+$rbDaemon = $script:daemons[-1]
+$rbId = (Request2 $rbPort '{"cmd":"create","cols":100,"rows":30,"shell":"cmd"}').id
+$rb = New-Conn $rbPort
+$rb.Writer.WriteLine("{""cmd"":""attach"",""id"":$rbId}")
+$null = Read-Line2 $rb
+$rb.Writer.WriteLine('{"cmd":"write","data":"\u001b[1;1R"}')
+Start-Sleep -Seconds 2
+$rb.Writer.WriteLine((@{ cmd = "write"; data = "`"$fakeDir\claude.exe`" -n 600 127.0.0.1 >nul`r" } | ConvertTo-Json -Compress))
+$null = Wait-For { (Get-Sessions $rbPort | Where-Object id -eq $rbId).running -contains "claude" } 8000
+$null = Request2 $rbPort ('{"cmd":"report","id":' + $rbId + ',"agent":"claude","state":"working","conversation":"conv-reboot-5150"}')
+$metaFile = "$env:LOCALAPPDATA\GTerminal\sessions\$rbId.json"
+$saved = Wait-For { (Test-Path $metaFile) -and ((Get-Content $metaFile -Raw) -match 'conv-reboot-5150') -and ((Get-Content $metaFile -Raw) -match '"running":\[[^\]]*"claude"') } 10000
+$rb.Client.Close()
+if (-not $saved) { Fail "resume" "the checkpoint never recorded the conversation: $(Get-Content $metaFile -Raw -ErrorAction SilentlyContinue)" }
+else {
+  # The daemon first, as a reboot takes it: killing the shells first (as
+  # Stop-DaemonTree does) gives it a moment to checkpoint "nothing running"
+  # over the record of what was, which no reboot does.
+  $orphans = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$rbDaemon" | ForEach-Object { $_.ProcessId })
+  Stop-Process -Id $rbDaemon -Force
+  foreach ($o in $orphans) { taskkill /PID $o /T /F 2>&1 | Out-Null }
+  Start-Sleep -Seconds 1
+  $rbPort = Start-Daemon
+  $rb = New-Conn $rbPort
+  $rb.Writer.WriteLine("{""cmd"":""attach"",""id"":$rbId}")
+  $null = Read-Line2 $rb 5000
+  $rb.Writer.WriteLine('{"cmd":"write","data":"\u001b[1;1R"}')
+  $back = ""
+  $null = Wait-For { $script:back += (Drain2 $rb 500); $script:back -match 'claude --resume conv-reboot-5150' } 15000
+  if ($back -match 'claude --resume conv-reboot-5150') { Pass "agent: after a reboot the session pre-types claude --resume with the exact conversation" }
+  elseif ($back -match 'claude --continue') { Fail "resume" "it pre-typed claude --continue: the conversation id was lost" }
+  else { $tailB = $back.Substring([math]::Max(0, $back.Length - 700)); Fail "resume" "nothing was pre-typed after the restart. checkpoint: $(Get-Content $metaFile -Raw -ErrorAction SilentlyContinue)`n  output: $tailB" }
+  $rb.Client.Close()
+}
+Get-CimInstance Win32_Process -Filter "Name='claude.exe'" | Where-Object { $_.ExecutablePath -eq $fakeClaude } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 # ════ cleanup ════
 foreach ($d in $script:daemons) {
   if (Get-Process -Id $d -ErrorAction SilentlyContinue) { Stop-DaemonTree $d }

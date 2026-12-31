@@ -27,6 +27,13 @@ struct PtyExit {
     id: u32,
 }
 
+#[derive(Clone, serde::Serialize)]
+struct PtyAgent {
+    id: u32,
+    /// The daemon's AgentInfo, or null when the agent has gone.
+    agent: Value,
+}
+
 /// Write halves of the attach connections for sessions shown in this window.
 #[derive(Clone, Default)]
 struct PtyManager {
@@ -87,6 +94,12 @@ fn attach_internal(app: &AppHandle, state: &PtyManager, id: u32, owner: Option<&
                             attached.lock().unwrap().remove(&id);
                             let _ = app.emit("pty-exit", PtyExit { id });
                             return;
+                        }
+                        // What the session's agent is doing (docs/agent-status.md),
+                        // pushed by the daemon when it changes.
+                        Some("agent") => {
+                            let agent = v.get("agent").cloned().unwrap_or(Value::Null);
+                            let _ = app.emit("pty-agent", PtyAgent { id, agent });
                         }
                         // Another window took this session. It is alive
                         // and well somewhere else, so this is not an
@@ -720,6 +733,59 @@ fn detach_session(state: State<PtyManager>, id: u32) -> Result<(), String> {
         let _ = mux::write_line(&mut stream, &serde_json::to_value(Request::Detach).unwrap());
     }
     Ok(())
+}
+
+/// The person has looked at this session: a finished agent becomes idle.
+#[tauri::command(async)]
+fn agent_seen(id: u32) -> Result<(), String> {
+    mux::client::control(&Request::Seen { id })?;
+    Ok(())
+}
+
+/// Claude Code's hooks for agent status (core's claude_plugin): whether
+/// Claude is here, whether ours are installed, and exactly what installing
+/// would change, for Settings to show before it is done.
+#[tauri::command(async)]
+fn claude_hooks_status() -> serde_json::Value {
+    use gterminal_core::claude_plugin as cp;
+    let preview = cp::home().map(|h| cp::preview(&h, env!("CARGO_PKG_VERSION"))).unwrap_or_default();
+    match cp::installed() {
+        None => serde_json::json!({ "claude": false, "found": false, "installed": false, "preview": preview }),
+        Some(Ok(i)) => serde_json::json!({ "claude": true, "found": true, "installed": i, "preview": preview }),
+        Some(Err(e)) => serde_json::json!({ "claude": true, "found": true, "installed": false, "error": e, "preview": preview }),
+    }
+}
+
+#[tauri::command(async)]
+fn claude_hooks_install() -> Result<(), String> {
+    gterminal_core::claude_plugin::install(env!("CARGO_PKG_VERSION"))
+}
+
+#[tauri::command(async)]
+fn claude_hooks_remove() -> Result<(), String> {
+    gterminal_core::claude_plugin::remove()
+}
+
+/// Hermes Agent's, the same way (core's hermes_plugin).
+#[tauri::command(async)]
+fn hermes_hooks_status() -> serde_json::Value {
+    use gterminal_core::{claude_plugin as cp, hermes_plugin as hp};
+    let preview = cp::home().zip(hp::hermes_home()).map(|(h, hh)| hp::preview(&h, &hh, env!("CARGO_PKG_VERSION"))).unwrap_or_default();
+    match hp::installed() {
+        None => serde_json::json!({ "found": false, "installed": false, "preview": preview }),
+        Some(Ok(i)) => serde_json::json!({ "found": true, "installed": i, "preview": preview }),
+        Some(Err(e)) => serde_json::json!({ "found": true, "installed": false, "error": e, "preview": preview }),
+    }
+}
+
+#[tauri::command(async)]
+fn hermes_hooks_install() -> Result<(), String> {
+    gterminal_core::hermes_plugin::install(env!("CARGO_PKG_VERSION"))
+}
+
+#[tauri::command(async)]
+fn hermes_hooks_remove() -> Result<(), String> {
+    gterminal_core::hermes_plugin::remove()
 }
 
 #[tauri::command(async)]
@@ -1946,6 +2012,13 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             gpui_available,
             list_sessions,
+            agent_seen,
+            claude_hooks_status,
+            claude_hooks_install,
+            claude_hooks_remove,
+            hermes_hooks_status,
+            hermes_hooks_install,
+            hermes_hooks_remove,
             create_session,
             attach_session,
             peek_session,

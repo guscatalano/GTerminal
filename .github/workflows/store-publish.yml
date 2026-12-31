@@ -58,7 +58,7 @@ jobs:
         run: npx tsc --noEmit
 
       - name: Build daemon (debug, used by E2E suites)
-        run: cargo build --manifest-path src-tauri/Cargo.toml
+        run: cargo build --manifest-path src-tauri/Cargo.toml --workspace
 
       - name: Every suite that does not need a screen
         run: npm test
@@ -108,6 +108,11 @@ jobs:
 
       - name: Build release exe (no installer bundles)
         run: npx tauri build --no-bundle
+
+      - name: Build the agent reporter
+        # gterminal-core's program, which Claude's hooks run for agent
+        # status: not part of the app's own build. The MSIX carries it.
+        run: cargo build --release --manifest-path src-tauri/Cargo.toml -p gterminal-core --bin gterminal-report
 
       - name: 'Build the GPUI window (opt-in "Window engine: New")'
         # Its own workspace and its own pinned toolchain (rust-toolchain.toml

@@ -4342,6 +4342,44 @@ $(Text $s)" }
   elseif ($rowC -lt 0 -or $ink75 -lt 20 -or $redShare75 -lt 0.6) { Fail "symbols: a red warning sign should be drawn red, as text, not a yellow emoji; $red75 of $ink75 inked pixels were red (row $rowC)" }
   else { Pass "drawing: a black block stays black (#$black75), the light shade is dots ($lit75 lit of $all75), a red warning sign is red text ($red75 of $ink75)" }
   }
+  if (& $runs 76) {
+  # 76. Agent status (docs/agent-status.md), as the app's tab badge: the
+  # daemon's report reaches the tab within a second, saying why ("Claude
+  # needs permission for Bash"); a finish in the tab in front of you is
+  # seen at once and clears; and with the setting off there is no mark.
+  Set-Config '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0,"agent_status":true}'
+  & $startWith @()
+  $null = & $waitSince 'window open, tabs' 10000
+  Start-Sleep -Milliseconds 800
+  $mark = (Get-Content $trace).Count
+  Press 0x54 @(0x11, 0x10)    # Ctrl+Shift+T: the tab in front is this new one
+  $sid76 = ([string](& $waitSince 'session \d+: first output' 8000)) -replace '^.*session (\d+): first output.*$', '$1'
+  Start-Sleep -Milliseconds 600
+  $null = Send-Daemon ('{"cmd":"report","id":' + $sid76 + ',"agent":"claude","state":"blocked","message":"needs permission for Bash"}')
+  $t76 = [Diagnostics.Stopwatch]::StartNew()
+  do { Start-Sleep -Milliseconds 50; $b76 = @(& $byName $script:hwnd '^Claude needs permission for Bash$') } until ($b76.Count -or $t76.ElapsedMilliseconds -gt 3000)
+  $ms76 = $t76.ElapsedMilliseconds
+  $mark = (Get-Content $trace).Count
+  $null = Send-Daemon ('{"cmd":"report","id":' + $sid76 + ',"agent":"claude","state":"done"}')
+  $seen76 = [string](& $waitSince "agent: $sid76 seen" 3000)
+  $idle76 = [string](& $waitSince "agent: $sid76 idle" 3000)
+  Start-Sleep -Milliseconds 300
+  $left76 = @(& $byName $script:hwnd '^Claude (finished|needs permission for Bash)$').Count
+  Set-Config '{"default_shell":"cmd","restore_prompt":false,"grace_minutes":0,"agent_status":false}'
+  $mark = (Get-Content $trace).Count
+  $null = Send-Daemon ('{"cmd":"report","id":' + $sid76 + ',"agent":"claude","state":"working"}')
+  $work76 = [string](& $waitSince "agent: $sid76 working" 3000)
+  Start-Sleep -Milliseconds 500
+  $off76 = @(& $byName $script:hwnd '^Claude is working$').Count
+  if (-not $sid76 -or $sid76 -notmatch '^\d+$') { Fail "agent status: no session for the new tab: $(& $lastTrace 'session|tabs')" }
+  elseif (-not $b76.Count) { Fail "agent status: a blocked report should mark the tab 'Claude needs permission for Bash' within a second; nothing after $ms76 ms: $(& $lastTrace 'agent')" }
+  elseif ($ms76 -gt 1000) { Fail "agent status: the blocked mark took $ms76 ms, not under a second" }
+  elseif (-not $seen76 -or -not $idle76) { Fail "agent status: a finish in the tab in front should be seen at once and come back idle (seen: '$seen76', idle: '$idle76')" }
+  elseif ($left76) { Fail "agent status: the mark should clear once seen; $left76 still there" }
+  elseif (-not $work76) { Fail "agent status: the working report never arrived: $(& $lastTrace 'agent')" }
+  elseif ($off76) { Fail "agent status: with the setting off, the tab should carry no mark" }
+  else { Pass "agent status: blocked marks the tab in $ms76 ms saying why, a finish in front is seen and clears, and off shows nothing" }
+  }
 } catch {
   # Where a check broke, not only what: the line, for a run read later.
   Write-Host "ERROR at check.ps1:$($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)"

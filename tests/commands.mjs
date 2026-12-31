@@ -29,6 +29,7 @@ const srcDir = join(here, "..", "src-tauri", "src");
 // socket round trip to the daemon, the network, or a file read with no
 // bound on its size.
 const OFF_UI_THREAD = new Set([
+  "agent_seen", // a request to the daemon
   "system_stats",
   "perf_counters",
   "perf_objects",
@@ -69,7 +70,8 @@ const OFF_UI_THREAD = new Set([
   // may be on a network share that is not answering.
   "file_exists",
   // A file lookup beside the exe, which can stall like any other.
-  "gpui_available",
+  "gpui_available", "claude_hooks_status", "claude_hooks_install", "claude_hooks_remove",
+  "hermes_hooks_status", "hermes_hooks_install", "hermes_hooks_remove",
   // Writes a whole transcript to wherever the save dialog pointed,
   // which may be a network share that is not answering.
   "write_export",

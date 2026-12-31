@@ -1,4 +1,4 @@
-// The settings page groups its sections into tabs; this pins that map.
+// The settings page files its sections into sidebar pages; this pins that map.
 // Run: node tests/settings.mjs
 //
 // Thirteen sections in one scroll was the "long overwhelming list". They
@@ -54,18 +54,38 @@ check(
   `named in a group but never built: ${phantom.join(", ")}`
 );
 
-// Five groups, as designed.
+// The twelve pages, as designed: the sidebar's order.
 const groupNames = groupBlock
   ? [...groupBlock[0].matchAll(/name:\s*"([^"]+)"/g)].map((m) => m[1])
   : [];
-check("the five groups are the five groups", groupNames.join(",") === "Appearance,Terminal,Window,Remote control,System", groupNames.join(","));
+const PAGES = "Appearance,Tabs & titles,Terminal,Input & clipboard,Agents,Notifications,Sessions,Window,Status bar,Remote control,Keyboard shortcuts,Updates & about";
+check("the pages are the twelve pages", groupNames.join(",") === PAGES, groupNames.join(","));
+// The two places that jump into Settings name sections that exist.
+for (const target of ["Remote control", "Updates"]) {
+  check(`a jump to "${target}" has a section to land on`, uniqueSections.includes(target), target);
+}
 
-// The page is regrouped and the tabs are drawn on every rebuild.
-check("the flat list is regrouped after it is built", /groupSettingsList\(\);/.test(main), "buildSettingsPage must call groupSettingsList()");
-check("and the tab bar is drawn over it", /buildSettingsTabs\(\);/.test(main), "buildSettingsPage must call buildSettingsTabs()");
-// The filter still works across the new headings: a group heading hides
-// when its whole group is filtered away.
-check("the filter closes empty group headings", /settings-group-title/.test(main) && /closeGroup\(\)/.test(main), "filterSettings must hide a group with no matching rows");
+// The page is regrouped and the sidebar drawn on every rebuild, and again
+// once the late Updates section is in.
+check("the flat list is regrouped after it is built", (main.match(/groupSettingsList\(\);/g) ?? []).length >= 2, "buildSettingsPage and buildUpdatesSection must call groupSettingsList()");
+check("and the sidebar is drawn from it", /buildSettingsTabs\(\);/.test(main), "buildSettingsPage must call buildSettingsTabs()");
+// Search reads a row's whole description, not only the sentence on show.
+check("search reads the whole description", /row\.dataset\.search = /.test(main) && /row\.dataset\.search \?\? ""/.test(main), "settingRow must keep the full text for filterSettings");
+// A jump shows the page that holds its section.
+check("a jump opens the section's page", /closest<HTMLElement>\("\.settings-pane"\)[\s\S]{0,120}showSettingsPane/.test(main), "openSettings must show the page before scrolling");
+
+// The row text helpers.
+const { splitDesc, isOnOff } = await import("../src/settingstext.ts");
+const d1 = splitDesc("Open the find bar with Ctrl+F. Full-screen programs still get it.");
+check("a description shows its first sentence", d1.lead === "Open the find bar with Ctrl+F." && d1.rest === "Full-screen programs still get it.", JSON.stringify(d1));
+const d2 = splitDesc("Off by default. Turn it on to see marks beside commands.");
+check("a very short first sentence takes the next with it", d2.lead === "Off by default. Turn it on to see marks beside commands." && d2.rest === "", JSON.stringify(d2));
+const d3 = splitDesc("Click a path like src/main.ts:4821 to open it. Only real paths.");
+check("a dot inside a path is no sentence end", d3.lead === "Click a path like src/main.ts:4821 to open it.", JSON.stringify(d3));
+const d4 = splitDesc("One sentence only.");
+check("one sentence has nothing behind More", d4.lead === "One sentence only." && d4.rest === "", JSON.stringify(d4));
+check("on/off selects are switches", isOnOff(["on", "off"]) && isOnOff(["off", "on"]), "");
+check("other selects stay selects", !isOnOff(["on", "off", "auto"]) && !isOnOff(["show", "hide"]) && !isOnOff(["on"]), "");
 
 if (failed) {
   console.log(`${failed} settings test(s) failed`);

@@ -22,6 +22,7 @@
 //! benchmark that points LOCALAPPDATA somewhere else isolates both alike.
 #![windows_subsystem = "windows"]
 
+mod agents;
 mod aititles;
 mod blocks;
 mod chrome;
@@ -363,7 +364,17 @@ fn attach(id: u32) -> Result<(term::Link, flume::Receiver<Vec<u8>>)> {
                         break;
                     }
                 }
-                Some("exit") | Some("taken") => break,
+                // What the session's agent is doing (docs/agent-status.md),
+                // pushed when it changes and straight after an attach.
+                Some("agent") => {
+                    let info = agents::parse(&v["agent"]);
+                    trace(&format!("agent: {id} {}", info.as_ref().map(|i| format!("{:?}", i.state).to_lowercase()).unwrap_or_else(|| "none".into())));
+                    agents::set(id, info);
+                }
+                Some("exit") | Some("taken") => {
+                    agents::set(id, None);
+                    break;
+                }
                 _ => {}
             }
         }
@@ -411,6 +422,7 @@ fn term_style(theme: &Theme) -> term::Style {
         font_size: px(config["font_size"].as_f64().filter(|s| *s > 0.0).unwrap_or(14.0) as f32),
         line_height: config["line_height"].as_f64().filter(|h| *h > 0.0).map(|h| h as f32).unwrap_or(theme.line_height),
         palette: theme.palette.clone(),
+        selection: theme.selection,
         cursor: match config["cursor_style"].as_str() {
             Some("bar") => CursorShape::Beam,
             Some("block") => CursorShape::Block,
@@ -488,6 +500,68 @@ struct Pane {
     _events: Subscription,
 }
 
+/// An agent whose hooks Settings installs, as core's claude_plugin and
+/// hermes_plugin do it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HookAgent {
+    Claude,
+    Hermes,
+}
+
+impl HookAgent {
+    fn index(self) -> usize {
+        self as usize
+    }
+    fn title(self) -> &'static str {
+        match self {
+            HookAgent::Claude => "Claude Code hooks",
+            HookAgent::Hermes => "Hermes Agent hooks",
+        }
+    }
+    fn who(self) -> &'static str {
+        match self {
+            HookAgent::Claude => "Claude Code",
+            HookAgent::Hermes => "Hermes Agent",
+        }
+    }
+    fn installed(self) -> Option<Result<bool, String>> {
+        match self {
+            HookAgent::Claude => gterminal_core::claude_plugin::installed(),
+            HookAgent::Hermes => gterminal_core::hermes_plugin::installed(),
+        }
+    }
+    fn act(self, install: bool) -> Result<(), String> {
+        use gterminal_core::{claude_plugin as cp, hermes_plugin as hp};
+        match (self, install) {
+            (HookAgent::Claude, true) => cp::install(updates::CURRENT),
+            (HookAgent::Claude, false) => cp::remove(),
+            (HookAgent::Hermes, true) => hp::install(updates::CURRENT),
+            (HookAgent::Hermes, false) => hp::remove(),
+        }
+    }
+    fn preview(self) -> String {
+        use gterminal_core::{claude_plugin as cp, hermes_plugin as hp};
+        match self {
+            HookAgent::Claude => cp::home().map(|h| cp::preview(&h, updates::CURRENT)),
+            HookAgent::Hermes => cp::home().zip(hp::hermes_home()).map(|(h, hh)| hp::preview(&h, &hh, updates::CURRENT)),
+        }
+        .unwrap_or_default()
+    }
+}
+
+/// Settings' hooks row for one agent: what is known, and what is under way.
+#[derive(Default)]
+struct ClaudeHooks {
+    /// Asked of Claude yet, this run.
+    asked: bool,
+    /// None: not known yet; Some(None): Claude is not here.
+    status: Option<Option<Result<bool, String>>>,
+    preview_open: bool,
+    busy: bool,
+    /// Said instead of the status: an install or removal under way or failed.
+    note: Option<String>,
+}
+
 /// A tab: a tree of panes (layout.rs), one of them focused. Its id is the
 /// session it started with, as the app keys a tab by.
 struct Tab {
@@ -536,6 +610,26 @@ fn self_row(
         _ => Vec::new(),
     };
     let control: gpui::AnyElement = match row.kind {
+        // On and off as a switch, as the app's asSwitch.
+        settings::Kind::Choice(..) if settings::is_on_off(row) => {
+            let on = current == "on";
+            let to = if on { "off" } else { "on" };
+            div()
+                .id(SharedString::from(format!("set-{}-switch", row.key)))
+                .role(Role::Switch)
+                .aria_label(SharedString::from(row.title))
+                .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
+                .relative()
+                .flex_none()
+                .w(px(40.0))
+                .h(px(22.0))
+                .rounded(px(11.0))
+                .bg(if on { alpha(accent, 1.0) } else { alpha(fg, 0.22) })
+                .cursor_pointer()
+                .child(div().absolute().top(px(3.0)).left(px(if on { 21.0 } else { 3.0 })).size(px(16.0)).rounded(px(8.0)).bg(if on { alpha(bg, 1.0) } else { alpha(fg, 1.0) }))
+                .on_click(cx.listener(move |ws, _e, _w, cx| ws.set_setting(row, to, cx)))
+                .into_any_element()
+        }
         settings::Kind::Choice(..) | settings::Kind::Theme if options.len() <= 4 => div()
             .flex()
             .flex_row()
@@ -818,16 +912,15 @@ fn self_row(
             }
         }
     };
-    let desc = settings::description(row.title);
     div()
         .id(SharedString::from(format!("set-row-{}", row.key)))
         .role(Role::Group)
         .aria_label(SharedString::from(row.title))
         .flex()
         .flex_row()
-        .items_start()
-        .gap(px(16.0))
-        .py(px(8.0))
+        .items_center()
+        .gap(px(20.0))
+        .py(px(12.0))
         .border_b_1()
         .border_color(alpha(fg, 0.06))
         .child(
@@ -837,10 +930,56 @@ fn self_row(
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .child(div().child(row.title))
-                .when(!desc.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(alpha(fg, 0.55)).child(desc))),
+                .child(div().text_size(px(14.0)).child(row.title))
+                .child(desc_el(row.title, fg, accent)),
         )
         .child(control)
+        .into_any_element()
+}
+
+/// Descriptions opened with More, by row title. Page state rather than a
+/// setting, and wanted by rows drawn in many places, so kept here.
+static OPEN_DESC: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// A row's description as the app's settingRow shows it: the first
+/// sentence, and More for the rest (Less to fold it again).
+fn desc_el(title: &'static str, fg: u32, accent: u32) -> gpui::AnyElement {
+    let desc = settings::description(title);
+    if desc.is_empty() {
+        return div().into_any_element();
+    }
+    let (lead, rest) = settings::split_desc(desc);
+    let open = OPEN_DESC.lock().map(|o| o.contains(&title)).unwrap_or(false);
+    let text = div().max_w(px(460.0)).text_size(px(12.0)).text_color(alpha(fg, 0.6)).child(if open { desc } else { lead });
+    if rest.is_empty() {
+        return text.into_any_element();
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(text)
+        .child(
+            div()
+                .id(SharedString::from(format!("set-more-{title}")))
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!("{title}: {}", if open { "less" } else { "more" })))
+                .aria_expanded(open)
+                .text_size(px(12.0))
+                .text_color(rgb(accent))
+                .cursor_pointer()
+                .child(if open { "Less" } else { "More" })
+                .on_click(move |_e, window, _cx| {
+                    if let Ok(mut o) = OPEN_DESC.lock() {
+                        if let Some(i) = o.iter().position(|t| *t == title) {
+                            o.remove(i);
+                        } else {
+                            o.push(title);
+                        }
+                    }
+                    window.refresh();
+                }),
+        )
         .into_any_element()
 }
 
@@ -881,7 +1020,7 @@ fn list_row(title: &'static str, fg: u32, control: gpui::AnyElement) -> gpui::An
         .py(px(8.0))
         .border_b_1()
         .border_color(alpha(fg, 0.06))
-        .child(div().flex().flex_col().gap(px(2.0)).child(div().child(title)).child(div().text_size(px(11.5)).text_color(alpha(fg, 0.55)).child(settings::description(title).to_string())))
+        .child(div().flex().flex_col().gap(px(2.0)).child(div().text_size(px(14.0)).child(title)).child(desc_el(title, fg, fg)))
         .child(control)
         .into_any_element()
 }
@@ -923,13 +1062,12 @@ struct SettingsPage {
     editing: Option<(&'static str, field::Field)>,
     choosing: Option<&'static str>,
     scroll: gpui::ScrollHandle,
-    /// The child of the scrolled list that each group's heading is.
-    group_at: Vec<(&'static str, usize)>,
-    /// A group to bring into view once the page has been laid out: the
-    /// gear with its update dot opens at Updates.
+    /// The page on show in the sidebar while nothing is searched for, as
+    /// the app's settingsPane.
+    pane: &'static str,
+    /// A section to open the page of once the page is drawn: the gear with
+    /// its update dot opens at Updates.
     jump: Option<&'static str>,
-    /// The group just jumped to, lit for a moment, as the app's flash.
-    flash: Option<(&'static str, Instant)>,
     /// The summon hotkey's Set: the next combination pressed is the key.
     hotkey_capture: bool,
     /// A hotkey that could not be registered, said for a moment.
@@ -1128,6 +1266,9 @@ struct Workspace {
     tab_armed: Option<(u32, Instant)>,
     /// Whether a WSL distro is there to offer, found once off the UI thread.
     wsl: bool,
+    /// Settings' "Claude Code hooks": what Claude said, and what is shown.
+    /// Per HookAgent, by its index.
+    hooks: [ClaudeHooks; 2],
     /// The window's size, so a menu is kept inside it.
     viewport: gpui::Size<gpui::Pixels>,
 }
@@ -1582,6 +1723,27 @@ impl Render for NoGhost {
 const DIVIDER: f32 = 4.0;
 
 impl Workspace {
+    /// Tell the daemon which finished agents have now been seen (done →
+    /// idle): every pane of the tab in front of the person, while this
+    /// window is the active one (a minimized or tray-hidden window is not).
+    fn mark_agents_seen(&mut self, window: &Window) {
+        let on = agents::enabled(&mux::read_config());
+        let front = window.is_window_active();
+        let Some(t) = self.tabs.get(self.active) else { return };
+        for id in layout::leaves(&t.layout) {
+            let info = agents::get(id);
+            if agents::should_mark_seen(info.as_ref(), on, true, front, front) {
+                trace(&format!("agent: {id} seen"));
+                // Idle here at once, so the next frame does not ask again;
+                // the daemon's own word follows.
+                agents::set(id, info.map(|i| agents::Info { state: agents::State::Idle, ..i }));
+                std::thread::spawn(move || {
+                    let _ = control(Request::Seen { id });
+                });
+            }
+        }
+    }
+
     fn tab_of(&self, pane: u32) -> Option<usize> {
         self.tabs.iter().position(|t| layout::leaves(&t.layout).contains(&pane) || t.zoomed.as_ref().is_some_and(|z| layout::leaves(z).contains(&pane)))
     }
@@ -4055,7 +4217,10 @@ impl Workspace {
             editing: bool,
             /// A split's colour and how many panes it holds.
             split: Option<(u32, usize)>,
+            /// What an agent in it is doing: the most urgent of its panes.
+            agent: Option<agents::Badge>,
         }
+        let agents_on = agents::enabled(&mux::read_config());
         let tabs: Vec<T> = self
             .tabs
             .iter()
@@ -4080,6 +4245,10 @@ impl Workspace {
                     armed: armed == Some(t.focused) || x_armed == Some(t.id),
                     editing,
                     split: self.split_of(t).map(|m| (m.color, layout::leaves(&t.layout).len())),
+                    agent: {
+                        let infos: Vec<Option<agents::Info>> = layout::leaves(&t.layout).into_iter().map(agents::get).collect();
+                        agents::badge(agents::most_urgent(infos.iter().map(|i| i.as_ref())), agents_on)
+                    },
                 }
             })
             .collect();
@@ -4343,6 +4512,28 @@ impl Workspace {
                         .child(text)
                 }))
                 .when(!t.icon.is_empty(), |d| d.child(div().flex_none().w(px(16.0)).text_size(px(12.0)).child(t.icon)))
+                // The agent's mark: a glyph as well as a colour; blocked in
+                // the danger colour, as the app's .tab-agent.
+                .children(t.agent.clone().map(|b| {
+                    let label: SharedString = b.label.clone().into();
+                    let color = match b.state {
+                        agents::State::Blocked => alpha(ui.danger, 1.0),
+                        agents::State::Done => alpha(ui.accent, 1.0),
+                        agents::State::Working => alpha(ui.muted, 0.85),
+                        _ => alpha(ui.muted, 0.6),
+                    };
+                    div()
+                        .id(("tab-agent", i))
+                        .role(Role::Status)
+                        .aria_label(label.clone())
+                        .flex_none()
+                        .mr(px(2.0))
+                        .text_size(px(11.0))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(color)
+                        .tooltip(move |_w, cx| tip(cx, label.clone()))
+                        .child(b.glyph)
+                }))
                 .children(t.split.map(|(color, _)| div().flex_none().size(px(8.0)).mr(px(1.0)).rounded(px(2.0)).bg(rgb(color))))
                 .child(label_el)
                 .children(t.split.map(|(_, n)| {
@@ -5933,7 +6124,7 @@ impl Workspace {
         self.menu = None;
         self.history = None;
         self.focus.clone().focus(window, cx);
-        self.settings = Some(SettingsPage { query: field::Field::default(), editing: None, choosing: None, scroll: gpui::ScrollHandle::new(), group_at: Vec::new(), jump: None, flash: None, hotkey_capture: false, hotkey_bad: None });
+        self.settings = Some(SettingsPage { query: field::Field::default(), editing: None, choosing: None, scroll: gpui::ScrollHandle::new(), pane: settings::GROUPS[0].0, jump: None, hotkey_capture: false, hotkey_bad: None });
         trace("settings: open");
         cx.notify();
     }
@@ -6429,7 +6620,7 @@ impl Workspace {
                 .py(px(8.0))
                 .border_b_1()
                 .border_color(alpha(fg, 0.06))
-                .child(div().flex().flex_col().gap(px(2.0)).child(div().child(title)).child(div().text_size(px(11.5)).text_color(alpha(fg, 0.55)).child(settings::description(title).to_string())))
+                .child(div().flex().flex_col().gap(px(2.0)).child(div().text_size(px(14.0)).child(title)).child(desc_el(title, fg, fg)))
                 .child(control)
                 .into_any_element()
         };
@@ -7077,6 +7268,109 @@ impl Workspace {
         out
     }
 
+    /// Settings' "Claude Code hooks", as the app's: whether Claude is here
+    /// and ours installed (asked of Claude, off the UI thread, once a page
+    /// opening); "Set up…" shows the exact change and only "Install" makes
+    /// it; "Remove" takes it out.
+    fn claude_hooks_rows(&mut self, query: &str, fg: u32, cx: &mut Context<Self>) -> Vec<(&'static str, gpui::AnyElement)> {
+        let mut rows = self.agent_hooks_rows(HookAgent::Claude, query, fg, cx);
+        rows.extend(self.agent_hooks_rows(HookAgent::Hermes, query, fg, cx));
+        rows
+    }
+
+    fn agent_hooks_rows(&mut self, which: HookAgent, query: &str, fg: u32, cx: &mut Context<Self>) -> Vec<(&'static str, gpui::AnyElement)> {
+        let (title, who, i) = (which.title(), which.who(), which.index());
+        let q = query.trim().to_lowercase();
+        if !(q.is_empty() || title.to_lowercase().contains(&q) || settings::description(title).to_lowercase().contains(&q)) {
+            return Vec::new();
+        }
+        if !self.hooks[i].asked {
+            self.hooks[i].asked = true;
+            self.claude_hooks_refresh(which, cx);
+        }
+        let accent = self.theme.accent;
+        let h = &self.hooks[i];
+        let note = h.note.clone().unwrap_or_else(|| match &h.status {
+            None => format!("Looking for {who}…"),
+            Some(None) => format!("{who} was not found on PATH."),
+            Some(Some(Err(e))) => format!("{who} could not say: {e}"),
+            Some(Some(Ok(true))) => "Installed.".into(),
+            Some(Some(Ok(false))) if h.preview_open => "This is what installing does:".into(),
+            Some(Some(Ok(false))) => "Not installed.".into(),
+        });
+        let installed = matches!(h.status, Some(Some(Ok(true))));
+        let claude_here = matches!(h.status, Some(Some(_)));
+        let mut control = div().flex().flex_col().gap(px(6.0)).child(
+            div().id(("hooks-note", i)).role(Role::Status).aria_label(SharedString::from(note.clone())).text_size(px(12.0)).text_color(alpha(fg, 0.7)).child(note),
+        );
+        if h.preview_open && !installed {
+            let preview = which.preview();
+            control = control.child(
+                div()
+                    .id(("hooks-preview", i))
+                    .role(Role::Note)
+                    .aria_label(SharedString::from(preview.clone()))
+                    .p(px(8.0))
+                    .rounded(px(4.0))
+                    .bg(alpha(fg, 0.08))
+                    .text_size(px(11.0))
+                    .font_family(self.theme.font_family.clone())
+                    .children(preview.lines().map(|l| div().child(SharedString::from(l.to_string()))).collect::<Vec<_>>()),
+            );
+        }
+        if claude_here && !h.busy {
+            let mut buttons = div().flex().gap(px(6.0));
+            if installed {
+                buttons = buttons.child(list_pill(format!("{}-{i}", "hooks-remove").into(), "Remove".into(), format!("{title}: Remove").into(), false, fg, accent).on_click(cx.listener(move |ws, _e, _w, cx| ws.claude_hooks_act(which, false, cx))));
+            } else {
+                buttons = buttons.child(list_pill(format!("{}-{i}", "hooks-setup").into(), "Set up…".into(), format!("{title}: Set up").into(), h.preview_open, fg, accent).on_click(cx.listener(move |ws, _e, _w, cx| {
+                    ws.hooks[i].preview_open = !ws.hooks[i].preview_open;
+                    ws.hooks[i].note = None;
+                    cx.notify();
+                })));
+                if h.preview_open {
+                    buttons = buttons.child(list_pill(format!("{}-{i}", "hooks-install").into(), "Install".into(), format!("{title}: Install").into(), false, fg, accent).on_click(cx.listener(move |ws, _e, _w, cx| ws.claude_hooks_act(which, true, cx))));
+                }
+            }
+            control = control.child(buttons);
+        }
+        vec![(title, list_row(title, fg, control.into_any_element()))]
+    }
+
+    fn claude_hooks_refresh(&mut self, which: HookAgent, cx: &mut Context<Self>) {
+        let i = which.index();
+        cx.spawn(async move |this, cx| {
+            let status = cx.background_executor().spawn(async move { which.installed() }).await;
+            trace(&format!("{}: {}", which.title(), match &status { None => "not found".into(), Some(Ok(i)) => format!("installed {i}"), Some(Err(e)) => format!("error {e}") }));
+            let _ = this.update(cx, |ws, cx| {
+                ws.hooks[i].status = Some(status);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn claude_hooks_act(&mut self, which: HookAgent, install: bool, cx: &mut Context<Self>) {
+        let i = which.index();
+        self.hooks[i].busy = true;
+        self.hooks[i].note = Some(if install { "Installing…" } else { "Removing…" }.into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let done = cx
+                .background_executor()
+                .spawn(async move { which.act(install) })
+                .await;
+            trace(&format!("{}: {} {}", which.title(), if install { "install" } else { "remove" }, match &done { Ok(()) => "ok".into(), Err(e) => format!("failed: {e}") }));
+            let _ = this.update(cx, |ws, cx| {
+                ws.hooks[i].busy = false;
+                ws.hooks[i].preview_open = false;
+                ws.hooks[i].note = done.err();
+                ws.claude_hooks_refresh(which, cx);
+            });
+        })
+        .detach();
+    }
+
     /// Settings → Diagnostics' "Where the logs are", as the app's: the
     /// folder, and a button that opens it.
     fn diagnostics_rows(&self, query: &str, fg: u32, cx: &mut Context<Self>) -> Vec<(&'static str, gpui::AnyElement)> {
@@ -7246,13 +7540,25 @@ impl Workspace {
         let hotkey_bad: Option<String> = page.hotkey_bad.as_ref().filter(|(_, at)| at.elapsed() < Duration::from_millis(2500)).map(|(t, _)| t.clone());
         let hotkey = (page.hotkey_capture, hotkey_bad.as_deref());
         let scroll = page.scroll.clone();
-        let flash = page.flash.filter(|(_, at)| at.elapsed() < Duration::from_millis(900)).map(|(g, _)| g);
+        // A jump opens the page that holds its section.
+        if let Some(section) = page.jump.take() {
+            page.pane = settings::group_of(section);
+            page.scroll.scroll_to_top_of_item(0);
+            trace(&format!("settings: jump {section} ({})", page.pane));
+        }
+        let pane = page.pane;
+        let searching = !query.trim().is_empty();
 
-        // The rows the search leaves, in the app's group and section order.
+        // The rows the search leaves, in the app's page and section order:
+        // every page's while searching, else the one on show.
         let mut children: Vec<gpui::AnyElement> = Vec::new();
-        let mut group_at = Vec::new();
         let mut shown_titles = Vec::new();
-        for (group, sections) in settings::GROUPS {
+        let mut counts: HashMap<&'static str, usize> = HashMap::new();
+        for (group, sub, sections) in settings::GROUPS {
+            if !searching && *group != pane {
+                continue;
+            }
+            let before = shown_titles.len();
             let mut group_rows: Vec<gpui::AnyElement> = Vec::new();
             for section in *sections {
                 let mut rows: Vec<&'static settings::Row> = settings::ROWS
@@ -7268,73 +7574,73 @@ impl Workspace {
                     "Diagnostics" => self.diagnostics_rows(&query, fg, cx),
                     _ => Vec::new(),
                 };
-                // Rows drawn here, after one of the section's: Templates and
-                // Workspaces after Default directory, the bar's three lists
-                // after Refresh (ms), as the app's.
+                // Rows drawn here, after one of the section's: custom themes
+                // after Theme, Templates and Workspaces after Default
+                // directory, the bar's three lists after Refresh (ms), as the
+                // app's.
                 let (after, mut presets_here) = match *section {
-                    "Appearance" => ("theme", Some(self.custom_theme_rows(&query, fg, bg, accent, editing.as_ref(), choosing, caret, cx))),
+                    "Theme" => ("theme", Some(self.custom_theme_rows(&query, fg, bg, accent, editing.as_ref(), choosing, caret, cx))),
                     "Sessions" => ("default_cwd", Some(self.preset_rows(&query, fg, bg, accent, editing.as_ref(), choosing, caret, cx))),
+                    "Agents" => ("agent_status", Some(self.claude_hooks_rows(&query, fg, cx))),
                     "Status bar" if config["status_bar"].as_bool().unwrap_or(true) => ("status_interval_ms", Some(self.status_list_rows(&query, fg, bg, accent, editing.as_ref(), choosing, caret, cx))),
                     _ => ("", None),
                 };
                 if rows.is_empty() && drawn.is_empty() && presets_here.as_ref().is_none_or(|p| p.is_empty()) {
                     continue;
                 }
-                if section != group {
-                    group_rows.push(div().pt(px(14.0)).pb(px(4.0)).text_size(px(13.0)).text_color(alpha(fg, 0.75)).child(*section).into_any_element());
-                }
+                let mut card: Vec<gpui::AnyElement> = Vec::new();
                 for row in rows {
                     shown_titles.push(row.title);
-                    group_rows.push(self_row(row, &config, &theme_default, &themes, editing.as_ref(), choosing, hotkey, caret, fg, bg, accent, cx));
-                    // Templates and Workspaces come after Default directory,
-                    // as the app's.
+                    card.push(self_row(row, &config, &theme_default, &themes, editing.as_ref(), choosing, hotkey, caret, fg, bg, accent, cx));
                     if row.key == after {
                         for (title, el) in presets_here.take().into_iter().flatten() {
                             shown_titles.push(title);
-                            group_rows.push(el);
+                            card.push(el);
                         }
                     }
                 }
-                {
-                    for (title, el) in presets_here.take().into_iter().flatten() {
-                        shown_titles.push(title);
-                        group_rows.push(el);
-                    }
+                for (title, el) in presets_here.take().into_iter().flatten() {
+                    shown_titles.push(title);
+                    card.push(el);
                 }
                 for (title, el) in drawn {
                     shown_titles.push(title);
-                    group_rows.push(el);
+                    card.push(el);
                 }
+                // A page's only section, named as the page, has no heading:
+                // the page title already says it.
+                if !(sections.len() == 1 && section == group) {
+                    group_rows.push(div().pt(px(14.0)).pb(px(6.0)).px(px(4.0)).text_size(px(12.0)).text_color(alpha(fg, 0.6)).child(*section).into_any_element());
+                }
+                group_rows.push(
+                    div()
+                        .id(SharedString::from(format!("settings-card-{section}")))
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(alpha(fg, 0.1))
+                        .bg(alpha(fg, 0.025))
+                        .px(px(18.0))
+                        .children(card)
+                        .into_any_element(),
+                );
             }
+            counts.insert(*group, shown_titles.len() - before);
             if group_rows.is_empty() {
                 continue;
             }
-            group_at.push((*group, children.len()));
             children.push(
                 div()
                     .id(SharedString::from(format!("settings-group-{group}")))
                     .role(Role::Heading)
                     .aria_label(SharedString::from(*group))
-                    .when(flash == Some(*group), |d| d.bg(alpha(accent, 0.22)).rounded(px(4.0)))
-                    .pt(px(18.0))
-                    .pb(px(6.0))
-                    .text_size(px(17.0))
+                    .when(!children.is_empty(), |d| d.pt(px(30.0)))
+                    .text_size(px(22.0))
                     .text_color(rgb(fg))
                     .child(*group)
                     .into_any_element(),
             );
+            children.push(div().pb(px(6.0)).text_size(px(13.0)).text_color(alpha(fg, 0.6)).child(*sub).into_any_element());
             children.extend(group_rows);
-        }
-        if let Some(page) = self.settings.as_mut() {
-            page.group_at = group_at.clone();
-            // A section: its group is what the list is indexed by.
-            if let Some(section) = page.jump.take() {
-                let g = settings::group_of(section);
-                if let Some((_, ix)) = group_at.iter().find(|(x, _)| *x == g) {
-                    page.scroll.scroll_to_top_of_item(*ix);
-                    trace(&format!("settings: jump {section} ({g})"));
-                }
-            }
         }
         static LAST: Mutex<String> = Mutex::new(String::new());
         let summary = format!("{query:?} shows {shown_titles:?}");
@@ -7345,51 +7651,39 @@ impl Workspace {
             }
         }
         let empty = shown_titles.is_empty();
-        // Scroll spy, as the app's: the tab of the group at the top of the
-        // list is lit.
-        let top = scroll.top_item();
-        let spy = group_at.iter().filter(|(_, ix)| *ix <= top).last().map(|(g, _)| *g);
-        static SPIED: Mutex<Option<&'static str>> = Mutex::new(None);
-        if let Ok(mut last) = SPIED.lock() {
-            if *last != spy {
-                if let Some(g) = spy {
-                    trace(&format!("settings: spy {g}"));
-                }
-                *last = spy;
-            }
-        }
 
-        let tabs = div().flex().flex_row().gap(px(4.0)).children(settings::GROUPS.iter().map(|(g, _)| {
+        // The sidebar: one entry per page, the one on show marked, and while
+        // searching how many matches each page has, dimmed where none.
+        let nav = div().flex().flex_col().gap(px(2.0)).children(settings::GROUPS.iter().map(|(g, _, _)| {
             let g = *g;
-            let present = group_at.iter().any(|(x, _)| *x == g);
-            let lit = spy == Some(g);
+            let n = counts.get(g).copied().unwrap_or(0);
+            let active = !searching && g == pane;
+            let dim = searching && n == 0;
             div()
                 .id(SharedString::from(format!("settings-tab-{g}")))
                 .role(Role::Tab)
                 .aria_label(SharedString::from(g))
-                .aria_selected(lit)
+                .aria_selected(active)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .h(px(34.0))
                 .px(px(10.0))
-                .py(px(4.0))
-                .rounded(px(4.0))
-                .text_color(alpha(fg, if present { 0.9 } else { 0.35 }))
-                .bg(alpha(fg, 0.06))
-                .when(lit, |d| d.bg(alpha(accent, 0.25)).text_color(rgb(fg)))
-                .hover(move |s| s.bg(alpha(fg, 0.14)))
+                .rounded(px(6.0))
+                .text_color(alpha(fg, if dim { 0.35 } else if active { 1.0 } else { 0.72 }))
+                .when(active, |d| d.bg(alpha(fg, 0.08)))
+                .hover(move |s| s.bg(alpha(fg, 0.08)))
                 .cursor_pointer()
-                .child(g)
+                .child(div().w(px(3.0)).h(px(14.0)).rounded(px(2.0)).when(active, |d| d.bg(rgb(accent))))
+                .child(div().flex_1().child(g))
+                .when(searching && n > 0, |d| d.child(div().text_size(px(11.0)).text_color(alpha(fg, 0.5)).child(n.to_string())))
                 .on_click(cx.listener(move |ws, _e, _w, cx| {
                     if let Some(p) = ws.settings.as_mut() {
-                        if let Some((_, ix)) = p.group_at.iter().find(|(x, _)| *x == g) {
-                            p.scroll.scroll_to_top_of_item(*ix);
-                            p.flash = Some((g, Instant::now()));
-                            trace(&format!("settings: jump {g}"));
-                            // The flash goes by itself.
-                            cx.spawn(async move |this, cx| {
-                                cx.background_executor().timer(Duration::from_millis(950)).await;
-                                let _ = this.update(cx, |_ws, cx| cx.notify());
-                            })
-                            .detach();
-                        }
+                        p.pane = g;
+                        p.query = field::Field::default();
+                        p.scroll.scroll_to_top_of_item(0);
+                        trace(&format!("settings: page {g}"));
                     }
                     cx.notify();
                 }))
@@ -7400,14 +7694,14 @@ impl Workspace {
             .aria_label(SharedString::from(format!("Search settings: {query}")))
             .px(px(10.0))
             .py(px(6.0))
-            .rounded(px(5.0))
+            .rounded(px(6.0))
             .border_1()
-            .border_color(alpha(accent, 0.6))
+            .border_color(alpha(fg, 0.15))
             .bg(alpha(fg, 0.04))
             .text_color(rgb(fg))
             .cursor(gpui::CursorStyle::IBeam)
             // The search has the keys unless a row's field is being typed in.
-            .child(query_field.element("Search settings…", editing.is_none() && self.blink_on(), field_look(fg, accent)))
+            .child(query_field.element("Search settings", editing.is_none() && self.blink_on(), field_look(fg, accent)))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|ws, e: &gpui::MouseDownEvent, _w, cx| {
                 ws.commit_setting_edit(cx);
                 if let Some(p) = ws.settings.as_mut() {
@@ -7416,26 +7710,27 @@ impl Workspace {
                 ws.blink_at = Instant::now();
                 cx.notify();
             }));
-        div()
-            .id("settings-page")
-            .font_family(ui_font(&self.theme))
-            .role(Role::Dialog)
-            .aria_label("Settings")
-            .size_full()
+        let side = div()
+            .id("settings-side")
+            .role(Role::Navigation)
+            .aria_label("Settings pages")
+            .w(px(232.0))
+            .flex_none()
             .flex()
             .flex_col()
-            .bg(alpha(bg, 0.97))
-            .text_color(rgb(fg))
-            .text_size(px(13.0))
-            .px(px(28.0))
-            .py(px(16.0))
             .gap(px(10.0))
+            .px(px(12.0))
+            .py(px(18.0))
+            .border_r_1()
+            .border_color(alpha(fg, 0.1))
+            .overflow_y_scroll()
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .child(div().flex_1().text_size(px(20.0)).child("Settings"))
+                    .pl(px(10.0))
+                    .child(div().flex_1().text_size(px(17.0)).child("Settings"))
                     .child(
                         div()
                             .id("settings-close")
@@ -7448,19 +7743,42 @@ impl Workspace {
                     ),
             )
             .child(search)
-            .child(tabs)
+            .child(nav);
+        div()
+            .id("settings-page")
+            .font_family(ui_font(&self.theme))
+            .role(Role::Dialog)
+            .aria_label("Settings")
+            .size_full()
+            .flex()
+            .flex_row()
+            .bg(alpha(bg, 0.97))
+            .text_color(rgb(fg))
+            .text_size(px(13.0))
+            .child(side)
             .child(
                 div()
                     .id("settings-list")
                     .role(Role::List)
                     .aria_label("Settings list")
                     .flex_1()
-                    .min_h_0()
+                    .min_w_0()
                     .overflow_y_scroll()
                     .track_scroll(&scroll)
-                    .on_scroll(cx.listener(|_ws, _e, _w, cx| cx.notify()))
-                    .children(children)
-                    .when(empty, |d| d.child(div().pt(px(20.0)).text_color(alpha(fg, 0.5)).child("Nothing here matches."))),
+                    .child(
+                        div().w_full().flex().flex_row().justify_center().child(
+                            div()
+                                .w_full()
+                                .max_w(px(780.0))
+                                .px(px(36.0))
+                                .pt(px(26.0))
+                                .pb(px(56.0))
+                                .flex()
+                                .flex_col()
+                                .children(children)
+                                .when(empty, |d| d.child(div().pt(px(20.0)).text_color(alpha(fg, 0.5)).child("Nothing here matches."))),
+                        ),
+                    ),
             )
             .into_any_element()
     }
@@ -8818,6 +9136,7 @@ impl Render for Workspace {
             }
         }
         self.viewport = window.viewport_size();
+        self.mark_agents_seen(window);
         let theme = self.theme.clone();
         let strip = self.title_strip(window, cx);
         let content = self.tabs.get(self.active).map(|t| (t.id, t.focused, t.layout.clone()));
@@ -9316,6 +9635,7 @@ fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut 
                 user_closed: Default::default(),
                 tab_armed: None,
                 wsl: false,
+                hooks: Default::default(),
                 viewport: gpui::size(px(1100.0), px(720.0)),
             };
             trace(&format!("window number {number}"));
@@ -9384,6 +9704,20 @@ fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut 
             cx.spawn(async move |this, cx| {
                 let found = cx.background_executor().spawn(async { chrome::wsl_available() }).await;
                 let _ = this.update(cx, |ws, _| ws.wsl = found);
+            })
+            .detach();
+            // The window coming to the front is when a finished agent in its
+            // tab counts as seen: redraw, which marks it.
+            cx.observe_window_activation(window, |_, _w, cx| cx.notify()).detach();
+            // An agent's state changed: redraw the badges, and a finish in
+            // front of the person is seen as it happens.
+            cx.spawn(async move |this, cx| {
+                let changes = agents::changes();
+                while changes.recv_async().await.is_ok() {
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
             })
             .detach();
             // Auto-titles, every two minutes (GTPROTO_AI_TICK_MS for checks).

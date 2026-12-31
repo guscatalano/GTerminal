@@ -48,7 +48,7 @@ jobs:
         run: node tests/run-node.mjs
 
       - name: Build daemon (debug, used by E2E suites)
-        run: cargo build --manifest-path src-tauri/Cargo.toml
+        run: cargo build --manifest-path src-tauri/Cargo.toml --workspace
 
       - name: Lifecycle E2E suite
         run: pwsh -NoProfile -File tests/lifecycle.ps1
@@ -142,6 +142,11 @@ jobs:
       - name: Build MSI + NSIS bundles
         run: npx tauri build --bundles msi,nsis
 
+      - name: Build the agent reporter
+        # gterminal-core's program, which Claude's hooks run for agent
+        # status: not part of the app's own build. The MSIX carries it.
+        run: cargo build --release --manifest-path src-tauri/Cargo.toml -p gterminal-core --bin gterminal-report
+
       - name: 'Build the GPUI window (opt-in "Window engine: New")'
         # Its own workspace and its own pinned toolchain (rust-toolchain.toml
         # there): installed explicitly, not left to rustup's auto-install.
@@ -154,7 +159,7 @@ jobs:
           cargo test --release
 
       - name: Package signed MSIX
-        run: pwsh -NoProfile -File tools/make-msix.ps1
+        run: pwsh -NoProfile -File tools/make-msix.ps1 -ReportExe src-tauri/target/release/gterminal-report.exe
 
       - name: Publish release
         uses: softprops/action-gh-release@v3

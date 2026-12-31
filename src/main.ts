@@ -47,8 +47,10 @@ import {
 } from "./restore";
 import type { SessionState } from "./restore";
 import { webglEvictions, WEBGL_MAX_LIVE } from "./webglbudget";
+import { agentBadge, agentStatusEnabled, mostUrgent, shouldMarkSeen, type AgentInfo } from "./agents";
 import { nextExpiryRefresh } from "./expiry";
 import { gearTarget, whenPresent } from "./settingsjump";
+import { isOnOff, splitDesc } from "./settingstext";
 import { SHORTCUTS } from "./shortcuts";
 import { daemonAction, shellsAtRisk, daemonNotice } from "./daemon";
 import { normalizeCloseMode, CLOSE_CHOICES } from "./closebehavior";
@@ -134,6 +136,8 @@ interface Tab {
   label: HTMLElement;
   icon: HTMLElement;
   shellB: HTMLElement;
+  /// What a coding agent in this session is doing (agents.ts).
+  agentB: HTMLElement;
   webgl?: WebglAddon;
   /// Recovery back onto WebGL after a context loss: how many attempts the
   /// current run of losses has made (for backoff), and the pending retry
@@ -276,6 +280,8 @@ interface AppConfig {
   cursor_blink?: boolean;
   ctrl_v_paste?: boolean;
   ctrl_f_find?: boolean;
+  /// Badges for what coding agents in each tab are doing (docs/agent-status.md).
+  agent_status?: boolean;
   /// What the right button does in a pane: "menu" (default) or "paste",
   /// which is what conhost's QuickEdit and Windows Terminal both do.
   right_click?: string;
@@ -3168,7 +3174,61 @@ function renderLayout(key: number) {
 
 /// Ring the focused pane, but only when there is more than one to tell
 /// apart — a lone pane with a highlight border just looks like chrome.
+// ── agent status ────────────────────────────────────────────────────────
+// What coding agents in the sessions say they are doing, as the daemon
+// pushes it (docs/agent-status.md). Rules in agents.ts.
+const agentInfo = new Map<number, AgentInfo>();
+
+/// Redraw every tab's agent badge. A tab shows its most urgent pane, so a
+/// blocked agent in a side pane is not hidden by a working one in front.
+function renderAgentBadges() {
+  const enabled = agentStatusEnabled(config);
+  const byTab = new Map<number, Array<AgentInfo | undefined>>();
+  for (const id of tabs.keys()) {
+    const key = paneTab.get(id) ?? id;
+    const list = byTab.get(key) ?? [];
+    list.push(agentInfo.get(id));
+    byTab.set(key, list);
+  }
+  for (const [key, infos] of byTab) {
+    const el = tabs.get(key)?.agentB;
+    if (!el) continue;
+    const b = agentBadge(mostUrgent(infos), enabled);
+    // Only touched on change: the strip relayouts on every write.
+    const cls = b ? `tab-agent ${b.cls}` : "tab-agent";
+    if (el.className !== cls) el.className = cls;
+    if (el.hidden !== !b) el.hidden = !b;
+    if (b && el.textContent !== b.glyph) el.textContent = b.glyph;
+    const label = b?.label ?? "";
+    if (el.title !== label) {
+      el.title = label;
+      el.setAttribute("aria-label", label);
+      // What the badge says, in the log: the visual scene reads it, and so
+      // can anyone asking why a tab did or did not change.
+      logUi("agent.badge", { id: key, label });
+    }
+  }
+}
+
+/// Tell the daemon which finished agents have now been seen: every pane of
+/// the tab in front of the person, when the window itself is in front.
+function markAgentsSeen() {
+  if (activeId === null) return;
+  const key = paneTab.get(activeId) ?? activeId;
+  const where = { visible: document.visibilityState === "visible", focused: document.hasFocus() };
+  for (const [id, info] of agentInfo) {
+    const active = (paneTab.get(id) ?? id) === key;
+    if (shouldMarkSeen(info, agentStatusEnabled(config), { active, ...where })) {
+      invoke("agent_seen", { id }).catch(() => {});
+    }
+  }
+}
+
+window.addEventListener("focus", () => markAgentsSeen());
+document.addEventListener("visibilitychange", () => markAgentsSeen());
+
 function markFocus(key: number) {
+  markAgentsSeen();
   const focused = focusedOf(key);
   const many = isSplit(key);
   for (const leaf of leavesOf(treeOf(key))) {
@@ -5687,6 +5747,9 @@ async function createTab(
   const dot = document.createElement("span");
   dot.className = "tab-dot";
   dot.hidden = true;
+  const agentB = document.createElement("span");
+  agentB.className = "tab-agent";
+  agentB.hidden = true;
   const label = document.createElement("span");
   label.className = "tab-label";
   label.textContent = titleOf(id);
@@ -5704,7 +5767,7 @@ async function createTab(
   const resize = document.createElement("span");
   resize.className = "tab-resize";
   resize.title = "Drag to resize this tab — double-click to reset";
-  button.append(shellB, icon, dot, label, splitBadge, hide, close, resize);
+  button.append(shellB, icon, agentB, dot, label, splitBadge, hide, close, resize);
   applyTabWidth(button, id);
   // A split pane still gets a button — it may inherit the tab later, via
   // retagTab — but only a tab owner's button lives in the strip.
@@ -5721,7 +5784,7 @@ async function createTab(
     tabFocus.set(id, id);
   }
 
-  const tab: Tab = { id, term, fit, pane, button, label, icon, shellB, webgl, search, blocks };
+  const tab: Tab = { id, term, fit, pane, button, label, icon, shellB, agentB, webgl, search, blocks };
   guardWebglContext(tab);
   // The oldest open report about this terminal is that a full-screen
   // program "gets stuck on old output" - it repaints and the screen keeps
@@ -6912,54 +6975,56 @@ const settingsSearch = document.getElementById("settings-search") as HTMLInputEl
 // only matches on its own text.
 function filterSettings() {
   const q = settingsSearch.value.trim().toLowerCase();
-  const kids = Array.from(settingsList.children) as HTMLElement[];
-  let section = "";
-  let group = "";
-  let sectionEl: HTMLElement | null = null;
-  let groupEl: HTMLElement | null = null;
-  let sectionHasHit = false;
-  let groupHasHit = false;
-  const closeSection = () => {
-    if (sectionEl) sectionEl.hidden = !sectionHasHit;
-  };
-  const closeGroup = () => {
-    if (groupEl) groupEl.hidden = !groupHasHit;
-  };
-  for (const el of kids) {
-    if (el.classList.contains("settings-group-title")) {
-      closeSection();
-      closeGroup();
-      group = (el.textContent ?? "").toLowerCase();
-      groupEl = el;
-      groupHasHit = false;
-      section = "";
-      sectionEl = null;
-      sectionHasHit = false;
-      continue;
+  const searching = !!q;
+  const hits = new Map<string, number>();
+  for (const pane of Array.from(settingsList.querySelectorAll<HTMLElement>(".settings-pane"))) {
+    const name = pane.dataset.pane ?? "";
+    let paneHits = 0;
+    let section = "";
+    let sectionEl: HTMLElement | null = null;
+    let sectionHit = false;
+    const closeSection = () => {
+      if (sectionEl) sectionEl.hidden = !sectionHit;
+    };
+    for (const el of Array.from(pane.children) as HTMLElement[]) {
+      if (el.classList.contains("settings-pane-title") || el.classList.contains("settings-pane-sub")) continue;
+      if (el.classList.contains("settings-section-title")) {
+        closeSection();
+        section = (el.textContent ?? "").toLowerCase();
+        sectionEl = el;
+        sectionHit = false;
+        continue;
+      }
+      const rows = el.classList.contains("settings-card") ? (Array.from(el.children) as HTMLElement[]) : [el];
+      let cardHit = false;
+      for (const row of rows) {
+        // The whole description, not just the sentence on show.
+        const text = [row.dataset.search ?? "", row.textContent ?? "", section, name].join(" ").toLowerCase();
+        const hit = !q || text.includes(q);
+        row.hidden = !hit;
+        if (hit) {
+          cardHit = true;
+          paneHits++;
+        }
+      }
+      if (el !== rows[0]) el.hidden = !cardHit;
+      if (cardHit) sectionHit = true;
     }
-    if (el.classList.contains("settings-section-title")) {
-      closeSection();
-      section = (el.textContent ?? "").toLowerCase();
-      sectionEl = el;
-      sectionHasHit = false;
-      continue;
-    }
-    const text = ((el.textContent ?? "") + " " + section + " " + group).toLowerCase();
-    const hit = !q || text.includes(q);
-    el.hidden = !hit;
-    if (hit) {
-      sectionHasHit = true;
-      groupHasHit = true;
-    }
+    closeSection();
+    hits.set(name, paneHits);
+    pane.hidden = searching ? paneHits === 0 : name !== settingsPane;
   }
-  closeSection();
-  closeGroup();
-  // Keep the tabs in step: a group with nothing left to show dims its tab.
+  // The sidebar in step: the page on show, and while searching how many
+  // matches each page has, dimmed where it has none.
   const tabbar = document.getElementById("settings-tabs");
   if (tabbar) {
     for (const tab of Array.from(tabbar.children) as HTMLElement[]) {
-      const g = document.getElementById(groupAnchor(tab.textContent ?? ""));
-      tab.classList.toggle("dim", !!g && g.hidden);
+      const name = tab.dataset.pane ?? "";
+      const n = hits.get(name) ?? 0;
+      tab.classList.toggle("active", !searching && name === settingsPane);
+      tab.classList.toggle("dim", searching && n === 0);
+      const count = tab.querySelector(".settings-tab-count");
+      if (count) count.textContent = searching && n ? String(n) : "";
     }
   }
 }
@@ -7041,9 +7106,14 @@ function openSettings(jumpTo?: string) {
   whenPresent(
     () => (settingsOpen() ? document.getElementById(sectionAnchor(jumpTo)) : null),
     (at) => {
-      at.scrollIntoView({ block: "start" });
-      at.classList.add("settings-section-found");
-      window.setTimeout(() => at.classList.remove("settings-section-found"), 1400);
+      const pane = at.closest<HTMLElement>(".settings-pane");
+      if (pane?.dataset.pane) showSettingsPane(pane.dataset.pane);
+      // A section that is its page's only one has no heading on show:
+      // land on the page's title instead.
+      const target = at.classList.contains("settings-section-same") && pane ? (pane.querySelector<HTMLElement>(".settings-pane-title") ?? at) : at;
+      target.scrollIntoView({ block: "start" });
+      target.classList.add("settings-section-found");
+      window.setTimeout(() => target.classList.remove("settings-section-found"), 1400);
     },
     (fn, ms) => void window.setTimeout(fn, ms)
   );
@@ -8326,6 +8396,7 @@ async function updateLiveInfo() {
       tab.label.textContent = label;
     }
   }
+  renderAgentBadges();
   renderSidebar(sessions);
 }
 
@@ -8839,8 +8910,10 @@ function settingsSection(title: string): HTMLElement {
   h.className = "settings-section-title";
   h.textContent = title;
   // Addressable, so something elsewhere in the window can send you to
-  // the setting it is about instead of to the top of a long page.
-  h.id = sectionAnchor(title);
+  // the setting it is about instead of to the top of a long page. A
+  // section built in more than one run keeps the first run's id; the
+  // regroup merges the runs.
+  if (!document.getElementById(sectionAnchor(title))) h.id = sectionAnchor(title);
   settingsList.appendChild(h);
   return h;
 }
@@ -8851,45 +8924,71 @@ function sectionAnchor(title: string): string {
   return "settings-at-" + title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 }
 
-/// The settings page in five groups instead of thirteen sections in one
-/// wall. Each group is a tab across the top; clicking one jumps to it, and
-/// the active tab follows the scroll. The sections are still built in their
-/// own order below — this only says which group each lands in, so a section
-/// added without a home here still appears (in an "Other" group at the end)
+/// The settings page as a sidebar of pages, one shown at a time. Each page
+/// gathers the sections named here; sections are still built in their own
+/// order below, and this only says which page each lands in, so a section
+/// added without a home here still appears (on an "Other" page at the end)
 /// rather than vanishing. Keep the names matching the settingsSection()
-/// titles exactly; the reorder matches on them.
-const SETTINGS_GROUPS: Array<{ name: string; sections: string[] }> = [
-  { name: "Appearance", sections: ["Appearance", "Tab titles", "AI titles", "Status bar", "Weather"] },
-  { name: "Terminal", sections: ["Keyboard and input", "Sessions"] },
-  { name: "Window", sections: ["Window"] },
-  { name: "Remote control", sections: ["Remote control"] },
-  { name: "System", sections: ["Updates", "Keyboard shortcuts", "Diagnostics", "About"] },
+/// titles exactly; the regroup matches on them. A section named the same as
+/// its page alone (Terminal, Agents) does not repeat the name as a heading.
+const SETTINGS_GROUPS: Array<{ name: string; sub: string; sections: string[] }> = [
+  { name: "Appearance", sub: "Theme, type and background.", sections: ["Theme", "Text", "Background"] },
+  { name: "Tabs & titles", sub: "What tabs look like and what they are called.", sections: ["Tabs", "Tab titles", "AI titles"] },
+  { name: "Terminal", sub: "How output is drawn and what you can click in it.", sections: ["Terminal"] },
+  { name: "Input & clipboard", sub: "Keys, the mouse and pasting.", sections: ["Keys", "Mouse", "Paste"] },
+  { name: "Agents", sub: "A mark on the tab saying what a coding agent is doing.", sections: ["Agents"] },
+  { name: "Notifications", sub: "When GTerminal tells you something has finished.", sections: ["Notifications"] },
+  { name: "Sessions", sub: "New terminals, templates and history.", sections: ["Sessions"] },
+  { name: "Window", sub: "Closing, restoring and the summon hotkey.", sections: ["Window"] },
+  { name: "Status bar", sub: "The strip along the bottom of the window.", sections: ["Status bar", "Weather"] },
+  { name: "Remote control", sub: "Use this window from another device.", sections: ["Remote control"] },
+  { name: "Keyboard shortcuts", sub: "Every shortcut in one list.", sections: ["Keyboard shortcuts"] },
+  { name: "Updates & about", sub: "Version, updates and diagnostics.", sections: ["Updates", "Diagnostics", "About"] },
 ];
 
 function groupAnchor(name: string): string {
   return "settings-group-" + name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 }
 
-/// Reorder the flat settings list into the five groups, inserting a group
-/// heading before each. Runs once after the page is built, over whatever
-/// settingsSection() left behind: a run of a section title and the rows
-/// under it, up to the next title. A section named the same as its group
-/// (Window, Remote control) drops its own sub-title, so the group heading
-/// does not say the same word twice.
+/// The page on show while nothing is searched for. Kept across rebuilds (a
+/// theme change rebuilds the page) so the page you were on stays put.
+let settingsPane = SETTINGS_GROUPS[0].name;
+
+/// The list as it was built, flat: section headings and the rows under
+/// them, in order. Undoes a previous regroup, so regrouping again (Updates
+/// arrives after an async call) starts from the same flat run.
+function flatSettingsItems(): HTMLElement[] {
+  const out: HTMLElement[] = [];
+  const walk = (el: HTMLElement) => {
+    if (el.classList.contains("settings-pane") || el.classList.contains("settings-card")) {
+      for (const k of Array.from(el.children) as HTMLElement[]) walk(k);
+    } else if (!el.classList.contains("settings-pane-title") && !el.classList.contains("settings-pane-sub")) {
+      out.push(el);
+    }
+  };
+  for (const k of Array.from(settingsList.children) as HTMLElement[]) walk(k);
+  return out;
+}
+
+/// Regroup the flat list into pages: a title and a line about the page,
+/// then each section as a small heading over a card of its rows. A section
+/// built in more than one run (Terminal's rows come from three places)
+/// is one section here.
 function groupSettingsList() {
-  const kids = Array.from(settingsList.children) as HTMLElement[];
-  // Split into chunks keyed by section title: [titleEl, ...rows].
   const chunks = new Map<string, HTMLElement[]>();
   const seen: string[] = [];
   const leading: HTMLElement[] = []; // anything before the first title
   let cur: HTMLElement[] | null = null;
-  let curTitle = "";
-  for (const el of kids) {
+  for (const el of flatSettingsItems()) {
     if (el.classList.contains("settings-section-title")) {
-      curTitle = (el.textContent ?? "").trim();
-      cur = [el];
-      chunks.set(curTitle.toLowerCase(), cur);
-      seen.push(curTitle);
+      const title = (el.textContent ?? "").trim();
+      const key = title.toLowerCase();
+      cur = chunks.get(key) ?? null;
+      if (!cur) {
+        cur = [el];
+        chunks.set(key, cur);
+        seen.push(title);
+      }
     } else if (cur) {
       cur.push(el);
     } else {
@@ -8900,84 +8999,81 @@ function groupSettingsList() {
   const frag = document.createDocumentFragment();
   for (const el of leading) frag.appendChild(el);
   const placed = new Set<string>();
-  const addGroup = (name: string, sections: string[]) => {
+  const addPane = (name: string, sub: string, sections: string[]) => {
     const present = sections.filter((s) => chunks.has(s.toLowerCase()));
     if (!present.length) return;
-    const head = document.createElement("div");
-    head.className = "settings-group-title";
-    head.textContent = name;
-    head.id = groupAnchor(name);
-    frag.appendChild(head);
+    const pane = document.createElement("section");
+    pane.className = "settings-pane";
+    pane.dataset.pane = name;
+    pane.id = groupAnchor(name);
+    const h = document.createElement("h2");
+    h.className = "settings-pane-title";
+    h.textContent = name;
+    pane.appendChild(h);
+    if (sub) {
+      const p = document.createElement("div");
+      p.className = "settings-pane-sub";
+      p.textContent = sub;
+      pane.appendChild(p);
+    }
     for (const sec of present) {
       const key = sec.toLowerCase();
       placed.add(key);
       const [title, ...rows] = chunks.get(key)!;
-      // Don't repeat the group's own name as a sub-heading under it.
-      if (key !== name.toLowerCase()) frag.appendChild(title);
-      for (const r of rows) frag.appendChild(r);
+      // Kept in the page either way, as the target of a jump to it.
+      title.classList.toggle("settings-section-same", present.length === 1 && key === name.toLowerCase());
+      pane.appendChild(title);
+      const card = document.createElement("div");
+      card.className = "settings-card";
+      for (const r of rows) card.appendChild(r);
+      pane.appendChild(card);
     }
+    frag.appendChild(pane);
   };
-  for (const g of SETTINGS_GROUPS) addGroup(g.name, g.sections);
-  // A section nobody claimed still gets shown, under a catch-all, so
+  for (const g of SETTINGS_GROUPS) addPane(g.name, g.sub, g.sections);
+  // A section nobody claimed still gets shown, on a catch-all page, so
   // forgetting to file a new one here is a visible slip, not a lost row.
   const orphans = seen.filter((t) => !placed.has(t.toLowerCase()));
-  if (orphans.length) addGroup("Other", orphans);
+  if (orphans.length) addPane("Other", "", orphans);
 
   settingsList.replaceChildren(frag);
 }
 
-/// The row of group tabs above the list. Each jumps to its group, and the
-/// one whose group is at the top of the scroll is the one highlighted, so
-/// scrolling and clicking agree about where you are. Positions are read
-/// from getBoundingClientRect rather than offsetTop so the maths does not
-/// depend on which ancestor happens to be the offset parent, and the sticky
-/// search box plus the tab bar are subtracted so a jumped-to heading lands
-/// below them rather than under them.
+function settingsScroller(): HTMLElement | null {
+  return document.querySelector<HTMLElement>("#settings-page .settings-main");
+}
+
+/// Show one page: the sidebar's click, and a jump from elsewhere. Clears a
+/// search, since a search shows every page's matches instead.
+function showSettingsPane(name: string) {
+  settingsPane = name;
+  settingsSearch.value = "";
+  filterSettings();
+  const scroller = settingsScroller();
+  if (scroller) scroller.scrollTop = 0;
+}
+
+/// The sidebar: one entry per page. Which is active, and the match counts
+/// while searching, are kept by filterSettings().
 function buildSettingsTabs() {
   const bar = document.getElementById("settings-tabs");
-  const scroller = document.getElementById("settings-page");
-  if (!bar || !scroller) return;
+  if (!bar) return;
   bar.innerHTML = "";
-  const searchbar = document.querySelector("#settings-page .settings-searchbar") as HTMLElement | null;
-  // Stick the tabs right under the search box, measured rather than
-  // guessed: a hard-coded offset drifts the moment the box's font or
-  // padding changes and leaves a gap or an overlap. Only when it has a
-  // real height — a settings page built while hidden measures as zero, and
-  // the CSS fallback covers that.
-  if (searchbar && searchbar.offsetHeight > 0) bar.style.top = `${searchbar.offsetHeight}px`;
-  const headerH = () => (searchbar?.offsetHeight ?? 0) + bar.offsetHeight;
-  const groupTop = (anchor: string) => {
-    const el = document.getElementById(anchor);
-    if (!el) return Infinity;
-    return el.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
-  };
-  const tabs: Array<{ el: HTMLButtonElement; anchor: string }> = [];
-  for (const g of SETTINGS_GROUPS) {
-    const anchor = groupAnchor(g.name);
-    if (!document.getElementById(anchor)) continue; // group had no sections
+  const names = (Array.from(settingsList.querySelectorAll<HTMLElement>(".settings-pane")).map((p) => p.dataset.pane ?? ""));
+  if (!names.includes(settingsPane) && names.length) settingsPane = names[0];
+  for (const name of names) {
     const tab = document.createElement("button");
     tab.className = "settings-tab";
     tab.type = "button";
-    tab.textContent = g.name;
-    tab.addEventListener("click", () => {
-      const at = groupTop(anchor);
-      if (Number.isFinite(at)) {
-        scroller.scrollTo({ top: Math.max(0, scroller.scrollTop + at - headerH() - 6), behavior: "smooth" });
-      }
-    });
+    tab.dataset.pane = name;
+    const label = document.createElement("span");
+    label.textContent = name;
+    const count = document.createElement("span");
+    count.className = "settings-tab-count";
+    tab.append(label, count);
+    tab.addEventListener("click", () => showSettingsPane(name));
     bar.appendChild(tab);
-    tabs.push({ el: tab, anchor });
   }
-  const spy = () => {
-    const cutoff = headerH() + 14;
-    let active = 0;
-    tabs.forEach((t, i) => {
-      if (groupTop(t.anchor) <= cutoff) active = i;
-    });
-    tabs.forEach((t, i) => t.el.classList.toggle("active", i === active));
-  };
-  scroller.onscroll = spy;
-  spy();
 }
 
 /// "Is the – button even there?" — a question the settings page can
@@ -9025,6 +9121,7 @@ function settingsRow_TabHide() {
 function settingRow(title: string, desc: string, control: HTMLElement) {
   const row = document.createElement("div");
   row.className = "setting";
+  row.dataset.search = `${title} ${desc}`;
   const meta = document.createElement("div");
   meta.className = "setting-meta";
   const t = document.createElement("div");
@@ -9034,11 +9131,116 @@ function settingRow(title: string, desc: string, control: HTMLElement) {
   if (desc) {
     const d = document.createElement("div");
     d.className = "setting-desc";
-    d.textContent = desc;
+    const { lead, rest } = splitDesc(desc);
+    const text = document.createElement("span");
+    text.textContent = lead;
+    d.appendChild(text);
+    if (rest) {
+      const more = document.createElement("button");
+      more.type = "button";
+      more.className = "setting-more";
+      more.textContent = "More";
+      more.setAttribute("aria-expanded", "false");
+      more.addEventListener("click", () => {
+        const open = more.getAttribute("aria-expanded") !== "true";
+        text.textContent = open ? desc : lead;
+        more.textContent = open ? "Less" : "More";
+        more.setAttribute("aria-expanded", String(open));
+      });
+      d.append(" ", more);
+    }
     meta.appendChild(d);
+  }
+  if (control instanceof HTMLSelectElement && isOnOff(Array.from(control.options, (o) => o.value))) {
+    control = asSwitch(control, title);
   }
   row.append(meta, control);
   settingsList.appendChild(row);
+}
+
+/// An On/Off select drawn as a switch. The select stays, hidden, and is what
+/// the switch sets and listens to, so code that reads or changes it later
+/// works as before.
+function asSwitch(sel: HTMLSelectElement, label: string): HTMLElement {
+  const wrap = document.createElement("div");
+  wrap.className = "set-switch-wrap";
+  const sw = document.createElement("button");
+  sw.type = "button";
+  sw.className = "set-switch";
+  sw.setAttribute("role", "switch");
+  sw.setAttribute("aria-label", label);
+  const sync = () => sw.setAttribute("aria-checked", String(sel.value === "on"));
+  sw.addEventListener("click", () => {
+    sel.value = sel.value === "on" ? "off" : "on";
+    sel.dispatchEvent(new Event("change"));
+    sync();
+  });
+  sel.addEventListener("change", sync);
+  sel.hidden = true;
+  wrap.append(sel, sw);
+  sync();
+  return wrap;
+}
+
+/// Settings' install / remove for an agent's hooks (Claude Code's, Hermes
+/// Agent's). Installing first shows the exact change (files written,
+/// commands run) and waits for a second click; nothing is done on the first.
+function agentHooksControl(agent: "claude" | "hermes"): HTMLElement {
+  const who = agent === "claude" ? "Claude Code" : "Hermes Agent";
+  const box = document.createElement("div");
+  box.className = "claude-hooks";
+  const note = document.createElement("div");
+  note.className = "setting-desc";
+  note.setAttribute("role", "status");
+  note.textContent = `Looking for ${who}…`;
+  const btn = document.createElement("button");
+  btn.className = "set-btn";
+  btn.hidden = true;
+  const confirm = document.createElement("button");
+  confirm.className = "set-btn";
+  confirm.textContent = "Install";
+  confirm.hidden = true;
+  const pre = document.createElement("pre");
+  pre.className = "claude-hooks-preview";
+  pre.hidden = true;
+  type Status = { found: boolean; installed: boolean; error?: string; preview: string };
+  let st: Status | null = null;
+  const show = (s: Status) => {
+    st = s;
+    pre.hidden = true;
+    confirm.hidden = true;
+    pre.textContent = s.preview;
+    if (!s.found) {
+      note.textContent = `${who} was not found on PATH.`;
+      btn.hidden = true;
+    } else {
+      note.textContent = s.error ? `${who} could not say: ${s.error}` : s.installed ? "Installed." : "Not installed.";
+      btn.hidden = false;
+      btn.textContent = s.installed ? "Remove" : "Set up…";
+    }
+  };
+  const refresh = () =>
+    invoke<Status>(`${agent}_hooks_status`).then(show, (e) => (note.textContent = String(e)));
+  const act = (cmd: string, doing: string) => {
+    btn.disabled = confirm.disabled = true;
+    note.textContent = doing;
+    invoke(cmd)
+      .then(refresh, (e) => (note.textContent = String(e)))
+      .finally(() => (btn.disabled = confirm.disabled = false));
+  };
+  btn.addEventListener("click", () => {
+    if (!st) return;
+    if (st.installed) act(`${agent}_hooks_remove`, "Removing…");
+    else {
+      pre.hidden = !pre.hidden;
+      confirm.hidden = pre.hidden;
+      note.textContent = pre.hidden ? "Not installed." : "This is what installing does:";
+    }
+  });
+  confirm.addEventListener("click", () => act(`${agent}_hooks_install`, "Installing…"));
+  box.append(note, pre, btn, confirm);
+  void refresh();
+  return box;
 }
 
 // ── updates ─────────────────────────────────────────────────────────────
@@ -9661,6 +9863,15 @@ async function buildUpdatesSection() {
     return;
   }
   settingsSection("Updates");
+  // Built after the page was grouped: file it on its page once the rows
+  // below are in. A microtask, so it runs whichever way the section ends -
+  // a Store install returns early - and before the next await, so a jump
+  // waiting on its heading (polled on a timer) finds it on its page.
+  queueMicrotask(() => {
+    groupSettingsList();
+    buildSettingsTabs();
+    filterSettings();
+  });
 
   const where = document.createElement("div");
   where.className = "setting-status";
@@ -9842,7 +10053,7 @@ async function installVersion(v: UpdateVersion, btn: HTMLButtonElement) {
 
 function buildSettingsPage() {
   // Conditional rows rebuild the page; keep the scroll position stable.
-  const scroller = document.getElementById("settings-page")!;
+  const scroller = settingsScroller()!;
   const scrollAt = scroller.scrollTop;
   settingsList.innerHTML = "";
   const changed = () => {
@@ -9887,7 +10098,7 @@ function buildSettingsPage() {
     return wrap;
   };
 
-  settingsSection("Appearance");
+  settingsSection("Theme");
 
   const themeSel = mkThemeSelect(
     themeKey,
@@ -10017,6 +10228,7 @@ function buildSettingsPage() {
     "Your own themes: pick a built-in as the base, then override background, text, and accent colors. Changing the background swaps the base's art for a flat color.",
     ctBlock
   );
+  settingsSection("Text");
   settingRow(
     "Font",
     "Overrides the theme's font for all terminals.",
@@ -10076,6 +10288,7 @@ function buildSettingsPage() {
       changed();
     })
   );
+  settingsSection("Tabs");
   settingRow(
     "Tab width (px)",
     "Maximum width of tabs in the tab bar. Ctrl+scroll over the tab bar also resizes. Dragging one tab's edge sizes just that tab.",
@@ -10085,6 +10298,7 @@ function buildSettingsPage() {
     })
   );
   const bgStyle = config.bg_style ?? "theme";
+  settingsSection("Background");
   settingRow(
     "Background",
     "Each theme ships its own background art (the default). New tabs render transparently over it; already-open tabs keep a solid background until reopened.",
@@ -10145,6 +10359,7 @@ function buildSettingsPage() {
     );
   }
 
+  settingsSection("Terminal");
   settingRow(
     "Decoration gutter",
     "The narrow strip down the right edge marking failed commands and find matches. Turn it off if a full-screen program (Claude Code, Agency, vim) stops redrawing — it is the extra layer the terminal has to draw. Takes effect for tabs opened afterwards.",
@@ -10157,6 +10372,7 @@ function buildSettingsPage() {
       }
     )
   );
+  settingsSection("Tabs");
   settingsRow_TabHide();
 
   settingsSection("Window");
@@ -10235,7 +10451,7 @@ function buildSettingsPage() {
     "Press this from anywhere in Windows to bring GTerminal to the front, and again to send it away. Set it by pressing the combination, or pick one from the list — Windows keeps a few combinations to itself (Alt+Space opens a window's system menu) and never lets the app see them, so those have to be chosen rather than pressed.",
     mkHotkeyPicker()
   );
-  settingsSection("Keyboard and input");
+  settingsSection("Keys");
   settingRow(
     "Ctrl+F finds",
     "Open the find bar with Ctrl+F as well as Ctrl+Shift+F. Full-screen programs still receive the key, where it pages forward in vim and less.",
@@ -10244,6 +10460,7 @@ function buildSettingsPage() {
       changed();
     })
   );
+  settingsSection("Terminal");
   settingRow(
     "Renderer",
     "WebGL draws the terminal on the GPU and is what every tab uses. DOM is the fallback: much slower, and only worth reaching for if this machine's driver makes a mess of the GPU one - characters in the wrong place, a screen that stops repainting. The pane menu's diagnostics say which one a tab actually got, since WebGL can also fail on its own and fall back without asking.",
@@ -10253,6 +10470,28 @@ function buildSettingsPage() {
       applyAppearance();
     })
   );
+  settingsSection("Agents");
+  settingRow(
+    "Agent status",
+    "A mark on the tab saying what a coding agent in it is doing: working, finished, or waiting for you - a permission it needs, a question it asked. Agents report it through their hooks, so this needs them set up as well; on its own it changes nothing. A finished mark clears once you have looked at the tab.",
+    mkSelect([["off", "Off"], ["on", "On"]], agentStatusEnabled(config) ? "on" : "off", (v) => {
+      config.agent_status = v === "on";
+      changed();
+      renderAgentBadges();
+      markAgentsSeen();
+    })
+  );
+  settingRow(
+    "Claude Code hooks",
+    "What tells the tab what Claude is doing. Installed as a Claude Code plugin of GTerminal's own: GTerminal never edits your settings or your own hooks, and removing it takes it all out. Outside GTerminal the hooks do nothing.",
+    agentHooksControl("claude")
+  );
+  settingRow(
+    "Hermes Agent hooks",
+    "What tells the tab what Hermes is doing. Installed as a Hermes plugin of GTerminal's own: GTerminal never edits your config.yaml or your own hooks, and removing it takes it all out. It passes on only what state Hermes is in, never your prompts. Outside GTerminal it does nothing.",
+    agentHooksControl("hermes")
+  );
+  settingsSection("Notifications");
   settingRow(
     "Say when a long command finishes",
     "A toast when a command that ran for a while finishes and the window is not the one you are looking at. Off by default: a terminal that says something every time a prompt comes back is one whose notifications get turned off within the hour, and then the one that mattered is missed with the rest.",
@@ -10286,6 +10525,7 @@ function buildSettingsPage() {
       }
     )
   );
+  settingsSection("Terminal");
   settingRow(
     "Clickable file paths",
     "Click a path in the output — `src/main.ts:4821`, a stack trace, a compiler error — to open it where it is. Only offered for paths that exist, checked against the shell's current folder when the tool printed a relative one.",
@@ -10318,6 +10558,7 @@ function buildSettingsPage() {
       changed();
     })
   );
+  settingsSection("Mouse");
   settingRow(
     "Copy on select",
     "Whatever you select is copied as you select it — the other half of QuickEdit, for hands that arrived from conhost. Off by default because it overwrites the clipboard on every drag. Selections made this way are not added to the clipboard history, which would otherwise fill with the half-selections a hand makes on the way to the one it wanted.",
@@ -10334,6 +10575,7 @@ function buildSettingsPage() {
       changed();
     })
   );
+  settingsSection("Keys");
   settingRow(
     "Ctrl+V pastes",
     "Paste with Ctrl+V as well as Ctrl+Shift+V. Most shells never implement Ctrl+V themselves — bash reads it as quoted-insert, cmd ignores it, PowerShell only pastes in its Windows edit mode — so without this, whether Ctrl+V works depends on the shell. Full-screen programs still receive the key, where it means vim's visual block.",
@@ -10342,6 +10584,7 @@ function buildSettingsPage() {
       changed();
     })
   );
+  settingsSection("Paste");
   settingRow(
     "Warn before big pastes",
     "Show what is about to be pasted, and how much of it, before it goes into the terminal. Multiple lines can run as multiple commands — under cmd, which has no bracketed paste, they run the moment they arrive.",
@@ -10366,6 +10609,7 @@ function buildSettingsPage() {
       changed();
     })
   );
+  settingsSection("Terminal");
   settingRow(
     "Clickable links",
     "Ctrl+click URLs in terminal output to open them in your browser. Takes effect for sessions opened after the change.",
@@ -11038,9 +11282,8 @@ function buildSettingsPage() {
   mkLink("Source on GitHub", "https://github.com/guscatalano/GTerminal");
   about.append(aboutApp, aboutBy, aboutLinks);
   settingsList.appendChild(about);
-  // Regroup the flat sections into the five tabs, then draw the tab bar
-  // over the result. Order matters: the tabs read the group anchors the
-  // reorder just laid down.
+  // Regroup the flat sections into pages, then draw the sidebar from them.
+  // Order matters: the sidebar reads the pages the regroup just made.
   groupSettingsList();
   buildSettingsTabs();
   filterSettings(); // rebuilds (e.g. theme change) keep the active query
@@ -12208,6 +12451,15 @@ async function main() {
   });
   // Another window opened this session. It is still running - it is just
   // not ours any more - so the tab goes without the session being touched.
+  await listen<{ id: number; agent: AgentInfo | null }>("pty-agent", (event) => {
+    const { id, agent } = event.payload;
+    if (agent) agentInfo.set(id, agent);
+    else agentInfo.delete(id);
+    logUi("agent.state", { id, state: agent?.state ?? "none" });
+    renderAgentBadges();
+    // Finishing in the tab you are looking at is seen as it happens.
+    markAgentsSeen();
+  });
   await listen<{ id: number }>("pty-taken", (event) => {
     logUi("session.taken", { id: event.payload.id });
     removeTab(event.payload.id, false);

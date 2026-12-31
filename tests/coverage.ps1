@@ -104,7 +104,7 @@ try {
       if (-not $SkipE2E) {
         # The suites run this exact path, so building it here is what makes
         # them count.
-        & cargo build
+        & cargo build --workspace   # the reporter too: lifecycle.ps1 runs it
         if ($LASTEXITCODE -ne 0) { throw "the instrumented build failed ($LASTEXITCODE)" }
         Pop-Location
         Push-Location $repo

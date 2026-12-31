@@ -75,7 +75,7 @@ jobs:
       # ordinary state directory, and build.rs re-runs when that variable
       # changes, so the channel build below is a separate compile.
       - name: Build daemon (debug, used by E2E suites)
-        run: cargo build --manifest-path src-tauri/Cargo.toml
+        run: cargo build --manifest-path src-tauri/Cargo.toml --workspace
 
       # Cheap, and it is the whole suite that does not need a screen. A dev
       # build people install on a real machine should not be worse tested

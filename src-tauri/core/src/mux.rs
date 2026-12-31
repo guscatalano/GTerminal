@@ -773,6 +773,25 @@ pub enum Request {
         #[serde(default)]
         when_idle: bool,
     },
+    /// What a coding agent in this session says it is doing
+    /// (docs/agent-status.md). Sent by its hooks, through the reporter
+    /// program; `pid` is the reporter's own, from which the daemon finds
+    /// the agent's process and clears the state when it ends.
+    Report {
+        id: u32,
+        agent: String,
+        state: crate::agent::AgentState,
+        #[serde(default)]
+        conversation: Option<String>,
+        #[serde(default)]
+        message: Option<String>,
+        #[serde(default)]
+        pid: Option<u32>,
+    },
+    /// The person has looked at this session: a finished agent's `done`
+    /// becomes `idle`. Sent by a window, which is the only thing that
+    /// knows what is on screen.
+    Seen { id: u32 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -806,6 +825,10 @@ pub struct SessionInfo {
     /// session, whose process is gone.
     #[serde(default)]
     pub pid: Option<u32>,
+    /// The agent running in it, if one has reported. Absent from older
+    /// daemons, and for a session with no agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<crate::agent::AgentInfo>,
 }
 
 /// The "oops I screwed up" window: killed sessions keep their process
@@ -862,6 +885,12 @@ struct Meta {
     /// worst possible reading of "we are not sure".
     #[serde(default = "yes")]
     saw_input: bool,
+    /// The agent last reporting in the session and its conversation, so a
+    /// session brought back after a reboot resumes exactly that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conversation: Option<String>,
 }
 
 fn yes() -> bool {
@@ -1736,6 +1765,10 @@ struct Session {
     doomed_until: Option<u64>,
     /// Decides what of this session's output belongs in the ring.
     ring_filter: RingFilter,
+    /// What its agent last reported, and the agent's process, waited on so
+    /// the state clears when the agent ends however it ends.
+    agent: Option<crate::agent::AgentInfo>,
+    agent_watch: Option<crate::agent::ProcessWatch>,
 }
 
 /// A persisted session whose process is gone (reboot, daemon crash, or a
@@ -1747,6 +1780,9 @@ struct ColdSession {
     running: Vec<String>,
     expires: Option<u64>,
     shell: String,
+    /// From the checkpoint: see `Meta::agent`.
+    agent: Option<String>,
+    conversation: Option<String>,
 }
 
 #[derive(Default)]
@@ -2300,6 +2336,8 @@ fn load_cold(state: &mut DaemonState) {
                 running: meta.running,
                 expires: None,
                 shell: meta.shell,
+                agent: meta.agent,
+                conversation: meta.conversation,
             },
         );
     }
@@ -2365,6 +2403,8 @@ fn checkpoint_now(sessions: &Sessions, only_dirty: bool) {
                             running: Vec::new(),
                             shell: s.shell.clone(),
                             saw_input: s.saw_input,
+                            agent: s.agent.as_ref().map(|a| a.agent.clone()),
+                            conversation: s.agent.as_ref().and_then(|a| a.conversation.clone()),
                         },
                         ring_tail(&s.ring).to_vec(),
                         s.child_pid,
@@ -2396,6 +2436,18 @@ fn spawn_flush_thread(sessions: Sessions) {
     });
 }
 
+/// Tell the window that has this session what its agent is doing now.
+///
+/// Pushed, not left for the window's next poll: that is every five seconds,
+/// and "blocked" is the one state worth knowing at once. The line goes out
+/// in one write, as `exit` and `taken` do, so it cannot split a data line
+/// the output thread is sending on its own clone of the socket.
+fn push_agent(s: &mut Session) {
+    if let Some((_, w)) = s.attached.as_mut() {
+        let _ = write_line(w, &json!({"ev": "agent", "agent": s.agent}));
+    }
+}
+
 /// Tear down a live session whose shell has ended (typed `exit`, crash,
 /// or kill): notify any attached client, and within the grace window park
 /// it as restorable trash instead of deleting the checkpoint.
@@ -2417,6 +2469,8 @@ fn end_session(sessions: &Sessions, id: u32) {
                 running: Vec::new(),
                 shell: s.shell.clone(),
                 saw_input: s.saw_input,
+                agent: s.agent.as_ref().map(|a| a.agent.clone()),
+                conversation: s.agent.as_ref().and_then(|a| a.conversation.clone()),
             };
             let _ = std::fs::create_dir_all(sessions_dir());
             let _ = std::fs::write(
@@ -2432,6 +2486,8 @@ fn end_session(sessions: &Sessions, id: u32) {
                     running: Vec::new(),
                     expires: Some(now_ms() + grace),
                     shell: s.shell,
+                    agent: s.agent.as_ref().map(|a| a.agent.clone()),
+                    conversation: s.agent.as_ref().and_then(|a| a.conversation.clone()),
                 },
             );
         } else {
@@ -2462,6 +2518,18 @@ fn spawn_child_monitor(sessions: Sessions) {
                 })
                 .collect()
         };
+        // An agent that ended without saying so - killed, crashed, closed
+        // with its window - is not still working.
+        {
+            let mut state = sessions.lock().unwrap();
+            for s in state.live.values_mut() {
+                if s.agent_watch.as_ref().is_some_and(|w| w.ended()) {
+                    s.agent_watch = None;
+                    s.agent = None;
+                    push_agent(s);
+                }
+            }
+        }
         for id in ended {
             end_session(&sessions, id);
         }
@@ -2709,6 +2777,7 @@ fn conn_loop(
                                 cols: s.cols,
                                 rows: s.rows,
                                 pid: s.child_pid,
+                                agent: s.agent.clone(),
                             },
                             s.child_pid,
                         )
@@ -2727,6 +2796,7 @@ fn conn_loop(
                                 cols: 0,
                                 rows: 0,
                                 pid: None,
+                                agent: None,
                             },
                             None,
                         )
@@ -2764,7 +2834,8 @@ fn conn_loop(
                         //
                         // Additive: a daemon older than this omits it, and
                         // an absent list means "assume nothing".
-                        "can": ["shutdown", "send", "observe"],
+                        // report/seen: agent status (docs/agent-status.md).
+                        "can": ["shutdown", "send", "observe", "report", "seen"],
                     }),
                 )?;
             }
@@ -2862,11 +2933,19 @@ fn conn_loop(
                         write_line(&mut out, &json!({"ok": false, "error": e}))?;
                         continue;
                     }
-                    // Claude Code resumes its conversation for the restored
-                    // cwd; pre-type (without executing) so one Enter resumes.
-                    if cold.running.iter().any(|n| n.to_lowercase().contains("claude")) {
+                    // The agent that was running, resumed: pre-typed, not run,
+                    // so one Enter brings it back. Exactly its conversation
+                    // when it reported one - `--continue` picks the newest in
+                    // the folder, which is the wrong one when two agents
+                    // shared it.
+                    let resume = crate::agent::resume_command(
+                        cold.agent.as_deref(),
+                        cold.conversation.as_deref(),
+                        &cold.running,
+                    );
+                    if let Some(cmd) = resume {
                         if let Some(s) = sessions.lock().unwrap().live.get_mut(&id) {
-                            s.pending_input = Some(b"claude --continue".to_vec());
+                            s.pending_input = Some(cmd.into_bytes());
                         }
                     }
                 }
@@ -2930,6 +3009,12 @@ fn conn_loop(
                         }
                         s.attached = Some((conn_id, out.try_clone()?));
                         *attached_id = Some(id);
+                        // And what its agent is doing, so a window that reopens
+                        // on a blocked agent shows it at once, not at the next
+                        // change.
+                        if s.agent.is_some() {
+                            push_agent(s);
+                        }
                     }
                     None => {
                         drop(state);
@@ -2995,6 +3080,62 @@ fn conn_loop(
                         &json!({"ok": false, "error": "no live shell in that session"}),
                     )?;
                 }
+            }
+            Request::Report { id, agent, state, conversation, message, pid } => {
+                // Which process is the agent is worked out before taking the
+                // lock: a process snapshot takes milliseconds, and every
+                // session's output waits on this lock.
+                let shell = sessions.lock().unwrap().live.get(&id).map(|s| s.child_pid);
+                let Some(shell) = shell else {
+                    write_line(&mut out, &json!({"ok": false, "error": "no live shell in that session"}))?;
+                    continue;
+                };
+                let agent_pid = match (pid, shell) {
+                    (Some(p), Some(sh)) => crate::agent::agent_ancestor(&crate::agent::process_table(), p, sh),
+                    _ => None,
+                };
+                let mut state_lock = sessions.lock().unwrap();
+                let reply = match state_lock.live.get_mut(&id) {
+                    Some(s) => {
+                        s.agent = crate::agent::apply_report(
+                            s.agent.as_ref(),
+                            &agent,
+                            state,
+                            conversation.as_deref(),
+                            message.as_deref(),
+                            now_ms(),
+                        );
+                        if s.agent.is_none() {
+                            s.agent_watch = None;
+                        } else if let Some(p) = agent_pid {
+                            if s.agent_watch.as_ref().map(|w| w.pid) != Some(p) {
+                                s.agent_watch = crate::agent::ProcessWatch::open(p);
+                            }
+                        }
+                        push_agent(s);
+                        // The conversation id goes into the checkpoint.
+                        s.dirty = true;
+                        json!({"ok": true, "agent": s.agent, "watching": s.agent_watch.as_ref().map(|w| w.pid)})
+                    }
+                    None => json!({"ok": false, "error": "no live shell in that session"}),
+                };
+                drop(state_lock);
+                write_line(&mut out, &reply)?;
+            }
+            Request::Seen { id } => {
+                let mut state_lock = sessions.lock().unwrap();
+                let reply = match state_lock.live.get_mut(&id) {
+                    Some(s) => {
+                        let changed = s.agent.as_mut().is_some_and(|a| crate::agent::apply_seen(a, now_ms()));
+                        if changed {
+                            push_agent(s);
+                        }
+                        json!({"ok": true, "agent": s.agent})
+                    }
+                    None => json!({"ok": false, "error": "no live shell in that session"}),
+                };
+                drop(state_lock);
+                write_line(&mut out, &reply)?;
             }
             Request::Observe { id } => {
                 // The scrollback first, then everything after it, on one
@@ -3266,6 +3407,38 @@ mod wsl_boot_tests {
         out
     }
 }
+/// WSLENV with `name` added, once. It is a colon-separated list the person
+/// may have set already, and theirs stays as it was.
+fn wslenv_with(existing: &str, name: &str) -> String {
+    let has = existing.split(':').any(|v| v.split('/').next() == Some(name));
+    match (existing.is_empty(), has) {
+        (_, true) => existing.to_string(),
+        (true, false) => name.to_string(),
+        (false, false) => format!("{existing}:{name}"),
+    }
+}
+
+#[cfg(test)]
+mod wslenv_tests {
+    use super::wslenv_with;
+
+    #[test]
+    fn adds_to_nothing() {
+        assert_eq!(wslenv_with("", "GTERMINAL_SESSION"), "GTERMINAL_SESSION");
+    }
+
+    #[test]
+    fn keeps_what_was_there() {
+        assert_eq!(wslenv_with("USERPROFILE/p:FOO", "GTERMINAL_SESSION"), "USERPROFILE/p:FOO:GTERMINAL_SESSION");
+    }
+
+    #[test]
+    fn does_not_add_it_twice() {
+        assert_eq!(wslenv_with("GTERMINAL_SESSION/u:FOO", "GTERMINAL_SESSION"), "GTERMINAL_SESSION/u:FOO");
+        // A longer name that starts the same is somebody else's.
+        assert_eq!(wslenv_with("GTERMINAL_SESSIONX", "GTERMINAL_SESSION"), "GTERMINAL_SESSIONX:GTERMINAL_SESSION");
+    }
+}
 
 fn start_session(
     sessions: &Sessions,
@@ -3326,11 +3499,18 @@ fn start_session(
         ps_init.push_str(style);
         ps_init.push_str(" -ErrorAction Stop } catch {}");
     }
+    let state_dir_for_shells = state_dir();
     let build_ps = |exe: &str| {
         let mut cmd = CommandBuilder::new(exe);
         cmd.args(["-NoLogo", "-NoExit", "-Command", &ps_init]);
         cmd.cwd(&cwd);
         cmd.env("TERM", "xterm-256color");
+        // Which session this is, for anything run inside it that reports
+        // back - an agent's hooks (docs/agent-status.md).
+        cmd.env("GTERMINAL_SESSION", id.to_string());
+        // And which daemon: the state folder differs by channel and for an
+        // elevated window, and a reporter must not guess.
+        cmd.env("GTERMINAL_DIR", &state_dir_for_shells);
         // A terminal emulator must not inherit color suppression from
         // whatever launched it: NO_COLOR flips PowerShell 7.2+ into
         // PlainText output rendering, which strips ANSI from everything.
@@ -3366,6 +3546,12 @@ fn start_session(
         cmd.args(["/K", "prompt", "$E]133;D$E\\$E]133;A$E\\$E]9;9;$P$E\\$P$G$E]133;B$E\\"]);
         cmd.cwd(&cwd);
         cmd.env("TERM", "xterm-256color");
+        // Which session this is, for anything run inside it that reports
+        // back - an agent's hooks (docs/agent-status.md).
+        cmd.env("GTERMINAL_SESSION", id.to_string());
+        // And which daemon: the state folder differs by channel and for an
+        // elevated window, and a reporter must not guess.
+        cmd.env("GTERMINAL_DIR", &state_dir_for_shells);
         cmd.env_remove("NO_COLOR");
         cmd
     };
@@ -3381,6 +3567,14 @@ fn start_session(
         cmd.args(["--", "bash", "-c", &boot]);
         cmd.cwd(&cwd);
         cmd.env("TERM", "xterm-256color");
+        // Which session this is, for anything run inside it that reports
+        // back - an agent's hooks (docs/agent-status.md).
+        cmd.env("GTERMINAL_SESSION", id.to_string());
+        // And which daemon: the state folder differs by channel and for an
+        // elevated window, and a reporter must not guess.
+        cmd.env("GTERMINAL_DIR", &state_dir_for_shells);
+        // Windows variables stop at the WSL boundary unless WSLENV names them.
+        cmd.env("WSLENV", wslenv_with(&wslenv_with(&std::env::var("WSLENV").unwrap_or_default(), "GTERMINAL_SESSION"), "GTERMINAL_DIR"));
         cmd.env_remove("NO_COLOR");
         cmd
     };
@@ -3507,6 +3701,8 @@ fn start_session(
             // what this shell has said since it started.
             undelivered: ring_seed_was_empty,
             ring_filter: RingFilter::default(),
+            agent: None,
+            agent_watch: None,
         },
     );
 

@@ -64,7 +64,7 @@ jobs:
       # The daemon only - no window is involved, and the endurance run
       # drives it over its socket exactly as the app does.
       - name: Build daemon
-        run: cargo build --manifest-path src-tauri/Cargo.toml
+        run: cargo build --manifest-path src-tauri/Cargo.toml --workspace
 
       - name: Type nine million characters
         shell: pwsh
