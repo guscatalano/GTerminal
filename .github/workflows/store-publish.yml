@@ -89,7 +89,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri -> target
+          workspaces: |
+            src-tauri -> target
+            proto/gpui-client -> target
 
       - name: Verify tag matches tauri.conf.json version
         if: github.ref_type == 'tag'
@@ -106,6 +108,17 @@ jobs:
 
       - name: Build release exe (no installer bundles)
         run: npx tauri build --no-bundle
+
+      - name: Build the GPUI window (opt-in "Window engine: New")
+        # Its own workspace and its own pinned toolchain (rust-toolchain.toml
+        # there): installed explicitly, not left to rustup's auto-install.
+        shell: pwsh
+        working-directory: proto/gpui-client
+        run: |
+          $tc = (Get-Content rust-toolchain.toml | Select-String 'channel = "(.+)"').Matches[0].Groups[1].Value
+          rustup toolchain install $tc --profile minimal
+          cargo build --release
+          cargo test --release
 
       - name: Package Store MSIX (unsigned)
         run: pwsh -NoProfile -File tools/make-msix.ps1 -ForStore

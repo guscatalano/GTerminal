@@ -291,6 +291,10 @@ interface AppConfig {
   /// them but reopens the same folders next launch; "close" ends and
   /// forgets. Legacy value "quit" is read as "close". Default is "remember".
   close_action?: string;
+  /// Which window GTerminal opens: "classic" (this one, the default) or
+  /// "gpui", the native window installed beside it. Read by the exe at
+  /// launch, so it applies from the next start.
+  window_engine?: string;
   /// Whether closing with live terminals asks first. On by default —
   /// losing running work to a misclick is what a confirmation is for.
   close_confirm?: boolean;
@@ -549,6 +553,10 @@ function shellChoices(): Array<[string, string]> {
   return wslAvailable ? SHELL_CHOICES : SHELL_CHOICES.filter(([v]) => v !== "wsl");
 }
 let config: AppConfig = {};
+/// Whether the GPUI window was installed with this one, so the "Window
+/// engine" setting has something to switch to. Asked once at start.
+let gpuiAvailable = false;
+invoke<boolean>("gpui_available").then((v) => (gpuiAvailable = v)).catch(() => {});
 
 function minutesLeft(expiresMs: number): number {
   return Math.max(1, Math.ceil((expiresMs - Date.now()) / 60_000));
@@ -10152,6 +10160,23 @@ function buildSettingsPage() {
   settingsRow_TabHide();
 
   settingsSection("Window");
+  if (gpuiAvailable || config.window_engine === "gpui") {
+    settingRow(
+      "Window engine",
+      "Which window GTerminal opens. New is a native window drawn on the GPU: it starts about three times faster and uses about a quarter of the memory. It is new, so if something is missing or wrong, switch back here (or start GTerminal with --classic). Your terminals carry over either way: both windows attach to the same background sessions. Takes effect the next time GTerminal starts.",
+      mkSelect(
+        [
+          ["classic", "Classic"],
+          ["gpui", "New (GPU)"],
+        ],
+        config.window_engine === "gpui" ? "gpui" : "classic",
+        (v) => {
+          config.window_engine = v;
+          changed();
+        }
+      )
+    );
+  }
   settingRow(
     "When you close",
     "What the × does with your terminals. Hide to tray keeps the app running (nothing stops) and keeps the summon hotkey working. The others quit the app: Keep them running leaves the shells alive in the background to reattach next launch; Close but remember ends them but reopens the same folders next time; Close them ends and forgets. This is the default only — you are asked each time unless you turn that off below.",

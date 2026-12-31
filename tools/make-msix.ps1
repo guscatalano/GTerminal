@@ -6,13 +6,22 @@
 # -ForStore: stamps the Partner Center publisher identity and skips signing
 # (the Store signs on ingestion) - this is the package the publish pipeline
 # submits for product 9PBXQ1K155G7.
-# Run: pwsh tools/make-msix.ps1 [-ForStore]
-param([switch] $ForStore)
+# The GPUI window (proto/gpui-client, `cargo build --release` there) goes in
+# beside it as gterminal-gpui.exe, the opt-in "Window engine: New": the app
+# hands a launch to it when that setting asks. A Store package must carry
+# it; a sideload one includes it when it has been built.
+# Run: pwsh tools/make-msix.ps1 [-ForStore] [-Exe path] [-GpuiExe path] [-OutDir path]
+param([switch] $ForStore, [string] $Exe, [string] $GpuiExe, [string] $OutDir)
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
 $repo = Split-Path $PSScriptRoot -Parent
-$exe = Join-Path $repo "src-tauri\target\release\gterminal.exe"
+$exe = if ($Exe) { $Exe } else { Join-Path $repo "src-tauri\target\release\gterminal.exe" }
 if (-not (Test-Path $exe)) { throw "release exe not found - run 'npx tauri build' first" }
+$gpui = if ($GpuiExe) { $GpuiExe } else { Join-Path $repo "proto\gpui-client\target\release\gterminal-gpui-proto.exe" }
+if (-not (Test-Path $gpui)) {
+  if ($ForStore -or $GpuiExe) { throw "GPUI exe not found at $gpui - run 'cargo build --release' in proto/gpui-client first" }
+  $gpui = $null
+}
 
 # version from tauri.conf.json (MSIX wants four parts)
 $conf = Get-Content (Join-Path $repo "src-tauri\tauri.conf.json") -Raw | ConvertFrom-Json
@@ -31,7 +40,17 @@ $signtool = Join-Path $sdk.FullName "x64\signtool.exe"
 $stage = Join-Path $env:TEMP "gterminal-msix-stage"
 Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force (Join-Path $stage "Assets") | Out-Null
+# Every exe must carry its own VC++ runtime: a fresh Windows has no
+# VCRUNTIME140.dll, and an exe that imports it shows a loader error and no
+# window (the GPUI one did, before its build.rs linked it in).
+foreach ($e in @($exe, $gpui) | Where-Object { $_ }) {
+  $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($e))
+  if ($text.IndexOf("vcruntime140", [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+    throw "$e imports VCRUNTIME140.dll, which a fresh Windows does not have - link the runtime statically"
+  }
+}
 Copy-Item $exe (Join-Path $stage "gterminal.exe")
+if ($gpui) { Copy-Item $gpui (Join-Path $stage "gterminal-gpui.exe"); "with the GPUI window: $gpui" }
 
 # scaled logos from the 256px icon
 $src = [System.Drawing.Image]::FromFile((Join-Path $repo "src-tauri\icons\128x128@2x.png"))
@@ -81,7 +100,7 @@ $manifest = @"
 "@
 Set-Content (Join-Path $stage "AppxManifest.xml") $manifest -Encoding UTF8
 
-$outDir = Join-Path $repo "src-tauri\target\release\bundle\msix"
+$outDir = if ($OutDir) { $OutDir } else { Join-Path $repo "src-tauri\target\release\bundle\msix" }
 New-Item -ItemType Directory -Force $outDir | Out-Null
 $suffix = if ($ForStore) { "_store" } else { "" }
 $msix = Join-Path $outDir "GTerminal_${version}_x64$suffix.msix"

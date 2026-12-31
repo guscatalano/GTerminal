@@ -1,0 +1,5 @@
+# gpui 0.3.0 needs a newer Rust than the app's (it uses drop_guard, stable
+# after 1.97). Pinned here only, so src-tauri keeps building on its own.
+[toolchain]
+channel = "1.100.1"
+
