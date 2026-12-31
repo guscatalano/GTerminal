@@ -107,6 +107,12 @@ pub const ROWS: &[Row] = &[
     Row { section: "Appearance", title: "Hide button on tabs", key: "tab_hide_button", kind: Kind::Choice(&[("on", "Show"), ("off", "Hide")], Store::Bool { on: "on", default: true }) },
     Row {
         section: "Window",
+        title: "Window engine",
+        key: "window_engine",
+        kind: Kind::Choice(&[("classic", "Classic"), ("gpui", "New (GPU)")], Store::Str { unset: "classic" }),
+    },
+    Row {
+        section: "Window",
         title: "When you close",
         key: "close_action",
         kind: Kind::Choice(
@@ -521,6 +527,7 @@ mod tests {
     fn the_words_are_the_apps() {
         assert_eq!(description("Font"), "Overrides the theme's font for all terminals.");
         assert!(description("When you close").starts_with("What the × does with your terminals."));
+        assert!(description("Window engine").starts_with("Which window GTerminal opens."), "inside an if, still read");
         assert!(description("Terminal bell").ends_with("instead of making a sound."), "joined across + lines");
         assert_eq!(group_of("Keyboard and input"), "Terminal");
     }
@@ -545,6 +552,8 @@ mod tests {
         assert_eq!(value(row("Ctrl+V pastes"), &json!({}), ""), "on");
         assert_eq!(value(row("Say when a long command finishes"), &json!({}), ""), "off");
         assert_eq!(value(row("When you close"), &json!({}), ""), "remember");
+        assert_eq!(value(row("Window engine"), &json!({}), ""), "classic");
+        assert_eq!(value(row("Window engine"), &json!({"window_engine": "gpui"}), ""), "gpui");
         assert_eq!(value(row("When you close"), &json!({"close_action": "hide"}), ""), "hide");
         assert_eq!(value(row("Font size"), &json!({}), ""), "14");
         assert_eq!(value(row("Background transparency (%)"), &json!({}), "80"), "80", "the theme's own");

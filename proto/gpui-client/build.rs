@@ -9,6 +9,7 @@
 use std::path::Path;
 
 fn main() {
+    static_vcruntime();
     copy("stats.rs");
     copy("nowplaying.rs");
     copy("update.rs");
@@ -51,4 +52,38 @@ fn copy(name: &str) {
         .collect();
     let out = Path::new(&std::env::var("OUT_DIR").unwrap()).join(name);
     std::fs::write(out, kept.join("\n")).unwrap();
+}
+
+/// The VC++ runtime linked in, as tauri-build does for the app (its
+/// static_vcruntime.rs, from github.com/ChrisDenton/static_vcruntime; MIT or
+/// Apache-2.0). Without it this exe needs VCRUNTIME140.dll, which a fresh
+/// Windows does not have: an installed copy showed "VCRUNTIME140.dll was not
+/// found" and no window. The UCRT stays dynamic; it is part of Windows.
+fn static_vcruntime() {
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
+        return;
+    }
+    // Rust hard-codes msvcrt.lib: shadow it with an empty library.
+    let machine: &[u8] = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86_64") => &[0x64, 0x86],
+        Ok("x86") => &[0x4C, 0x01],
+        _ => return,
+    };
+    let bytes: &[u8] = &[
+        1, 0, 94, 3, 96, 98, 60, 0, 0, 0, 1, 0, 0, 0, 0, 0, 132, 1, 46, 100, 114, 101, 99, 116, 118,
+        101, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        10, 16, 0, 46, 100, 114, 101, 99, 116, 118, 101, 0, 0, 0, 0, 1, 0, 0, 0, 3, 0, 4, 0, 0, 0,
+    ];
+    let out = std::env::var("OUT_DIR").unwrap();
+    let lib = std::path::Path::new(&out).join("msvcrt.lib");
+    if !lib.exists() {
+        std::fs::write(&lib, [machine, bytes].concat()).unwrap();
+    }
+    println!("cargo:rustc-link-search=native={out}");
+    for l in ["libvcruntimed.lib", "vcruntime.lib", "vcruntimed.lib", "libcmtd.lib", "msvcrt.lib", "msvcrtd.lib", "libucrt.lib", "libucrtd.lib"] {
+        println!("cargo:rustc-link-arg=/NODEFAULTLIB:{l}");
+    }
+    for l in ["libcmt.lib", "libvcruntime.lib", "ucrt.lib"] {
+        println!("cargo:rustc-link-arg=/DEFAULTLIB:{l}");
+    }
 }

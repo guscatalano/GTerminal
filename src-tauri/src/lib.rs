@@ -1669,9 +1669,80 @@ fn refresh_tray(app: AppHandle) -> Result<(), String> {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// The GPUI window, installed beside this one as an opt-in.
+const GPUI_EXE: &str = "gterminal-gpui.exe";
+
+fn gpui_exe() -> Option<std::path::PathBuf> {
+    let p = std::env::current_exe().ok()?.with_file_name(GPUI_EXE);
+    p.is_file().then_some(p)
+}
+
+/// Whether the "Window engine" setting is shown: only where the GPUI
+/// window was installed with this one.
+#[tauri::command(async)]
+fn gpui_available() -> bool {
+    gpui_exe().is_some()
+}
+
+/// Whether this launch should open the GPUI window instead of this one:
+/// the setting asks for it, it is installed, and `--classic` (the way back
+/// when it will not start) was not given.
+fn wants_gpui(config: &serde_json::Value, args: &[String], installed: bool) -> bool {
+    installed
+        && !args.iter().any(|a| a == "--classic")
+        && config.get("window_engine").and_then(|v| v.as_str()) == Some("gpui")
+}
+
+/// Hand the launch to the GPUI window when the setting asks for it. True
+/// when it is running and this process should simply exit.
+///
+/// A window that fails to start must not leave the user with no terminal
+/// at all, every launch: so the child is given a moment, and if it exits
+/// with an error in that time, this window opens after all.
+fn hand_off_to_gpui() -> bool {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(exe) = gpui_exe() else { return false };
+    if !wants_gpui(&mux::read_config(), &args, true) {
+        return false;
+    }
+    // A child that cannot load (a missing DLL) would otherwise sit on the
+    // loader's error box, neither running nor exited, and the wait below
+    // would take it for a window that started. The error mode is
+    // inherited: with critical errors failing instead of asking, it exits
+    // at once with an error, and this window opens instead.
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetErrorMode(mode: u32) -> u32;
+        }
+        const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+        unsafe {
+            let was = SetErrorMode(SEM_FAILCRITICALERRORS);
+            SetErrorMode(was | SEM_FAILCRITICALERRORS);
+        }
+    }
+    let Ok(mut child) = std::process::Command::new(&exe).args(&args).spawn() else {
+        return false;
+    };
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    while std::time::Instant::now() < until {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(_) => return true,
+        }
+    }
+    true
+}
+
 pub fn run() {
     if std::env::args().any(|a| a == "--daemon") {
         mux::run_daemon();
+        return;
+    }
+    // Before anything with a window, a tray or the single-instance lock.
+    if hand_off_to_gpui() {
         return;
     }
     // The window's own coverage, for the same reason the daemon needs it.
@@ -1873,6 +1944,7 @@ pub fn run() {
         })
         .manage(PtyManager::default())
         .invoke_handler(tauri::generate_handler![
+            gpui_available,
             list_sessions,
             create_session,
             attach_session,
@@ -2012,6 +2084,19 @@ mod tests {
             tray_strings_with(Some("Alt+Space"), "9.9.9", None),
             tray_strings(Some("Alt+Space"), "9.9.9")
         );
+    }
+
+    #[test]
+    fn the_gpui_window_opens_only_when_asked_installed_and_not_overridden() {
+        use super::wants_gpui;
+        let gpui = serde_json::json!({"window_engine": "gpui"});
+        let none: Vec<String> = vec![];
+        assert!(wants_gpui(&gpui, &none, true));
+        assert!(!wants_gpui(&gpui, &none, false), "not installed");
+        assert!(!wants_gpui(&gpui, &["--classic".to_string()], true), "--classic");
+        assert!(!wants_gpui(&serde_json::json!({}), &none, true), "unset is classic");
+        assert!(!wants_gpui(&serde_json::json!({"window_engine": "classic"}), &none, true));
+        assert!(wants_gpui(&gpui, &["--workspace".to_string(), "x".to_string()], true));
     }
 
     /// Packaged, %LOCALAPPDATA% writes land in the package's LocalCache,

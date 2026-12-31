@@ -68,6 +68,8 @@ const OFF_UI_THREAD = new Set([
   // Touches the filesystem. Asked once per hovered line, on a path that
   // may be on a network share that is not answering.
   "file_exists",
+  // A file lookup beside the exe, which can stall like any other.
+  "gpui_available",
   // Writes a whole transcript to wherever the save dialog pointed,
   // which may be a network share that is not answering.
   "write_export",

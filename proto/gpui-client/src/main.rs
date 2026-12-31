@@ -7209,10 +7209,14 @@ impl Workspace {
                 .child(div().text_size(px(11.5)).text_color(alpha(fg, 0.55)).child("Removes the dot until a version newer than this one is out."));
             out.push(("Update reminder", row("Update reminder", "The dot on the gear when a newer version is out.", control.into_any_element())));
         }
-        let mut updating = div().flex().flex_col().gap(px(4.0)).child(status(self.update_note.clone())).child(div().max_w(px(320.0)).text_size(px(11.5)).text_color(alpha(fg, 0.55)).child("Installing is the app's for now: its Settings → Updates installs any version, and closing keeps your shells."));
+        let mut updating = div().flex().flex_col().gap(px(4.0)).child(status(self.update_note.clone())).child(div().max_w(px(320.0)).text_size(px(11.5)).text_color(alpha(fg, 0.55)).child(if updates::package_family().is_some() {
+            "Installed from the Microsoft Store, so the Store applies updates. Closing keeps your shells."
+        } else {
+            "Installing is the app's for now: its Settings → Updates installs any version, and closing keeps your shells."
+        }));
         if let Some(v) = self.update.clone() {
-            updating = updating.child(button("update-page", format!("See what is new in {}", v.version).into()).on_click(cx.listener(move |_ws, _e, _w, cx| {
-                let url = updates::release_page(&v);
+            updating = updating.child(button("update-page", if updates::package_family().is_some() { format!("Update to {} in the Store", v.version) } else { format!("See what is new in {}", v.version) }.into()).on_click(cx.listener(move |_ws, _e, _w, cx| {
+                let url = updates::update_page(&v, updates::package_family().as_deref());
                 if std::env::var_os("GTPROTO_NO_OPEN").is_some() {
                     trace(&format!("update: open {url} (not, GTPROTO_NO_OPEN)"));
                 } else {
@@ -9402,7 +9406,7 @@ fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut 
                     let config = mux::read_config();
                     match got {
                         Ok(list) => {
-                            ws.update = updates::choose(&config, &list, mux::channel());
+                            ws.update = updates::choose(&config, &list, mux::channel(), updates::package_family().is_some());
                             ws.update_note = match &ws.update {
                                 Some(v) => format!("Version {} is available — you are on {}.", v.version, updates::CURRENT).into(),
                                 None => format!("You are on the latest version ({}).", updates::CURRENT).into(),
