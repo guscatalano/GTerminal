@@ -235,6 +235,7 @@ pub const ROWS: &[Row] = &[
 pub const DRAWN: &[&str] = &[
     "Custom themes",
     "Claude Code hooks",
+    "Hermes Agent hooks",
     "Templates",
     "Where the logs are",
     "Items",

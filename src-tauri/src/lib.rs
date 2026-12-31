@@ -750,9 +750,9 @@ fn claude_hooks_status() -> serde_json::Value {
     use gterminal_core::claude_plugin as cp;
     let preview = cp::home().map(|h| cp::preview(&h, env!("CARGO_PKG_VERSION"))).unwrap_or_default();
     match cp::installed() {
-        None => serde_json::json!({ "claude": false, "installed": false, "preview": preview }),
-        Some(Ok(i)) => serde_json::json!({ "claude": true, "installed": i, "preview": preview }),
-        Some(Err(e)) => serde_json::json!({ "claude": true, "installed": false, "error": e, "preview": preview }),
+        None => serde_json::json!({ "claude": false, "found": false, "installed": false, "preview": preview }),
+        Some(Ok(i)) => serde_json::json!({ "claude": true, "found": true, "installed": i, "preview": preview }),
+        Some(Err(e)) => serde_json::json!({ "claude": true, "found": true, "installed": false, "error": e, "preview": preview }),
     }
 }
 
@@ -764,6 +764,28 @@ fn claude_hooks_install() -> Result<(), String> {
 #[tauri::command(async)]
 fn claude_hooks_remove() -> Result<(), String> {
     gterminal_core::claude_plugin::remove()
+}
+
+/// Hermes Agent's, the same way (core's hermes_plugin).
+#[tauri::command(async)]
+fn hermes_hooks_status() -> serde_json::Value {
+    use gterminal_core::{claude_plugin as cp, hermes_plugin as hp};
+    let preview = cp::home().zip(hp::hermes_home()).map(|(h, hh)| hp::preview(&h, &hh, env!("CARGO_PKG_VERSION"))).unwrap_or_default();
+    match hp::installed() {
+        None => serde_json::json!({ "found": false, "installed": false, "preview": preview }),
+        Some(Ok(i)) => serde_json::json!({ "found": true, "installed": i, "preview": preview }),
+        Some(Err(e)) => serde_json::json!({ "found": true, "installed": false, "error": e, "preview": preview }),
+    }
+}
+
+#[tauri::command(async)]
+fn hermes_hooks_install() -> Result<(), String> {
+    gterminal_core::hermes_plugin::install(env!("CARGO_PKG_VERSION"))
+}
+
+#[tauri::command(async)]
+fn hermes_hooks_remove() -> Result<(), String> {
+    gterminal_core::hermes_plugin::remove()
 }
 
 #[tauri::command(async)]
@@ -1994,6 +2016,9 @@ pub fn run() {
             claude_hooks_status,
             claude_hooks_install,
             claude_hooks_remove,
+            hermes_hooks_status,
+            hermes_hooks_install,
+            hermes_hooks_remove,
             create_session,
             attach_session,
             peek_session,

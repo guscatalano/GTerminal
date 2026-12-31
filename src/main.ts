@@ -9104,16 +9104,17 @@ function settingRow(title: string, desc: string, control: HTMLElement) {
   settingsList.appendChild(row);
 }
 
-/// Settings' install / remove for Claude's hooks. Installing first shows
-/// the exact change (files written, commands run) and waits for a second
-/// click; nothing is done on the first.
-function claudeHooksControl(): HTMLElement {
+/// Settings' install / remove for an agent's hooks (Claude Code's, Hermes
+/// Agent's). Installing first shows the exact change (files written,
+/// commands run) and waits for a second click; nothing is done on the first.
+function agentHooksControl(agent: "claude" | "hermes"): HTMLElement {
+  const who = agent === "claude" ? "Claude Code" : "Hermes Agent";
   const box = document.createElement("div");
   box.className = "claude-hooks";
   const note = document.createElement("div");
   note.className = "setting-desc";
   note.setAttribute("role", "status");
-  note.textContent = "Looking for Claude Code…";
+  note.textContent = `Looking for ${who}…`;
   const btn = document.createElement("button");
   btn.className = "set-btn";
   btn.hidden = true;
@@ -9124,24 +9125,24 @@ function claudeHooksControl(): HTMLElement {
   const pre = document.createElement("pre");
   pre.className = "claude-hooks-preview";
   pre.hidden = true;
-  type Status = { claude: boolean; installed: boolean; error?: string; preview: string };
+  type Status = { found: boolean; installed: boolean; error?: string; preview: string };
   let st: Status | null = null;
   const show = (s: Status) => {
     st = s;
     pre.hidden = true;
     confirm.hidden = true;
     pre.textContent = s.preview;
-    if (!s.claude) {
-      note.textContent = "Claude Code was not found on PATH.";
+    if (!s.found) {
+      note.textContent = `${who} was not found on PATH.`;
       btn.hidden = true;
     } else {
-      note.textContent = s.error ? `Claude Code could not say: ${s.error}` : s.installed ? "Installed." : "Not installed.";
+      note.textContent = s.error ? `${who} could not say: ${s.error}` : s.installed ? "Installed." : "Not installed.";
       btn.hidden = false;
       btn.textContent = s.installed ? "Remove" : "Set up…";
     }
   };
   const refresh = () =>
-    invoke<Status>("claude_hooks_status").then(show, (e) => (note.textContent = String(e)));
+    invoke<Status>(`${agent}_hooks_status`).then(show, (e) => (note.textContent = String(e)));
   const act = (cmd: string, doing: string) => {
     btn.disabled = confirm.disabled = true;
     note.textContent = doing;
@@ -9151,14 +9152,14 @@ function claudeHooksControl(): HTMLElement {
   };
   btn.addEventListener("click", () => {
     if (!st) return;
-    if (st.installed) act("claude_hooks_remove", "Removing…");
+    if (st.installed) act(`${agent}_hooks_remove`, "Removing…");
     else {
       pre.hidden = !pre.hidden;
       confirm.hidden = pre.hidden;
       note.textContent = pre.hidden ? "Not installed." : "This is what installing does:";
     }
   });
-  confirm.addEventListener("click", () => act("claude_hooks_install", "Installing…"));
+  confirm.addEventListener("click", () => act(`${agent}_hooks_install`, "Installing…"));
   box.append(note, pre, btn, confirm);
   void refresh();
   return box;
@@ -10389,7 +10390,12 @@ function buildSettingsPage() {
   settingRow(
     "Claude Code hooks",
     "What tells the tab what Claude is doing. Installed as a Claude Code plugin of GTerminal's own: GTerminal never edits your settings or your own hooks, and removing it takes it all out. Outside GTerminal the hooks do nothing.",
-    claudeHooksControl()
+    agentHooksControl("claude")
+  );
+  settingRow(
+    "Hermes Agent hooks",
+    "What tells the tab what Hermes is doing. Installed as a Hermes plugin of GTerminal's own: GTerminal never edits your config.yaml or your own hooks, and removing it takes it all out. It passes on only what state Hermes is in, never your prompts. Outside GTerminal it does nothing.",
+    agentHooksControl("hermes")
   );
   settingRow(
     "Say when a long command finishes",

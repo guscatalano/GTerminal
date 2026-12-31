@@ -499,7 +499,56 @@ struct Pane {
     _events: Subscription,
 }
 
-/// Settings' "Claude Code hooks" (core's claude_plugin).
+/// An agent whose hooks Settings installs, as core's claude_plugin and
+/// hermes_plugin do it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HookAgent {
+    Claude,
+    Hermes,
+}
+
+impl HookAgent {
+    fn index(self) -> usize {
+        self as usize
+    }
+    fn title(self) -> &'static str {
+        match self {
+            HookAgent::Claude => "Claude Code hooks",
+            HookAgent::Hermes => "Hermes Agent hooks",
+        }
+    }
+    fn who(self) -> &'static str {
+        match self {
+            HookAgent::Claude => "Claude Code",
+            HookAgent::Hermes => "Hermes Agent",
+        }
+    }
+    fn installed(self) -> Option<Result<bool, String>> {
+        match self {
+            HookAgent::Claude => gterminal_core::claude_plugin::installed(),
+            HookAgent::Hermes => gterminal_core::hermes_plugin::installed(),
+        }
+    }
+    fn act(self, install: bool) -> Result<(), String> {
+        use gterminal_core::{claude_plugin as cp, hermes_plugin as hp};
+        match (self, install) {
+            (HookAgent::Claude, true) => cp::install(updates::CURRENT),
+            (HookAgent::Claude, false) => cp::remove(),
+            (HookAgent::Hermes, true) => hp::install(updates::CURRENT),
+            (HookAgent::Hermes, false) => hp::remove(),
+        }
+    }
+    fn preview(self) -> String {
+        use gterminal_core::{claude_plugin as cp, hermes_plugin as hp};
+        match self {
+            HookAgent::Claude => cp::home().map(|h| cp::preview(&h, updates::CURRENT)),
+            HookAgent::Hermes => cp::home().zip(hp::hermes_home()).map(|(h, hh)| hp::preview(&h, &hh, updates::CURRENT)),
+        }
+        .unwrap_or_default()
+    }
+}
+
+/// Settings' hooks row for one agent: what is known, and what is under way.
 #[derive(Default)]
 struct ClaudeHooks {
     /// Asked of Claude yet, this run.
@@ -1153,7 +1202,8 @@ struct Workspace {
     /// Whether a WSL distro is there to offer, found once off the UI thread.
     wsl: bool,
     /// Settings' "Claude Code hooks": what Claude said, and what is shown.
-    hooks: ClaudeHooks,
+    /// Per HookAgent, by its index.
+    hooks: [ClaudeHooks; 2],
     /// The window's size, so a menu is kept inside it.
     viewport: gpui::Size<gpui::Pixels>,
 }
@@ -7158,21 +7208,27 @@ impl Workspace {
     /// opening); "Set up…" shows the exact change and only "Install" makes
     /// it; "Remove" takes it out.
     fn claude_hooks_rows(&mut self, query: &str, fg: u32, cx: &mut Context<Self>) -> Vec<(&'static str, gpui::AnyElement)> {
-        let title = "Claude Code hooks";
+        let mut rows = self.agent_hooks_rows(HookAgent::Claude, query, fg, cx);
+        rows.extend(self.agent_hooks_rows(HookAgent::Hermes, query, fg, cx));
+        rows
+    }
+
+    fn agent_hooks_rows(&mut self, which: HookAgent, query: &str, fg: u32, cx: &mut Context<Self>) -> Vec<(&'static str, gpui::AnyElement)> {
+        let (title, who, i) = (which.title(), which.who(), which.index());
         let q = query.trim().to_lowercase();
         if !(q.is_empty() || title.to_lowercase().contains(&q) || settings::description(title).to_lowercase().contains(&q)) {
             return Vec::new();
         }
-        if !self.hooks.asked {
-            self.hooks.asked = true;
-            self.claude_hooks_refresh(cx);
+        if !self.hooks[i].asked {
+            self.hooks[i].asked = true;
+            self.claude_hooks_refresh(which, cx);
         }
         let accent = self.theme.accent;
-        let h = &self.hooks;
+        let h = &self.hooks[i];
         let note = h.note.clone().unwrap_or_else(|| match &h.status {
-            None => "Looking for Claude Code…".into(),
-            Some(None) => "Claude Code was not found on PATH.".into(),
-            Some(Some(Err(e))) => format!("Claude Code could not say: {e}"),
+            None => format!("Looking for {who}…"),
+            Some(None) => format!("{who} was not found on PATH."),
+            Some(Some(Err(e))) => format!("{who} could not say: {e}"),
             Some(Some(Ok(true))) => "Installed.".into(),
             Some(Some(Ok(false))) if h.preview_open => "This is what installing does:".into(),
             Some(Some(Ok(false))) => "Not installed.".into(),
@@ -7180,13 +7236,13 @@ impl Workspace {
         let installed = matches!(h.status, Some(Some(Ok(true))));
         let claude_here = matches!(h.status, Some(Some(_)));
         let mut control = div().flex().flex_col().gap(px(6.0)).child(
-            div().id("hooks-note").role(Role::Status).aria_label(SharedString::from(note.clone())).text_size(px(12.0)).text_color(alpha(fg, 0.7)).child(note),
+            div().id(("hooks-note", i)).role(Role::Status).aria_label(SharedString::from(note.clone())).text_size(px(12.0)).text_color(alpha(fg, 0.7)).child(note),
         );
         if h.preview_open && !installed {
-            let preview = gterminal_core::claude_plugin::home().map(|home| gterminal_core::claude_plugin::preview(&home, updates::CURRENT)).unwrap_or_default();
+            let preview = which.preview();
             control = control.child(
                 div()
-                    .id("hooks-preview")
+                    .id(("hooks-preview", i))
                     .role(Role::Note)
                     .aria_label(SharedString::from(preview.clone()))
                     .p(px(8.0))
@@ -7200,15 +7256,15 @@ impl Workspace {
         if claude_here && !h.busy {
             let mut buttons = div().flex().gap(px(6.0));
             if installed {
-                buttons = buttons.child(list_pill("hooks-remove".into(), "Remove".into(), "Claude Code hooks: Remove".into(), false, fg, accent).on_click(cx.listener(|ws, _e, _w, cx| ws.claude_hooks_act(false, cx))));
+                buttons = buttons.child(list_pill(format!("{}-{i}", "hooks-remove").into(), "Remove".into(), format!("{title}: Remove").into(), false, fg, accent).on_click(cx.listener(move |ws, _e, _w, cx| ws.claude_hooks_act(which, false, cx))));
             } else {
-                buttons = buttons.child(list_pill("hooks-setup".into(), "Set up…".into(), "Claude Code hooks: Set up".into(), h.preview_open, fg, accent).on_click(cx.listener(|ws, _e, _w, cx| {
-                    ws.hooks.preview_open = !ws.hooks.preview_open;
-                    ws.hooks.note = None;
+                buttons = buttons.child(list_pill(format!("{}-{i}", "hooks-setup").into(), "Set up…".into(), format!("{title}: Set up").into(), h.preview_open, fg, accent).on_click(cx.listener(move |ws, _e, _w, cx| {
+                    ws.hooks[i].preview_open = !ws.hooks[i].preview_open;
+                    ws.hooks[i].note = None;
                     cx.notify();
                 })));
                 if h.preview_open {
-                    buttons = buttons.child(list_pill("hooks-install".into(), "Install".into(), "Claude Code hooks: Install".into(), false, fg, accent).on_click(cx.listener(|ws, _e, _w, cx| ws.claude_hooks_act(true, cx))));
+                    buttons = buttons.child(list_pill(format!("{}-{i}", "hooks-install").into(), "Install".into(), format!("{title}: Install").into(), false, fg, accent).on_click(cx.listener(move |ws, _e, _w, cx| ws.claude_hooks_act(which, true, cx))));
                 }
             }
             control = control.child(buttons);
@@ -7216,33 +7272,35 @@ impl Workspace {
         vec![(title, list_row(title, fg, control.into_any_element()))]
     }
 
-    fn claude_hooks_refresh(&mut self, cx: &mut Context<Self>) {
+    fn claude_hooks_refresh(&mut self, which: HookAgent, cx: &mut Context<Self>) {
+        let i = which.index();
         cx.spawn(async move |this, cx| {
-            let status = cx.background_executor().spawn(async { gterminal_core::claude_plugin::installed() }).await;
-            trace(&format!("claude hooks: {}", match &status { None => "no claude".into(), Some(Ok(i)) => format!("installed {i}"), Some(Err(e)) => format!("error {e}") }));
+            let status = cx.background_executor().spawn(async move { which.installed() }).await;
+            trace(&format!("{}: {}", which.title(), match &status { None => "not found".into(), Some(Ok(i)) => format!("installed {i}"), Some(Err(e)) => format!("error {e}") }));
             let _ = this.update(cx, |ws, cx| {
-                ws.hooks.status = Some(status);
+                ws.hooks[i].status = Some(status);
                 cx.notify();
             });
         })
         .detach();
     }
 
-    fn claude_hooks_act(&mut self, install: bool, cx: &mut Context<Self>) {
-        self.hooks.busy = true;
-        self.hooks.note = Some(if install { "Installing…" } else { "Removing…" }.into());
+    fn claude_hooks_act(&mut self, which: HookAgent, install: bool, cx: &mut Context<Self>) {
+        let i = which.index();
+        self.hooks[i].busy = true;
+        self.hooks[i].note = Some(if install { "Installing…" } else { "Removing…" }.into());
         cx.notify();
         cx.spawn(async move |this, cx| {
             let done = cx
                 .background_executor()
-                .spawn(async move { if install { gterminal_core::claude_plugin::install(updates::CURRENT) } else { gterminal_core::claude_plugin::remove() } })
+                .spawn(async move { which.act(install) })
                 .await;
-            trace(&format!("claude hooks: {} {}", if install { "install" } else { "remove" }, match &done { Ok(()) => "ok".into(), Err(e) => format!("failed: {e}") }));
+            trace(&format!("{}: {} {}", which.title(), if install { "install" } else { "remove" }, match &done { Ok(()) => "ok".into(), Err(e) => format!("failed: {e}") }));
             let _ = this.update(cx, |ws, cx| {
-                ws.hooks.busy = false;
-                ws.hooks.preview_open = false;
-                ws.hooks.note = done.err();
-                ws.claude_hooks_refresh(cx);
+                ws.hooks[i].busy = false;
+                ws.hooks[i].preview_open = false;
+                ws.hooks[i].note = done.err();
+                ws.claude_hooks_refresh(which, cx);
             });
         })
         .detach();
@@ -9489,7 +9547,7 @@ fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut 
                 user_closed: Default::default(),
                 tab_armed: None,
                 wsl: false,
-                hooks: ClaudeHooks::default(),
+                hooks: Default::default(),
                 viewport: gpui::size(px(1100.0), px(720.0)),
             };
             trace(&format!("window number {number}"));

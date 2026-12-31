@@ -52,6 +52,7 @@ pub fn name(agent: &str) -> String {
         "opencode" => "OpenCode",
         "copilot" => "Copilot",
         "agy" => "Antigravity",
+        "hermes" => "Hermes",
         other => other,
     }
     .to_string()
@@ -190,6 +191,7 @@ mod tests {
     #[test]
     fn an_unknown_agent_keeps_its_name() {
         assert_eq!(name("codex"), "Codex");
+        assert_eq!(name("hermes"), "Hermes");
         assert_eq!(name("newbot"), "newbot");
     }
 

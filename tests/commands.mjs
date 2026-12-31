@@ -71,6 +71,7 @@ const OFF_UI_THREAD = new Set([
   "file_exists",
   // A file lookup beside the exe, which can stall like any other.
   "gpui_available", "claude_hooks_status", "claude_hooks_install", "claude_hooks_remove",
+  "hermes_hooks_status", "hermes_hooks_install", "hermes_hooks_remove",
   // Writes a whole transcript to wherever the save dialog pointed,
   // which may be a network share that is not answering.
   "write_export",

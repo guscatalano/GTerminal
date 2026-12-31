@@ -26,6 +26,7 @@ const NAMES: Record<string, string> = {
   opencode: "OpenCode",
   copilot: "Copilot",
   agy: "Antigravity",
+  hermes: "Hermes",
 };
 
 /// "claude" → "Claude". An agent this list does not know keeps the name it

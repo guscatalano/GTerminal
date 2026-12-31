@@ -32,7 +32,7 @@ check("unknown is shown, not hidden", agentBadge(info("unknown"), true)?.cls, "a
 check("no agent, no badge", agentBadge(undefined, true), null);
 
 // ── names ──────────────────────────────────────────────────────────────
-check("known names", ["claude", "codex", "opencode", "copilot"].map(agentName), ["Claude", "Codex", "OpenCode", "Copilot"]);
+check("known names", ["claude", "codex", "opencode", "copilot", "hermes"].map(agentName), ["Claude", "Codex", "OpenCode", "Copilot", "Hermes"]);
 check("an unknown agent keeps its own name", agentName("newthing"), "newthing");
 check("and is badged as itself", agentBadge({ agent: "newthing", state: "working", since_ms: 1 }, true)?.label, "newthing is working");
 

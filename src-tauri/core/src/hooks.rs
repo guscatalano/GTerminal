@@ -64,6 +64,48 @@ pub fn claude(v: &Value) -> Option<Report> {
     }
 }
 
+/// Hermes Agent, from the JSON its shell hooks get on stdin: the event's own
+/// fields sit under `extra` (hermes-agent agent/shell_hooks/wire.py). Our
+/// Hermes plugin sends the same shape, so one table serves both.
+pub fn hermes(v: &Value) -> Option<Report> {
+    let event = s(v, "hook_event_name")?;
+    let extra = v.get("extra").unwrap_or(&Value::Null);
+    let x = |key: &str| s(extra, key).or_else(|| s(v, key));
+    // A delegated subagent's turns are not the agent's: its turn ending must
+    // not mark the tab finished while the parent still works.
+    if x("parent_session_id").is_some() {
+        return None;
+    }
+    match event {
+        "pre_llm_call" | "on_tool_start" => report(AgentState::Working, v, "session_id", None),
+        // Fires right before Hermes blocks on a person, whatever for.
+        "on_human_input_request" => {
+            let why = match x("kind") {
+                Some("clarify") => "has a question",
+                Some("sudo") => "needs a password",
+                _ => "needs permission",
+            };
+            report(AgentState::Blocked, v, "session_id", Some(why.into()))
+        }
+        "pre_approval_request" => report(AgentState::Blocked, v, "session_id", Some("needs permission".into())),
+        "on_human_input_resolved" | "post_approval_response" => report(AgentState::Working, v, "session_id", None),
+        // Despite the name, the end of every turn, not of the session.
+        "on_session_end" => {
+            let flag = |key: &str| extra.get(key).and_then(Value::as_bool).unwrap_or(false);
+            if flag("interrupted") {
+                report(AgentState::Idle, v, "session_id", None)
+            } else if flag("failed") {
+                report(AgentState::Done, v, "session_id", Some("stopped on an error".into()))
+            } else {
+                report(AgentState::Done, v, "session_id", None)
+            }
+        }
+        // The real end: quit, /new, /reset.
+        "on_session_finalize" | "on_session_reset" => report(AgentState::None, v, "session_id", None),
+        _ => None,
+    }
+}
+
 /// The agent's own words, when it gave any, else ours.
 fn msg(v: &Value, fallback: &str) -> String {
     s(v, "message").unwrap_or(fallback).to_string()
@@ -88,6 +130,7 @@ pub fn without_bom<R: std::io::Read>(mut r: R) -> std::io::Result<impl std::io::
 pub fn for_agent(agent: &str) -> Option<fn(&Value) -> Option<Report>> {
     match agent {
         "claude" => Some(claude),
+        "hermes" => Some(hermes),
         _ => None,
     }
 }
@@ -190,6 +233,51 @@ mod tests {
     #[test]
     fn agents_by_name() {
         assert!(for_agent("claude").is_some());
+        assert!(for_agent("hermes").is_some());
         assert!(for_agent("nobody").is_none());
+    }
+
+    /// A Hermes shell-hook payload: the event's own fields under `extra`.
+    fn hermes_says(event: &str, extra: Value) -> Option<(AgentState, Option<String>)> {
+        let v = json!({"hook_event_name": event, "tool_name": null, "tool_input": null, "session_id": "s1", "cwd": "C:\\w", "profile": "default", "extra": extra});
+        hermes(&v).map(|r| (r.state, r.message))
+    }
+
+    #[test]
+    fn hermes_working_names_its_conversation() {
+        let v = json!({"hook_event_name":"pre_llm_call","session_id":"20261231_abc","extra":{"turn_id":"t1","is_first_turn":true}});
+        let r = hermes(&v).unwrap();
+        assert_eq!((r.state, r.conversation.as_deref()), (AgentState::Working, Some("20261231_abc")));
+        assert_eq!(hermes_says("on_tool_start", json!({"tool_name":"terminal"})), Some((AgentState::Working, None)));
+    }
+
+    #[test]
+    fn hermes_waiting_on_you_blocks_and_says_why() {
+        assert_eq!(hermes_says("on_human_input_request", json!({"kind":"approval","prompt":"rm x"})), Some((AgentState::Blocked, Some("needs permission".into()))));
+        assert_eq!(hermes_says("on_human_input_request", json!({"kind":"clarify"})), Some((AgentState::Blocked, Some("has a question".into()))));
+        assert_eq!(hermes_says("on_human_input_request", json!({"kind":"sudo"})), Some((AgentState::Blocked, Some("needs a password".into()))));
+        assert_eq!(hermes_says("pre_approval_request", json!({"command":"rm x","surface":"cli"})), Some((AgentState::Blocked, Some("needs permission".into()))));
+        assert_eq!(hermes_says("on_human_input_resolved", json!({"kind":"approval","outcome":"once"})), Some((AgentState::Working, None)));
+        assert_eq!(hermes_says("post_approval_response", json!({"choice":"deny"})), Some((AgentState::Working, None)));
+    }
+
+    #[test]
+    fn hermes_turn_end_is_done_unless_interrupted() {
+        assert_eq!(hermes_says("on_session_end", json!({"completed":true,"failed":false,"interrupted":false})), Some((AgentState::Done, None)));
+        assert_eq!(hermes_says("on_session_end", json!({"completed":false,"interrupted":true})), Some((AgentState::Idle, None)));
+        assert_eq!(hermes_says("on_session_end", json!({"completed":false,"failed":true})), Some((AgentState::Done, Some("stopped on an error".into()))));
+        assert_eq!(hermes_says("on_session_finalize", json!({"reason":"session_boundary"})), Some((AgentState::None, None)));
+        assert_eq!(hermes_says("on_session_reset", json!({"reason":"new_session"})), Some((AgentState::None, None)));
+    }
+
+    #[test]
+    fn hermes_subagents_and_noise_say_nothing() {
+        assert_eq!(hermes_says("on_session_end", json!({"completed":true,"parent_session_id":"p"})), None);
+        let top = json!({"hook_event_name":"on_session_end","session_id":"c","parent_session_id":"p","extra":{"completed":true}});
+        assert_eq!(hermes(&top), None, "our plugin puts it at the top level");
+        for e in ["on_session_start", "post_llm_call", "on_stream_delta", "pre_api_request", "subagent_stop"] {
+            assert_eq!(hermes_says(e, json!({})), None, "{e}");
+        }
+        assert_eq!(hermes(&json!({"session_id":"a"})), None);
     }
 }

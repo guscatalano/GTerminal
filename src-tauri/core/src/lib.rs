@@ -4,5 +4,6 @@
 
 pub mod agent;
 pub mod claude_plugin;
+pub mod hermes_plugin;
 pub mod hooks;
 pub mod mux;

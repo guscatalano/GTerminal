@@ -104,6 +104,24 @@ Notes that change the design:
 - **OpenCode 2 runs one shared server** for all clients, and server plugins
   do not have the tab's environment. The TUI plugin runs in the tab's client
   process, so it does. V1 plugins do not run in V2; only V2 is supported.
+- **Hermes Agent** (core's `hooks::hermes`, from hermes-agent's source,
+  v1.1.2): working on `pre_llm_call` and `on_tool_start`; blocked on
+  `on_human_input_request` (kind `approval` → needs permission, `clarify` →
+  has a question, `sudo` → needs a password) and `pre_approval_request`;
+  back to working on `on_human_input_resolved` and `post_approval_response`;
+  `on_session_end` is the end of every turn, not of the session: done, or
+  idle when `interrupted`, done "stopped on an error" when `failed`;
+  `on_session_finalize` and `on_session_reset` clear. A delegated subagent's
+  events (a `parent_session_id`) say nothing. Conversation id: `session_id`.
+- **Interactive Hermes, like OpenCode 2, runs one shared gateway** for every
+  session, whose environment is whichever terminal started it. A session's
+  client sends the gateway an allowlisted copy of its terminal's
+  environment (`client_env`), and `terminal.client_env_passthrough` adds
+  names to the allowlist; the plugin reads `GTERMINAL_SESSION` and
+  `GTERMINAL_DIR` from there, never from the gateway's own environment.
+  Since the reporter runs under the gateway, not in the tab, the daemon has
+  no agent process to watch (`watching: null`): a Hermes that is killed
+  keeps its last mark until the tab's next report or `seen`.
 - **Gemini CLI became Antigravity (`agy`)**, whose hooks have no
   waiting-for-the-user event. It gets working and done only, and `blocked`
   is never claimed for it: "prefer unknown to a guess".
@@ -127,6 +145,21 @@ removal deletes what was added and nothing else:
   leaves those two keys empty. Checked on a fresh Windows with Claude Code
   2.1.358: a hook of the user's own survived install and removal, `claude
   plugin validate` passes, and the plugin's hooks ran the reporter.
+- **Hermes Agent:** a directory plugin (core's `hermes_plugin.rs`). Hermes
+  takes shell hooks only from config.yaml, so GTerminal writes a plugin
+  folder of its own, `<HERMES_HOME>\plugins\gterminal-agent-status` (Python:
+  each event hands gterminal-report the JSON a shell hook would get, cut to
+  the fields the state needs, never the prompt; in order, off the agent's
+  thread), and runs `hermes plugins enable gterminal-agent-status
+  --no-allow-tool-override` and `hermes config set
+  terminal.client_env_passthrough`, adding the two names to whatever the
+  list holds. Removal is `hermes plugins disable`, `hermes plugins remove`,
+  and the two names taken out again. GTerminal never writes config.yaml
+  itself. Checked on a fresh Windows with Hermes Agent v1.1.2: a name of the
+  user's own in the list survived install and removal, both are idempotent,
+  and the plugin reported working and blocked from a gateway session. Not
+  yet checked from a Store (MSIX) install, whose writes under AppData may be
+  redirected into the package, out of Hermes's sight.
 - **Copilot CLI:** a file of our own in `%USERPROFILE%\.copilot\hooks\`.
 - **OpenCode:** a file of our own in its global plugins folder (Windows path
   is *test*; the docs only say `~/.config/opencode`).
@@ -149,7 +182,7 @@ killed agent with no SessionEnd still clears.
 
 ## Order of work
 
-Done so far (PR #3): 1 to 4, and the GPUI window's badge, `seen` and Settings row - the daemon side, the reporter with Claude's table, and the window's badge, `seen` and exact resume (`claude --resume <id>`, `codex resume <id>`, `opencode -s <id>`, from the conversation id saved in the session's checkpoint).
+Done so far (PR #3): 1 to 4, Hermes Agent's table and plugin, and the GPUI window's badge, `seen` and Settings row - the daemon side, the reporter with Claude's table, and the window's badge, `seen` and exact resume (`claude --resume <id>`, `codex resume <id>`, `opencode -s <id>`, from the conversation id saved in the session's checkpoint).
 
 1. Daemon: `GTERMINAL_SESSION`, `report`, `seen`, state in `list`, the
    agent-process watch; protocol doc and `can`. Tests in core.
