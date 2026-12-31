@@ -109,7 +109,7 @@ jobs:
       - name: Build release exe (no installer bundles)
         run: npx tauri build --no-bundle
 
-      - name: Build the GPUI window (opt-in "Window engine: New")
+      - name: 'Build the GPUI window (opt-in "Window engine: New")'
         # Its own workspace and its own pinned toolchain (rust-toolchain.toml
         # there): installed explicitly, not left to rustup's auto-install.
         shell: pwsh

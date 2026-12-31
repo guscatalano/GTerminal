@@ -142,7 +142,7 @@ jobs:
       - name: Build MSI + NSIS bundles
         run: npx tauri build --bundles msi,nsis
 
-      - name: Build the GPUI window (opt-in "Window engine: New")
+      - name: 'Build the GPUI window (opt-in "Window engine: New")'
         # Its own workspace and its own pinned toolchain (rust-toolchain.toml
         # there): installed explicitly, not left to rustup's auto-install.
         shell: pwsh
