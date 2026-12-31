@@ -86,6 +86,26 @@ static T0: OnceLock<Instant> = OnceLock::new();
 
 /// Timestamps relative to process start, appended to the file GTPROTO_TRACE
 /// names. A file, because a windows-subsystem exe has no stderr.
+/// GTPROTO_TRACE_TIMING: how long the settings page takes to build, by
+/// section, and how long each frame takes from render to the next frame.
+fn timing_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("GTPROTO_TRACE_TIMING").is_some())
+}
+
+fn timed<T>(label: &str, f: impl FnOnce() -> T) -> T {
+    if !timing_on() {
+        return f();
+    }
+    let t = Instant::now();
+    let out = f();
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    if ms >= 0.5 {
+        trace(&format!("timing: {label} {ms:.1} ms"));
+    }
+    out
+}
+
 pub(crate) fn trace(what: &str) {
     uilog::note(what);
     if let Some(path) = std::env::var_os("GTPROTO_TRACE") {
@@ -7260,23 +7280,23 @@ impl Workspace {
                     .filter(|r| r.section == *section && settings::shown(r, &config) && settings::matches(r, &query, &settings::labels(r, &themes)))
                     .collect();
                 settings::in_app_order(&mut rows);
-                let drawn = match *section {
+                let drawn = timed(&format!("section {section} drawn"), || match *section {
                     "Updates" => self.update_rows(&query, fg, cx),
                     "Remote control" => self.remote_rows(&query, fg, accent, cx),
                     "Keyboard shortcuts" => self.shortcut_rows(&query, fg),
                     "About" => self.about_rows(&query, fg, accent, cx),
                     "Diagnostics" => self.diagnostics_rows(&query, fg, cx),
                     _ => Vec::new(),
-                };
+                });
                 // Rows drawn here, after one of the section's: Templates and
                 // Workspaces after Default directory, the bar's three lists
                 // after Refresh (ms), as the app's.
-                let (after, mut presets_here) = match *section {
+                let (after, mut presets_here) = timed(&format!("section {section} lists"), || match *section {
                     "Appearance" => ("theme", Some(self.custom_theme_rows(&query, fg, bg, accent, editing.as_ref(), choosing, caret, cx))),
                     "Sessions" => ("default_cwd", Some(self.preset_rows(&query, fg, bg, accent, editing.as_ref(), choosing, caret, cx))),
                     "Status bar" if config["status_bar"].as_bool().unwrap_or(true) => ("status_interval_ms", Some(self.status_list_rows(&query, fg, bg, accent, editing.as_ref(), choosing, caret, cx))),
                     _ => ("", None),
-                };
+                });
                 if rows.is_empty() && drawn.is_empty() && presets_here.as_ref().is_none_or(|p| p.is_empty()) {
                     continue;
                 }
@@ -7285,7 +7305,7 @@ impl Workspace {
                 }
                 for row in rows {
                     shown_titles.push(row.title);
-                    group_rows.push(self_row(row, &config, &theme_default, &themes, editing.as_ref(), choosing, hotkey, caret, fg, bg, accent, cx));
+                    group_rows.push(timed(&format!("row {}", row.title), || self_row(row, &config, &theme_default, &themes, editing.as_ref(), choosing, hotkey, caret, fg, bg, accent, cx)));
                     // Templates and Workspaces come after Default directory,
                     // as the app's.
                     if row.key == after {
@@ -8823,8 +8843,12 @@ impl Render for Workspace {
         let content = self.tabs.get(self.active).map(|t| (t.id, t.focused, t.layout.clone()));
         let side_caret = self.caret_showing();
         let side = (self.sidebar_on && !self.zen).then(|| self.sidebar(side_caret, cx));
+        if timing_on() && self.settings.is_some() {
+            let t = Instant::now();
+            window.on_next_frame(move |_, _| trace(&format!("timing: frame {:.1} ms from render", t.elapsed().as_secs_f64() * 1000.0)));
+        }
         let page = if self.settings.is_some() {
-            Some(self.settings_page(cx))
+            Some(timed("settings page", || self.settings_page(cx)))
         } else if self.history.is_some() {
             Some(self.history_page(cx))
         } else {
