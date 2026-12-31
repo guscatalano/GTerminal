@@ -742,6 +742,30 @@ fn agent_seen(id: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// Claude Code's hooks for agent status (core's claude_plugin): whether
+/// Claude is here, whether ours are installed, and exactly what installing
+/// would change, for Settings to show before it is done.
+#[tauri::command(async)]
+fn claude_hooks_status() -> serde_json::Value {
+    use gterminal_core::claude_plugin as cp;
+    let preview = cp::home().map(|h| cp::preview(&h, env!("CARGO_PKG_VERSION"))).unwrap_or_default();
+    match cp::installed() {
+        None => serde_json::json!({ "claude": false, "installed": false, "preview": preview }),
+        Some(Ok(i)) => serde_json::json!({ "claude": true, "installed": i, "preview": preview }),
+        Some(Err(e)) => serde_json::json!({ "claude": true, "installed": false, "error": e, "preview": preview }),
+    }
+}
+
+#[tauri::command(async)]
+fn claude_hooks_install() -> Result<(), String> {
+    gterminal_core::claude_plugin::install(env!("CARGO_PKG_VERSION"))
+}
+
+#[tauri::command(async)]
+fn claude_hooks_remove() -> Result<(), String> {
+    gterminal_core::claude_plugin::remove()
+}
+
 #[tauri::command(async)]
 fn kill_session(id: u32) -> Result<(), String> {
     mux::client::control(&Request::Kill { id })?;
@@ -1967,6 +1991,9 @@ pub fn run() {
             gpui_available,
             list_sessions,
             agent_seen,
+            claude_hooks_status,
+            claude_hooks_install,
+            claude_hooks_remove,
             create_session,
             attach_session,
             peek_session,

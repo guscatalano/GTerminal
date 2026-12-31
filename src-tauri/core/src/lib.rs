@@ -3,5 +3,6 @@
 //! depends on a window toolkit.
 
 pub mod agent;
+pub mod claude_plugin;
 pub mod hooks;
 pub mod mux;

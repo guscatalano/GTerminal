@@ -10,8 +10,13 @@
 # beside it as gterminal-gpui.exe, the opt-in "Window engine: New": the app
 # hands a launch to it when that setting asks. A Store package must carry
 # it; a sideload one includes it when it has been built.
-# Run: pwsh tools/make-msix.ps1 [-ForStore] [-Exe path] [-GpuiExe path] [-OutDir path]
-param([switch] $ForStore, [string] $Exe, [string] $GpuiExe, [string] $OutDir)
+# gterminal-report.exe (gterminal-core's program, `cargo build --release -p
+# gterminal-core --bin gterminal-report` in src-tauri) goes beside it too:
+# what Claude's hooks run for agent status, copied from here by Settings'
+# "Claude Code hooks".
+#
+# Run: pwsh tools/make-msix.ps1 [-ForStore] [-Exe path] [-GpuiExe path] [-ReportExe path] [-OutDir path]
+param([switch] $ForStore, [string] $Exe, [string] $GpuiExe, [string] $ReportExe, [string] $OutDir)
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
 $repo = Split-Path $PSScriptRoot -Parent
@@ -21,6 +26,11 @@ $gpui = if ($GpuiExe) { $GpuiExe } else { Join-Path $repo "proto\gpui-client\tar
 if (-not (Test-Path $gpui)) {
   if ($ForStore -or $GpuiExe) { throw "GPUI exe not found at $gpui - run 'cargo build --release' in proto/gpui-client first" }
   $gpui = $null
+}
+$report = if ($ReportExe) { $ReportExe } else { Join-Path (Split-Path $exe -Parent) "gterminal-report.exe" }
+if (-not (Test-Path $report)) {
+  if ($ForStore -or $ReportExe) { throw "gterminal-report.exe not found at $report - run 'cargo build --release -p gterminal-core --bin gterminal-report' in src-tauri first" }
+  $report = $null
 }
 
 # version from tauri.conf.json (MSIX wants four parts)
@@ -43,7 +53,7 @@ New-Item -ItemType Directory -Force (Join-Path $stage "Assets") | Out-Null
 # Every exe must carry its own VC++ runtime: a fresh Windows has no
 # VCRUNTIME140.dll, and an exe that imports it shows a loader error and no
 # window (the GPUI one did, before its build.rs linked it in).
-foreach ($e in @($exe, $gpui) | Where-Object { $_ }) {
+foreach ($e in @($exe, $gpui, $report) | Where-Object { $_ }) {
   $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($e))
   if ($text.IndexOf("vcruntime140", [StringComparison]::OrdinalIgnoreCase) -ge 0) {
     throw "$e imports VCRUNTIME140.dll, which a fresh Windows does not have - link the runtime statically"
@@ -51,6 +61,7 @@ foreach ($e in @($exe, $gpui) | Where-Object { $_ }) {
 }
 Copy-Item $exe (Join-Path $stage "gterminal.exe")
 if ($gpui) { Copy-Item $gpui (Join-Path $stage "gterminal-gpui.exe"); "with the GPUI window: $gpui" }
+if ($report) { Copy-Item $report (Join-Path $stage "gterminal-report.exe"); "with the agent reporter: $report" }
 
 # scaled logos from the 256px icon
 $src = [System.Drawing.Image]::FromFile((Join-Path $repo "src-tauri\icons\128x128@2x.png"))

@@ -113,11 +113,20 @@ Notes that change the design:
 Each agent gets GTerminal's hooks in a place that is GTerminal's own, so
 removal deletes what was added and nothing else:
 
-- **Claude Code:** a plugin. GTerminal ships a local marketplace folder and
-  runs `claude plugin marketplace add <folder>` and `claude plugin install
-  gterminal@gterminal`; removal is `claude plugin uninstall`. The user's
-  `settings.json` is never edited. (Installing needs the user's consent in
-  Claude; that is the point.)
+- **Claude Code:** a plugin (core's `claude_plugin.rs`). Settings → Keyboard
+  and input → "Claude Code hooks" shows the exact change, then on a second
+  click copies the reporter to `%USERPROFILE%\.gterminal\bin` (a Store
+  install's own folder changes with each update), writes a local marketplace
+  folder to `%USERPROFILE%\.gterminal\claude-plugin` (not AppData, which a
+  package may redirect out of Claude's sight), and runs `claude plugin
+  marketplace add <folder>` and `claude plugin install
+  gterminal-agent-status@gterminal --scope user`. Removal is `claude plugin
+  marketplace remove gterminal`, which uninstalls the plugin with it.
+  GTerminal never edits `settings.json`; Claude's own commands record the
+  plugin there (`enabledPlugins`, `extraKnownMarketplaces`), and removal
+  leaves those two keys empty. Checked on a fresh Windows with Claude Code
+  2.1.358: a hook of the user's own survived install and removal, `claude
+  plugin validate` passes, and the plugin's hooks ran the reporter.
 - **Copilot CLI:** a file of our own in `%USERPROFILE%\.copilot\hooks\`.
 - **OpenCode:** a file of our own in its global plugins folder (Windows path
   is *test*; the docs only say `~/.config/opencode`).
@@ -140,7 +149,7 @@ killed agent with no SessionEnd still clears.
 
 ## Order of work
 
-Done so far (PR #3): 1, 2 and 3 - the daemon side, the reporter with Claude's table, and the window's badge, `seen` and exact resume (`claude --resume <id>`, `codex resume <id>`, `opencode -s <id>`, from the conversation id saved in the session's checkpoint).
+Done so far (PR #3): 1 to 4, and the GPUI window's badge, `seen` and Settings row - the daemon side, the reporter with Claude's table, and the window's badge, `seen` and exact resume (`claude --resume <id>`, `codex resume <id>`, `opencode -s <id>`, from the conversation id saved in the session's checkpoint).
 
 1. Daemon: `GTERMINAL_SESSION`, `report`, `seen`, state in `list`, the
    agent-process watch; protocol doc and `can`. Tests in core.

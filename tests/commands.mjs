@@ -70,7 +70,7 @@ const OFF_UI_THREAD = new Set([
   // may be on a network share that is not answering.
   "file_exists",
   // A file lookup beside the exe, which can stall like any other.
-  "gpui_available",
+  "gpui_available", "claude_hooks_status", "claude_hooks_install", "claude_hooks_remove",
   // Writes a whole transcript to wherever the save dialog pointed,
   // which may be a network share that is not answering.
   "write_export",

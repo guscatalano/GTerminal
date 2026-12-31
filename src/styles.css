@@ -3380,3 +3380,7 @@ input.set-control {
   align-self: flex-start;
 }
 
+
+/* Settings: Claude's hooks, and the exact change installing makes. */
+.claude-hooks { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; max-width: 420px; }
+.claude-hooks-preview { margin: 0; padding: 8px; max-width: 100%; overflow-x: auto; font-size: 11px; line-height: 1.4; white-space: pre; background: var(--bg2, rgba(127,127,127,0.12)); border-radius: 4px; }

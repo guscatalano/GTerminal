@@ -9104,6 +9104,66 @@ function settingRow(title: string, desc: string, control: HTMLElement) {
   settingsList.appendChild(row);
 }
 
+/// Settings' install / remove for Claude's hooks. Installing first shows
+/// the exact change (files written, commands run) and waits for a second
+/// click; nothing is done on the first.
+function claudeHooksControl(): HTMLElement {
+  const box = document.createElement("div");
+  box.className = "claude-hooks";
+  const note = document.createElement("div");
+  note.className = "setting-desc";
+  note.setAttribute("role", "status");
+  note.textContent = "Looking for Claude Code…";
+  const btn = document.createElement("button");
+  btn.className = "set-btn";
+  btn.hidden = true;
+  const confirm = document.createElement("button");
+  confirm.className = "set-btn";
+  confirm.textContent = "Install";
+  confirm.hidden = true;
+  const pre = document.createElement("pre");
+  pre.className = "claude-hooks-preview";
+  pre.hidden = true;
+  type Status = { claude: boolean; installed: boolean; error?: string; preview: string };
+  let st: Status | null = null;
+  const show = (s: Status) => {
+    st = s;
+    pre.hidden = true;
+    confirm.hidden = true;
+    pre.textContent = s.preview;
+    if (!s.claude) {
+      note.textContent = "Claude Code was not found on PATH.";
+      btn.hidden = true;
+    } else {
+      note.textContent = s.error ? `Claude Code could not say: ${s.error}` : s.installed ? "Installed." : "Not installed.";
+      btn.hidden = false;
+      btn.textContent = s.installed ? "Remove" : "Set up…";
+    }
+  };
+  const refresh = () =>
+    invoke<Status>("claude_hooks_status").then(show, (e) => (note.textContent = String(e)));
+  const act = (cmd: string, doing: string) => {
+    btn.disabled = confirm.disabled = true;
+    note.textContent = doing;
+    invoke(cmd)
+      .then(refresh, (e) => (note.textContent = String(e)))
+      .finally(() => (btn.disabled = confirm.disabled = false));
+  };
+  btn.addEventListener("click", () => {
+    if (!st) return;
+    if (st.installed) act("claude_hooks_remove", "Removing…");
+    else {
+      pre.hidden = !pre.hidden;
+      confirm.hidden = pre.hidden;
+      note.textContent = pre.hidden ? "Not installed." : "This is what installing does:";
+    }
+  });
+  confirm.addEventListener("click", () => act("claude_hooks_install", "Installing…"));
+  box.append(note, pre, btn, confirm);
+  void refresh();
+  return box;
+}
+
 // ── updates ─────────────────────────────────────────────────────────────
 // The Store round trip is submission, certification and a wait measured in
 // hours. Right for a release, wrong for finding out whether a fix works.
@@ -10325,6 +10385,11 @@ function buildSettingsPage() {
       renderAgentBadges();
       markAgentsSeen();
     })
+  );
+  settingRow(
+    "Claude Code hooks",
+    "What tells the tab what Claude is doing. Installed as a Claude Code plugin of GTerminal's own: GTerminal never edits your settings or your own hooks, and removing it takes it all out. Outside GTerminal the hooks do nothing.",
+    claudeHooksControl()
   );
   settingRow(
     "Say when a long command finishes",
