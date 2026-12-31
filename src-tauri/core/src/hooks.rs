@@ -28,6 +28,12 @@ pub fn claude(v: &Value) -> Option<Report> {
     let event = s(v, "hook_event_name")?;
     match event {
         "SessionStart" => report(AgentState::Idle, v, "session_id", None),
+        // A question Claude asks is its AskUserQuestion tool: no
+        // Notification fires for it, so the tool starting is the moment it
+        // waits on you (and the tool finishing, below, is the answer).
+        "PreToolUse" if s(v, "tool_name") == Some("AskUserQuestion") => {
+            report(AgentState::Blocked, v, "session_id", Some("has a question".into()))
+        }
         "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PostToolBatch"
         | "PreCompact" => report(AgentState::Working, v, "session_id", None),
         // Fires the moment a tool call needs a decision - the notification
@@ -114,6 +120,10 @@ mod tests {
 
     #[test]
     fn a_permission_request_blocks_at_once_and_says_for_what() {
+        let q = claude_says(json!({"hook_event_name":"PreToolUse","session_id":"a","tool_name":"AskUserQuestion","tool_input":{}}));
+        assert_eq!(q, Some((AgentState::Blocked, Some("has a question".into()))), "a question waits on you");
+        let a = claude_says(json!({"hook_event_name":"PostToolUse","session_id":"a","tool_name":"AskUserQuestion","tool_input":{},"tool_response":{}}));
+        assert_eq!(a.map(|x| x.0), Some(AgentState::Working), "answered: back to work");
         let r = claude_says(json!({"hook_event_name":"PermissionRequest","session_id":"a","tool_name":"Bash","tool_input":{}}));
         assert_eq!(r, Some((AgentState::Blocked, Some("needs permission for Bash".into()))));
     }
