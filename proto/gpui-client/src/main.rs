@@ -22,6 +22,7 @@
 //! benchmark that points LOCALAPPDATA somewhere else isolates both alike.
 #![windows_subsystem = "windows"]
 
+mod agents;
 mod aititles;
 mod blocks;
 mod chrome;
@@ -363,7 +364,17 @@ fn attach(id: u32) -> Result<(term::Link, flume::Receiver<Vec<u8>>)> {
                         break;
                     }
                 }
-                Some("exit") | Some("taken") => break,
+                // What the session's agent is doing (docs/agent-status.md),
+                // pushed when it changes and straight after an attach.
+                Some("agent") => {
+                    let info = agents::parse(&v["agent"]);
+                    trace(&format!("agent: {id} {}", info.as_ref().map(|i| format!("{:?}", i.state).to_lowercase()).unwrap_or_else(|| "none".into())));
+                    agents::set(id, info);
+                }
+                Some("exit") | Some("taken") => {
+                    agents::set(id, None);
+                    break;
+                }
                 _ => {}
             }
         }
@@ -486,6 +497,19 @@ struct Pane {
     /// The daemon's last word on the session: folder, programs, shell.
     info: Option<Info>,
     _events: Subscription,
+}
+
+/// Settings' "Claude Code hooks" (core's claude_plugin).
+#[derive(Default)]
+struct ClaudeHooks {
+    /// Asked of Claude yet, this run.
+    asked: bool,
+    /// None: not known yet; Some(None): Claude is not here.
+    status: Option<Option<Result<bool, String>>>,
+    preview_open: bool,
+    busy: bool,
+    /// Said instead of the status: an install or removal under way or failed.
+    note: Option<String>,
 }
 
 /// A tab: a tree of panes (layout.rs), one of them focused. Its id is the
@@ -1128,6 +1152,8 @@ struct Workspace {
     tab_armed: Option<(u32, Instant)>,
     /// Whether a WSL distro is there to offer, found once off the UI thread.
     wsl: bool,
+    /// Settings' "Claude Code hooks": what Claude said, and what is shown.
+    hooks: ClaudeHooks,
     /// The window's size, so a menu is kept inside it.
     viewport: gpui::Size<gpui::Pixels>,
 }
@@ -1582,6 +1608,27 @@ impl Render for NoGhost {
 const DIVIDER: f32 = 4.0;
 
 impl Workspace {
+    /// Tell the daemon which finished agents have now been seen (done →
+    /// idle): every pane of the tab in front of the person, while this
+    /// window is the active one (a minimized or tray-hidden window is not).
+    fn mark_agents_seen(&mut self, window: &Window) {
+        let on = agents::enabled(&mux::read_config());
+        let front = window.is_window_active();
+        let Some(t) = self.tabs.get(self.active) else { return };
+        for id in layout::leaves(&t.layout) {
+            let info = agents::get(id);
+            if agents::should_mark_seen(info.as_ref(), on, true, front, front) {
+                trace(&format!("agent: {id} seen"));
+                // Idle here at once, so the next frame does not ask again;
+                // the daemon's own word follows.
+                agents::set(id, info.map(|i| agents::Info { state: agents::State::Idle, ..i }));
+                std::thread::spawn(move || {
+                    let _ = control(Request::Seen { id });
+                });
+            }
+        }
+    }
+
     fn tab_of(&self, pane: u32) -> Option<usize> {
         self.tabs.iter().position(|t| layout::leaves(&t.layout).contains(&pane) || t.zoomed.as_ref().is_some_and(|z| layout::leaves(z).contains(&pane)))
     }
@@ -4055,7 +4102,10 @@ impl Workspace {
             editing: bool,
             /// A split's colour and how many panes it holds.
             split: Option<(u32, usize)>,
+            /// What an agent in it is doing: the most urgent of its panes.
+            agent: Option<agents::Badge>,
         }
+        let agents_on = agents::enabled(&mux::read_config());
         let tabs: Vec<T> = self
             .tabs
             .iter()
@@ -4080,6 +4130,10 @@ impl Workspace {
                     armed: armed == Some(t.focused) || x_armed == Some(t.id),
                     editing,
                     split: self.split_of(t).map(|m| (m.color, layout::leaves(&t.layout).len())),
+                    agent: {
+                        let infos: Vec<Option<agents::Info>> = layout::leaves(&t.layout).into_iter().map(agents::get).collect();
+                        agents::badge(agents::most_urgent(infos.iter().map(|i| i.as_ref())), agents_on)
+                    },
                 }
             })
             .collect();
@@ -4343,6 +4397,28 @@ impl Workspace {
                         .child(text)
                 }))
                 .when(!t.icon.is_empty(), |d| d.child(div().flex_none().w(px(16.0)).text_size(px(12.0)).child(t.icon)))
+                // The agent's mark: a glyph as well as a colour; blocked in
+                // the danger colour, as the app's .tab-agent.
+                .children(t.agent.clone().map(|b| {
+                    let label: SharedString = b.label.clone().into();
+                    let color = match b.state {
+                        agents::State::Blocked => alpha(ui.danger, 1.0),
+                        agents::State::Done => alpha(ui.accent, 1.0),
+                        agents::State::Working => alpha(ui.muted, 0.85),
+                        _ => alpha(ui.muted, 0.6),
+                    };
+                    div()
+                        .id(("tab-agent", i))
+                        .role(Role::Status)
+                        .aria_label(label.clone())
+                        .flex_none()
+                        .mr(px(2.0))
+                        .text_size(px(11.0))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(color)
+                        .tooltip(move |_w, cx| tip(cx, label.clone()))
+                        .child(b.glyph)
+                }))
                 .children(t.split.map(|(color, _)| div().flex_none().size(px(8.0)).mr(px(1.0)).rounded(px(2.0)).bg(rgb(color))))
                 .child(label_el)
                 .children(t.split.map(|(_, n)| {
@@ -7077,6 +7153,101 @@ impl Workspace {
         out
     }
 
+    /// Settings' "Claude Code hooks", as the app's: whether Claude is here
+    /// and ours installed (asked of Claude, off the UI thread, once a page
+    /// opening); "Set up…" shows the exact change and only "Install" makes
+    /// it; "Remove" takes it out.
+    fn claude_hooks_rows(&mut self, query: &str, fg: u32, cx: &mut Context<Self>) -> Vec<(&'static str, gpui::AnyElement)> {
+        let title = "Claude Code hooks";
+        let q = query.trim().to_lowercase();
+        if !(q.is_empty() || title.to_lowercase().contains(&q) || settings::description(title).to_lowercase().contains(&q)) {
+            return Vec::new();
+        }
+        if !self.hooks.asked {
+            self.hooks.asked = true;
+            self.claude_hooks_refresh(cx);
+        }
+        let accent = self.theme.accent;
+        let h = &self.hooks;
+        let note = h.note.clone().unwrap_or_else(|| match &h.status {
+            None => "Looking for Claude Code…".into(),
+            Some(None) => "Claude Code was not found on PATH.".into(),
+            Some(Some(Err(e))) => format!("Claude Code could not say: {e}"),
+            Some(Some(Ok(true))) => "Installed.".into(),
+            Some(Some(Ok(false))) if h.preview_open => "This is what installing does:".into(),
+            Some(Some(Ok(false))) => "Not installed.".into(),
+        });
+        let installed = matches!(h.status, Some(Some(Ok(true))));
+        let claude_here = matches!(h.status, Some(Some(_)));
+        let mut control = div().flex().flex_col().gap(px(6.0)).child(
+            div().id("hooks-note").role(Role::Status).aria_label(SharedString::from(note.clone())).text_size(px(12.0)).text_color(alpha(fg, 0.7)).child(note),
+        );
+        if h.preview_open && !installed {
+            let preview = gterminal_core::claude_plugin::home().map(|home| gterminal_core::claude_plugin::preview(&home, updates::CURRENT)).unwrap_or_default();
+            control = control.child(
+                div()
+                    .id("hooks-preview")
+                    .role(Role::Note)
+                    .aria_label(SharedString::from(preview.clone()))
+                    .p(px(8.0))
+                    .rounded(px(4.0))
+                    .bg(alpha(fg, 0.08))
+                    .text_size(px(11.0))
+                    .font_family(self.theme.font_family.clone())
+                    .children(preview.lines().map(|l| div().child(SharedString::from(l.to_string()))).collect::<Vec<_>>()),
+            );
+        }
+        if claude_here && !h.busy {
+            let mut buttons = div().flex().gap(px(6.0));
+            if installed {
+                buttons = buttons.child(list_pill("hooks-remove".into(), "Remove".into(), "Claude Code hooks: Remove".into(), false, fg, accent).on_click(cx.listener(|ws, _e, _w, cx| ws.claude_hooks_act(false, cx))));
+            } else {
+                buttons = buttons.child(list_pill("hooks-setup".into(), "Set up…".into(), "Claude Code hooks: Set up".into(), h.preview_open, fg, accent).on_click(cx.listener(|ws, _e, _w, cx| {
+                    ws.hooks.preview_open = !ws.hooks.preview_open;
+                    ws.hooks.note = None;
+                    cx.notify();
+                })));
+                if h.preview_open {
+                    buttons = buttons.child(list_pill("hooks-install".into(), "Install".into(), "Claude Code hooks: Install".into(), false, fg, accent).on_click(cx.listener(|ws, _e, _w, cx| ws.claude_hooks_act(true, cx))));
+                }
+            }
+            control = control.child(buttons);
+        }
+        vec![(title, list_row(title, fg, control.into_any_element()))]
+    }
+
+    fn claude_hooks_refresh(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let status = cx.background_executor().spawn(async { gterminal_core::claude_plugin::installed() }).await;
+            trace(&format!("claude hooks: {}", match &status { None => "no claude".into(), Some(Ok(i)) => format!("installed {i}"), Some(Err(e)) => format!("error {e}") }));
+            let _ = this.update(cx, |ws, cx| {
+                ws.hooks.status = Some(status);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn claude_hooks_act(&mut self, install: bool, cx: &mut Context<Self>) {
+        self.hooks.busy = true;
+        self.hooks.note = Some(if install { "Installing…" } else { "Removing…" }.into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let done = cx
+                .background_executor()
+                .spawn(async move { if install { gterminal_core::claude_plugin::install(updates::CURRENT) } else { gterminal_core::claude_plugin::remove() } })
+                .await;
+            trace(&format!("claude hooks: {} {}", if install { "install" } else { "remove" }, match &done { Ok(()) => "ok".into(), Err(e) => format!("failed: {e}") }));
+            let _ = this.update(cx, |ws, cx| {
+                ws.hooks.busy = false;
+                ws.hooks.preview_open = false;
+                ws.hooks.note = done.err();
+                ws.claude_hooks_refresh(cx);
+            });
+        })
+        .detach();
+    }
+
     /// Settings → Diagnostics' "Where the logs are", as the app's: the
     /// folder, and a button that opens it.
     fn diagnostics_rows(&self, query: &str, fg: u32, cx: &mut Context<Self>) -> Vec<(&'static str, gpui::AnyElement)> {
@@ -7274,6 +7445,7 @@ impl Workspace {
                 let (after, mut presets_here) = match *section {
                     "Appearance" => ("theme", Some(self.custom_theme_rows(&query, fg, bg, accent, editing.as_ref(), choosing, caret, cx))),
                     "Sessions" => ("default_cwd", Some(self.preset_rows(&query, fg, bg, accent, editing.as_ref(), choosing, caret, cx))),
+                    "Keyboard and input" => ("agent_status", Some(self.claude_hooks_rows(&query, fg, cx))),
                     "Status bar" if config["status_bar"].as_bool().unwrap_or(true) => ("status_interval_ms", Some(self.status_list_rows(&query, fg, bg, accent, editing.as_ref(), choosing, caret, cx))),
                     _ => ("", None),
                 };
@@ -8818,6 +8990,7 @@ impl Render for Workspace {
             }
         }
         self.viewport = window.viewport_size();
+        self.mark_agents_seen(window);
         let theme = self.theme.clone();
         let strip = self.title_strip(window, cx);
         let content = self.tabs.get(self.active).map(|t| (t.id, t.focused, t.layout.clone()));
@@ -9316,6 +9489,7 @@ fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut 
                 user_closed: Default::default(),
                 tab_armed: None,
                 wsl: false,
+                hooks: ClaudeHooks::default(),
                 viewport: gpui::size(px(1100.0), px(720.0)),
             };
             trace(&format!("window number {number}"));
@@ -9384,6 +9558,20 @@ fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut 
             cx.spawn(async move |this, cx| {
                 let found = cx.background_executor().spawn(async { chrome::wsl_available() }).await;
                 let _ = this.update(cx, |ws, _| ws.wsl = found);
+            })
+            .detach();
+            // The window coming to the front is when a finished agent in its
+            // tab counts as seen: redraw, which marks it.
+            cx.observe_window_activation(window, |_, _w, cx| cx.notify()).detach();
+            // An agent's state changed: redraw the badges, and a finish in
+            // front of the person is seen as it happens.
+            cx.spawn(async move |this, cx| {
+                let changes = agents::changes();
+                while changes.recv_async().await.is_ok() {
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
             })
             .detach();
             // Auto-titles, every two minutes (GTPROTO_AI_TICK_MS for checks).
