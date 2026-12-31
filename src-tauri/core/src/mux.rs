@@ -556,11 +556,21 @@ impl RingFilter {
 /// is not a visual glitch but a terminal that scrolls a band of itself and
 /// leaves the rest still, long after the program that asked for it is
 /// gone - and nothing about a restored session suggests why.
+///
+/// The region's reset is wrapped in a cursor save and restore (DECSC,
+/// DECRC) because DECSTBM homes the cursor. Bare, it parked the cursor at
+/// the top left after every replay: the restore preload's ESC[J then
+/// erased the replayed output it was meant to sit under, and ConPTY, asked
+/// where the cursor was, painted its fresh screen from row 1 over the
+/// rest - "Start a shell here" on an ended session showed an empty screen
+/// with nothing above it to scroll back to. Origin mode and the alternate
+/// screen are reset before the save, so what is restored is a position on
+/// the main screen.
 const MODE_RESET_INLINE: &str =
-    "[?1000l[?1002l[?1003l[?1005l[?1006l[?2004l[?1l[?1049l[?47l[?1004l[?9001l[?25h[?7h[?6l[r[0m";
+    "[?1000l[?1002l[?1003l[?1005l[?1006l[?2004l[?1l[?1049l[?47l[?1004l[?9001l[?25h[?7h[?6l7[r8[0m";
 
 const MODE_RESET: &str =
-    "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b[?1049l\x1b[?47l\x1b[?1004l\x1b[?9001l\x1b[?25h\x1b[?7h\x1b[?6l\x1b[r\x1b[0m\r\n";
+    "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b[?1049l\x1b[?47l\x1b[?1004l\x1b[?9001l\x1b[?25h\x1b[?7h\x1b[?6l\x1b7\x1b[r\x1b8\x1b[0m\r\n";
 
 /// Wraps the user's prompt (after their profile has set it up) so every
 /// prompt also emits OSC 9;9 with the current directory — the same
@@ -1463,6 +1473,22 @@ mod mode_reset_tests {
                 MODE_RESET_INLINE.contains(seq),
                 "MODE_RESET_INLINE does not reset {what} ({seq})"
             );
+        }
+    }
+
+    /// DECSTBM homes the cursor, so the region's reset keeps it: without
+    /// that, the preload's ESC[J erased the replayed output from row 2 and
+    /// ConPTY painted its new screen from the top, and "Start a shell
+    /// here" showed nothing of the session it was restarting. The save
+    /// comes after origin mode and the alternate screen are off, so it is
+    /// a position on the main screen that comes back.
+    #[test]
+    fn the_region_reset_keeps_the_cursor_where_the_replay_left_it() {
+        for (name, reset) in [("MODE_RESET", MODE_RESET), ("MODE_RESET_INLINE", MODE_RESET_INLINE)] {
+            assert!(reset.contains("\x1b7\x1b[r\x1b8"), "{name} lets DECSTBM home the cursor");
+            let save = reset.find("\x1b7").unwrap();
+            assert!(reset.find("\x1b[?6l").unwrap() < save, "{name} saves the cursor before origin mode is off");
+            assert!(reset.find("\x1b[?1049l").unwrap() < save, "{name} saves the alternate screen's cursor");
         }
     }
 

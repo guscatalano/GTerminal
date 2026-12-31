@@ -132,13 +132,26 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri -> target
+          workspaces: |
+            src-tauri -> target
+            proto/gpui-client -> target
 
       - name: Install frontend dependencies
         run: npm ci
 
       - name: Build MSI + NSIS bundles
         run: npx tauri build --bundles msi,nsis
+
+      - name: 'Build the GPUI window (opt-in "Window engine: New")'
+        # Its own workspace and its own pinned toolchain (rust-toolchain.toml
+        # there): installed explicitly, not left to rustup's auto-install.
+        shell: pwsh
+        working-directory: proto/gpui-client
+        run: |
+          $tc = (Get-Content rust-toolchain.toml | Select-String 'channel = "(.+)"').Matches[0].Groups[1].Value
+          rustup toolchain install $tc --profile minimal
+          cargo build --release
+          cargo test --release
 
       - name: Package signed MSIX
         run: pwsh -NoProfile -File tools/make-msix.ps1
