@@ -43,7 +43,7 @@ writeFileSync(fixture, "<!doctype html><title>leak probe</title><p id=done>rende
 
 // Every process whose command line names our profile prefix.
 function ours() {
-  const ps = `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*${tag}*' -and $_.ProcessId -ne $PID } | ForEach-Object { \"$($_.ProcessId) $($_.Name)\" }`;
+  const ps = `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*${tag}*' -and $_.ProcessId -ne $PID } | ForEach-Object { \"$($_.ProcessId) $($_.Name) $([regex]::Match([string]$_.CommandLine, '--type=[\\w-]+').Value) parent=$($_.ParentProcessId)\" }`;
   const out = execFileSync("powershell", ["-NoProfile", "-Command", ps], { encoding: "utf8" });
   return out.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !/powershell/i.test(l));
 }
