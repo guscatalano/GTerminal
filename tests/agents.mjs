@@ -113,6 +113,8 @@ check("off: nothing", sideAgentLook(info("done"), false, clock), null);
   check("the GPU window pulls the waiting ones up with side_needs_you", /let needs = agents::side_needs_you\(&agent_tabs\);/.test(gpuMain), true);
   check("and out of the list below", /s\.rows\.retain\(\|r\| \{\s*let hit = r\.state == sidebar::State::Open && tab_key\(r\.id\)\.is_some_and\(\|t\| needs\.contains\(&t\)\);/.test(gpuMain), true);
   check("under the same header", /header: Some\("Needs you"\.to_string\(\)\)/.test(gpuMain), true);
+  check("the rest's header only when there is a rest", /if \(needs\.length && !groupState\.groups\.length && othersBelow\) addHeader\("Other sessions"\);/.test(main), true);
+  check("and in the GPU window, emptied sections go", /sections\.retain\(\|s\| !s\.rows\.is_empty\(\) \|\| s\.group\.is_some\(\)\);\s*if let Some\(first\)/.test(gpuMain), true);
   check("and the rest under the app's", /first\.header = Some\("Other sessions"\.to_string\(\)\);/.test(gpuMain) && /addHeader\("Other sessions"\)/.test(main), true);
   check("its rows ask side_look", /agents::side_look\(Some\(&a\), agents_on, agents::clock\)/.test(gpuMain), true);
   check("and no Agents section there either", /aria_label\("Agents"\)/.test(gpuMain), false);

@@ -8715,6 +8715,7 @@ async function renderSidebar(prefetched?: SessionInfo[]) {
       }))
     : [];
   const needsSet = new Set(needs);
+  const listed = (id: number) => !needsSet.has(id);
   if (needs.length) {
     addHeader("Needs you");
     sidebarList.lastElementChild?.classList.add("needs-you");
@@ -8722,8 +8723,13 @@ async function renderSidebar(prefetched?: SessionInfo[]) {
   }
   // Without groups the rows below would have no header of their own, and
   // would read as more of the ones that need you.
-  if (needs.length && !groupState.groups.length) addHeader("Other sessions");
-  const listed = (id: number) => !needsSet.has(id);
+  // Only when there is something under it: with every tab waiting, an
+  // empty header was left below them.
+  const othersBelow =
+    orderedIds().some(listed) ||
+    [...hidden].some((id) => isState(id, "hidden", "hidden")) ||
+    sessions.some((x) => isState(x.id, "detached"));
+  if (needs.length && !groupState.groups.length && othersBelow) addHeader("Other sessions");
 
   const inGroup = (id: number, gid: string) => groupState.assign[id] === gid;
   for (const g of groupState.groups) {

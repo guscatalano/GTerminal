@@ -8260,6 +8260,9 @@ impl Workspace {
             pulled.sort_by_key(|r| tab_key(r.id).and_then(|t| needs.iter().position(|n| *n == t)));
             // Without groups the rows below would have no header of their
             // own, and would read as more of the ones that need you.
+            // A section the pull emptied goes, header and all: with every
+            // tab waiting, an empty one was left below them.
+            sections.retain(|s| !s.rows.is_empty() || s.group.is_some());
             if let Some(first) = sections.iter_mut().find(|s| s.header.is_none() && s.group.is_none()) {
                 first.header = Some("Other sessions".to_string());
             }
@@ -8348,6 +8351,7 @@ impl Workspace {
                         let look = tab_i.and_then(|i| self.tab_agent(i)).and_then(|(_, a)| agents::side_look(Some(&a), agents_on, agents::clock));
                         let waiting = look.as_ref().is_some_and(|(b, _)| b.state == agents::State::Blocked);
                         let line = look.as_ref().and_then(|(b, l)| l.clone().map(|l| (b.state, l)));
+                        let two_line = line.is_some();
                         let pip = look.map(|(b, _)| {
                             let label: SharedString = b.label.clone().into();
                             let d = div()
@@ -8355,17 +8359,22 @@ impl Workspace {
                                 .role(Role::Status)
                                 .aria_label(label.clone())
                                 .absolute()
-                                .right(px(-6.0))
-                                .bottom(px(-6.0))
-                                .size(px(10.0))
+                                // The app's is 10 px with a ring drawn
+                                // outside it; a GPUI border is drawn
+                                // inside, so the box is the ring wider.
+                                .right(px(-7.5))
+                                .bottom(px(-7.5))
+                                .size(px(13.0))
                                 .rounded_full()
                                 .border_2()
                                 .border_color(rgb(pip_ring))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_size(px(7.0))
-                                .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                // Larger than the app's 7 px: GPUI draws
+                                // text that small too soft to read.
+                                .text_size(px(9.0))
+                                .font_weight(gpui::FontWeight::BLACK)
                                 .text_color(rgb(self.theme.bg))
                                 .tooltip(move |_w, cx| tip(cx, label.clone()))
                                 .child(b.glyph);
@@ -8417,17 +8426,20 @@ impl Workspace {
                             .text_color(rgb(ui.muted))
                             .when(lit, |d| d.bg(rgb(ui.panel)).text_color(rgb(ui.text)))
                             .hover(move |s| if lit { s } else { s.bg(rgb(ui.hover)) })
+                            // A second line: the dot and badge stay on the
+                            // first, as the app's .two-line.
+                            .when(two_line, |d| d.items_start())
                             .when(waiting, |d| {
                                 let tint = |p: f32| rgb(chrome::mix(chrome::WAIT, p, ui.sidebar));
-                                d.items_start().bg(tint(if lit { 0.2 } else { 0.12 })).hover(move |s| s.bg(tint(0.2)))
+                                d.bg(tint(if lit { 0.2 } else { 0.12 })).hover(move |s| s.bg(tint(0.2)))
                             })
                             .when(tab_i.is_some_and(|i| self.drop_spot.is_some_and(|sp| sp.target == Some(i))), |d| {
                                 let before = self.drop_spot.is_some_and(|sp| sp.before);
                                 d.when(before, |d| d.border_t_2()).when(!before, |d| d.border_b_2()).border_color(rgb(accent))
                             })
                             .cursor_pointer()
-                            .child(div().id(("side-dot", n)).flex_none().text_size(px(10.0)).text_color(gpui::Rgba::from(rgb(dot_c))).opacity(dot_a).tooltip(move |_w, cx| tip(cx, why)).child(r.dot))
-                            .child(div().relative().flex_none().children(pip).child(match self.badges.get(&id) {
+                            .child(div().id(("side-dot", n)).flex_none().when(two_line, |d| d.mt(px(2.0))).text_size(px(10.0)).text_color(gpui::Rgba::from(rgb(dot_c))).opacity(dot_a).tooltip(move |_w, cx| tip(cx, why)).child(r.dot))
+                            .child(div().relative().flex_none().when(two_line, |d| d.mt(px(2.0))).children(pip).child(match self.badges.get(&id) {
                                 Some(list) => custom_badges(list, ui.accent, ("side-badges", n)),
                                 None => div()
                                     .flex_none()
