@@ -18,7 +18,14 @@ gterminal-cli wait <id> [--state blocked,done] [--timeout 10m]
 gterminal-cli report --state <state> [--agent <name>] [--message <text>] [--id <id>]
 gterminal-cli name <id> [<name>]
 gterminal-cli kill <id> [--now]
+gterminal-cli task new --name <name> [--cwd <dir>] [--agent claude|codex|opencode|shell]
+gterminal-cli task changes <id> [--json]
+gterminal-cli task diff <id> [<file>]
+gterminal-cli task finish <id> [--force]
 ```
+
+(`task new` also takes `[--base <branch>] [--setup <command>] [--no-env]
+[--json] [--prompt <text> | -- <prompt>...]`.)
 
 A session is its number, as `ls` shows it, or its name. A name two
 sessions share is refused rather than guessed.
@@ -68,6 +75,29 @@ sessions share is refused rather than guessed.
   window, from which the sidebar can still reopen it. A second `kill`,
   or `--now`, ends it at once.
 
+### Tasks
+
+A task is an agent working on a branch of its own, in its own worktree
+(docs/agent-tasks.md), so several can work on one repo at once without
+touching each other's files.
+
+- **`task new`**: makes a branch `gt/<name>` from `--base` (default: the
+  branch `--cwd` is on; `--cwd` defaults to here) in a worktree beside the
+  repo, at `<repo>.worktrees\<name>`, copies the repo's `.env` files in
+  (unless `--no-env`), and starts a headless session there, named, that
+  runs the setup command and then the agent with the prompt. Prints the
+  session's number (with `--json`, the worktree, branch and all). The
+  setup command defaults to the one the window remembered for the repo.
+- **`task changes`**: the files a session's folder changed, one per line
+  with its status and line counts. For a task, against where it left its
+  base, so its commits count as well as what is not committed yet;
+  elsewhere, against HEAD.
+- **`task diff`**: those changes as a diff, one file or all of them.
+- **`task finish`**: ends the task's sessions and removes its worktree and
+  branch. Refused, with nothing ended, while files are uncommitted or
+  commits are not in its base; `--force` deletes them anyway. Only ever a
+  `gt/` branch.
+
 ## For example
 
 Start Claude Code on a task, wait for it to need you or finish, and show
@@ -77,6 +107,17 @@ what it says:
 $id = gterminal-cli new --cwd C:\src\api --name api-fix -- claude "fix the failing test"
 gterminal-cli wait $id --timeout 30m
 gterminal-cli read $id --lines 40
+```
+
+The same on a branch of its own, reviewed, then finished once merged:
+
+```
+$id = gterminal-cli task new --cwd C:\src\api --name "fix flaky test" --prompt "fix the failing test"
+gterminal-cli wait $id --timeout 30m
+gterminal-cli task changes $id
+gterminal-cli task diff $id
+git -C C:\src\api merge gt/fix-flaky-test
+gterminal-cli task finish $id
 ```
 
 ## Where it is

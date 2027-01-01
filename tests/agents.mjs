@@ -138,7 +138,7 @@ check("off: nothing", sideAgentLook(info("done"), false, clock), null);
   check("both windows wait in the same orange", [css.match(/--wait: #([0-9a-f]{6});/)?.[1], gpuChrome.match(/pub const WAIT: u32 = 0x([0-9a-f]{6});/)?.[1]], ["e5a03e", "e5a03e"]);
   check("the tab's waiting mark is orange too", /\.tab-agent\.agent-blocked \{\s*color: var\(--wait\);/.test(css), true);
   check("the spinner stops for Reduce Motion", /@media \(prefers-reduced-motion: reduce\) \{\s*\.agent-pip\.agent-working \{\s*animation: none;/.test(css), true);
-  check("the sidebar redraws when an agent changes", /countdowns, agentsOn \? \[\.\.\.agentInfo\] : \[\]\]/.test(main), true);
+  check("the sidebar redraws when an agent changes", /countdowns, agentsOn \? \[\.\.\.agentInfo\] : \[\][,\]]/.test(main), true);
   const lib = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
   check("the tray follows the agents", /apply_tray_agents\(&handle, agent_attention\(\)\);/.test(lib), true);
   check("only in sessions a window has open", /"attached"\)\.and_then\(Value::as_bool\) == Some\(true\)/.test(lib), true);

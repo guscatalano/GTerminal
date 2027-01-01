@@ -828,6 +828,54 @@ fn hermes_hooks_remove() -> Result<(), String> {
     gterminal_core::hermes_plugin::remove()
 }
 
+// ── agent tasks: a worktree per task, and a look at what it changed ─────
+// (core's git module; the window only asks.)
+
+#[tauri::command(async)]
+fn git_info(cwd: String) -> Option<gterminal_core::git::RepoInfo> {
+    gterminal_core::git::info(std::path::Path::new(&cwd))
+}
+
+#[tauri::command(async)]
+fn task_start(request: gterminal_core::git::TaskRequest) -> Result<gterminal_core::git::Started, String> {
+    gterminal_core::git::start_task(&request)
+}
+
+#[tauri::command(async)]
+fn task_leftovers(path: String) -> Result<gterminal_core::git::Leftovers, String> {
+    gterminal_core::git::task_leftovers(std::path::Path::new(&path))
+}
+
+/// Finish a task: end the sessions in its folder (at once, not the grace
+/// period a closed tab gets, since their folder is about to go), then take
+/// the worktree and its branch away. `force` only once the person has said
+/// the work listed may be lost.
+#[tauri::command(async)]
+fn task_finish(path: String, sessions: Vec<u32>, force: bool) -> Result<(), String> {
+    let p = std::path::Path::new(&path);
+    // Refused before anything is ended: a task with work in it is not
+    // finished by ending its agent and then saying no.
+    let left = gterminal_core::git::task_leftovers(p)?;
+    if !force && !left.none() {
+        return Err(format!("{} uncommitted file(s) and {} unmerged commit(s) would be lost", left.uncommitted.len(), left.unmerged));
+    }
+    for id in sessions {
+        let _ = mux::client::control(&Request::Kill { id });
+        let _ = mux::client::control(&Request::Kill { id });
+    }
+    gterminal_core::git::remove_task(p, force)
+}
+
+#[tauri::command(async)]
+fn git_changes(dir: String) -> Result<Vec<gterminal_core::git::Change>, String> {
+    gterminal_core::git::changes(std::path::Path::new(&dir))
+}
+
+#[tauri::command(async)]
+fn git_diff(dir: String, file: String) -> Result<String, String> {
+    gterminal_core::git::diff(std::path::Path::new(&dir), &file)
+}
+
 #[tauri::command(async)]
 fn kill_session(id: u32) -> Result<(), String> {
     mux::client::control(&Request::Kill { id })?;
@@ -2116,6 +2164,12 @@ pub fn run() {
             hermes_hooks_status,
             hermes_hooks_install,
             hermes_hooks_remove,
+            git_info,
+            task_start,
+            task_leftovers,
+            task_finish,
+            git_changes,
+            git_diff,
             create_session,
             attach_session,
             peek_session,

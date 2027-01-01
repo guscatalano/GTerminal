@@ -23,6 +23,8 @@
 #![windows_subsystem = "windows"]
 
 mod agents;
+mod taskpage;
+mod tasks;
 mod aititles;
 mod blocks;
 mod chrome;
@@ -1225,6 +1227,12 @@ struct Workspace {
     settings: Option<SettingsPage>,
     /// The history page, while it is open.
     history: Option<HistoryPage>,
+    /// "New agent task" or a review, while one is open (taskpage.rs).
+    task: Option<taskpage::TaskPage>,
+    /// Each open session's repo (core git.rs): its folder when asked, when,
+    /// and what git said; asked again every tasks::GIT_INFO_SECS.
+    git_infos: HashMap<u32, (String, Instant, Option<gterminal_core::git::RepoInfo>)>,
+    git_asking: bool,
     /// A note over a pane for a few seconds (hints.rs): which pane, what it
     /// says, and its number, so an older one's timer leaves a newer alone.
     pane_hint: Option<(u32, SharedString, u64)>,
@@ -1345,6 +1353,10 @@ enum MenuAction {
     AskAi(u32),
     /// The "+" menu: a tab in this shell, or the default one.
     NewTab(Option<String>),
+    /// "New agent task…": from the focused pane's repo, or this pane's.
+    NewTask(Option<u32>),
+    /// "Review changes…" / "Review and finish task…" for a pane.
+    ReviewTask(u32),
     /// The split button's menu.
     SplitRow,
     SplitCol,
@@ -1920,6 +1932,14 @@ impl Workspace {
         }
         items.push(("Rename tab".to_string(), MenuAction::Rename(id)));
         items.push(("Suggest title…".to_string(), MenuAction::SuggestTitles(id)));
+        // Its repo: what it changed, and for a task, finishing it (on the
+        // review page, where what would be lost is shown first).
+        if let Some(repo) = self.git_on().then(|| self.git_infos.get(&focused).and_then(|g| g.2.clone())).flatten() {
+            items.push((String::new(), MenuAction::Sep));
+            items.push((if tasks::is_task(&repo) { "Review and finish task…" } else { "Review changes…" }.to_string(), MenuAction::ReviewTask(focused)));
+            items.push(("New agent task from here…".to_string(), MenuAction::NewTask(Some(focused))));
+            items.push((String::new(), MenuAction::Sep));
+        }
         for (n, _) in self.other_windows(cx) {
             items.push((format!("Move to {}", window_name(n)), MenuAction::MoveTo(id, n)));
         }
@@ -2300,6 +2320,7 @@ impl Workspace {
 
     /// The daemon's list, applied: what each pane runs, and so its name.
     fn apply_list(&mut self, list: &Value, cx: &mut Context<Self>) {
+        self.refresh_git(cx);
         let config = mux::read_config();
         let now: Vec<Value> = list["sessions"].as_array().cloned().unwrap_or_default();
         if self.sidebar_on && now != self.sessions {
@@ -2588,6 +2609,9 @@ impl Workspace {
             }
             if self.history.is_some() {
                 self.close_history(cx);
+            }
+            if self.task.is_some() {
+                self.close_task(cx);
             }
             if self.active != i {
                 trace(&format!("tabs: active {i} ({})", self.tabs[i].id));
@@ -3001,6 +3025,8 @@ impl Workspace {
             }
             MenuAction::NewTemplate(i) => self.new_from_template(i, cx),
             MenuAction::NewTab(shell) => self.new_tab_with(shell, cx),
+            MenuAction::NewTask(from) => self.open_new_task(from, cx),
+            MenuAction::ReviewTask(id) => self.open_review(id, cx),
             MenuAction::SplitRow => self.split(layout::Dir::Row, cx),
             MenuAction::SplitCol => self.split(layout::Dir::Col, cx),
             MenuAction::SetBadge(id) => {
@@ -4056,7 +4082,11 @@ impl Workspace {
     /// The "+" button's menu (both clicks), as the app's newShellMenu:
     /// the default shell, then each shell this machine has.
     fn new_shell_menu(&mut self, at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
-        let mut items = vec![("New tab — default shell".to_string(), MenuAction::NewTab(None))];
+        let mut items = vec![
+            ("New tab — default shell".to_string(), MenuAction::NewTab(None)),
+            // A branch and worktree of its own, with an agent started in it.
+            ("New agent task…".to_string(), MenuAction::NewTask(None)),
+        ];
         // The templates with a name, then a window as administrator, then
         // each shell, as the app's.
         let config = mux::read_config();
@@ -4315,8 +4345,11 @@ impl Workspace {
             split: Option<(u32, usize)>,
             /// What an agent in it is doing: the most urgent of its panes.
             agent: Option<agents::Badge>,
+            /// A task's tab: how many files it changed, and its repo in words.
+            git: Option<(String, SharedString)>,
         }
         let agents_on = agents::enabled(&mux::read_config());
+        let git_on = self.git_on();
         let tabs: Vec<T> = self
             .tabs
             .iter()
@@ -4345,6 +4378,7 @@ impl Workspace {
                         let infos: Vec<Option<agents::Info>> = layout::leaves(&t.layout).into_iter().map(agents::get).collect();
                         agents::badge(agents::most_urgent(infos.iter().map(|i| i.as_ref())), agents_on)
                     },
+                    git: git_on.then(|| tasks::git_look(self.git_infos.get(&t.focused).and_then(|g| g.2.as_ref()))).flatten().filter(|g| g.task && !g.count.is_empty()).map(|g| (g.count, g.tip.into())),
                 }
             })
             .collect();
@@ -4632,6 +4666,23 @@ impl Workspace {
                 }))
                 .children(t.split.map(|(color, _)| div().flex_none().size(px(8.0)).mr(px(1.0)).rounded(px(2.0)).bg(rgb(color))))
                 .child(label_el)
+                // A task's changed files, as the app's .tab-git.
+                .children(t.git.clone().map(|(count, why)| {
+                    div()
+                        .id(("tab-git", i))
+                        .role(Role::Status)
+                        .aria_label(why.clone())
+                        .flex_none()
+                        .ml(px(5.0))
+                        .px(px(4.0))
+                        .rounded(px(6.0))
+                        .bg(alpha(tasks::ADD, 0.18))
+                        .text_color(rgb(tasks::ADD))
+                        .text_size(px(10.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .tooltip(move |_w, cx| tip(cx, why.clone()))
+                        .child(count)
+                }))
                 .children(t.split.map(|(_, n)| {
                     let why: SharedString = format!("{n} panes — Ctrl+Shift+A to arrange").into();
                     div()
@@ -5274,6 +5325,11 @@ impl Workspace {
         }
         if self.settings.is_some() {
             self.settings_key(k, ctrl, alt, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.task.is_some() {
+            self.task_key(k, cx);
             cx.stop_propagation();
             return;
         }
@@ -6947,12 +7003,15 @@ impl Workspace {
         if let Some(p) = self.history.as_mut() {
             all.push(&mut p.query);
         }
+        if let Some(taskpage::TaskPage::New(t)) = self.task.as_mut() {
+            all.extend(t.fields.iter_mut());
+        }
         all
     }
 
     /// Something has a caret that should blink.
     fn caret_showing(&self) -> bool {
-        self.renaming.is_some() || self.group_renaming.is_some() || self.badge_pick.is_some() || self.settings.is_some() || self.history.as_ref().is_some_and(|h| h.viewer.is_none())
+        self.renaming.is_some() || self.group_renaming.is_some() || self.badge_pick.is_some() || self.settings.is_some() || self.history.as_ref().is_some_and(|h| h.viewer.is_none()) || matches!(self.task, Some(taskpage::TaskPage::New(_)))
     }
 
     fn close_settings(&mut self, cx: &mut Context<Self>) {
@@ -8241,6 +8300,8 @@ impl Workspace {
                 .child(if on { "?" } else { text })
         };
         let agents_on = agents::enabled(&mux::read_config());
+        let git_on = self.git_on();
+
         // Agents that wait for you come first, under their own header, and
         // are not listed again below (agents::side_needs_you), as the app's.
         let agent_tabs = if agents_on { self.agent_tabs() } else { Vec::new() };
@@ -8416,6 +8477,7 @@ impl Workspace {
                             .role(Role::ListItem)
                             .aria_label(SharedString::from(format!("{} — {}", r.label, r.why)))
                             .group(SharedString::from(format!("side-row-{n}")))
+                            .relative()
                             .flex()
                             .flex_row()
                             .items_center()
@@ -8454,6 +8516,32 @@ impl Workspace {
                             }))
                             .when(!icon.is_empty(), |d| d.child(div().flex_none().w(px(16.0)).child(icon)))
                             .child(label)
+                            // Its repo: the branch (a task's marked as one)
+                            // and how many files it changed, as the app's
+                            // .side-git; gives way to the buttons on hover.
+                            .children(git_on.then(|| tab_i.and_then(|i| self.tabs.get(i)).and_then(|t| tasks::git_look(self.git_infos.get(&t.focused).and_then(|g| g.2.as_ref())))).flatten().map(|g| {
+                                let tip_text: SharedString = g.tip.clone().into();
+                                div()
+                                    .id(("side-git", n))
+                                    .role(Role::Status)
+                                    .aria_label(tip_text.clone())
+                                    .flex_none()
+                                    .max_w(px(120.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(ui.muted2))
+                                    .group_hover(SharedString::from(format!("side-row-{n}")), |s| s.invisible())
+                                    .when(armed == Some(id), |d| d.invisible())
+                                    .tooltip(move |_w, cx| tip(cx, tip_text.clone()))
+                                    // A task's branch is its own name over
+                                    // again: "task", as the app's.
+                                    .when(g.task, |d| d.child(div().flex_none().px(px(4.0)).rounded(px(6.0)).border_1().border_color(alpha(ui.accent, 0.55)).text_size(px(10.0)).text_color(rgb(ui.accent)).child("task")))
+                                    .when(!g.task, |d| d.child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(g.text)))
+                                    .when(!g.count.is_empty(), |d| d.child(div().flex_none().px(px(4.0)).rounded(px(6.0)).bg(alpha(tasks::ADD, 0.18)).text_color(rgb(tasks::ADD)).font_weight(gpui::FontWeight::SEMIBOLD).child(g.count)))
+                            }))
                             // The row's buttons, on hover (or while one waits
                             // for its second click), as the app's side-actions.
                             .child(
@@ -8461,6 +8549,18 @@ impl Workspace {
                                     .flex()
                                     .flex_row()
                                     .gap(px(2.0))
+                                    // Over the row's end, taking no room, so
+                                    // its repo chip sits at the edge (the
+                                    // app's display:none). Shown by
+                                    // visibility: a display that changes on
+                                    // hover is painted unprepainted, a panic.
+                                    .absolute()
+                                    .right(px(6.0))
+                                    .top_0()
+                                    .bottom_0()
+                                    .items_center()
+                                    .pl(px(6.0))
+                                    .bg(rgb(if lit { ui.panel } else { ui.hover }))
                                     .invisible()
                                     .group_hover(SharedString::from(format!("side-row-{n}")), |s| s.visible())
                                     .when(armed == Some(id), |d| d.visible())
@@ -9337,7 +9437,7 @@ impl Render for Workspace {
             let viewer = self.history.as_ref().and_then(|h| h.viewer.as_ref()).map(|v| v.view.read(cx).focus_handle().clone());
             match (viewer, self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused))) {
                 (Some(v), _) => v.focus(window, cx),
-                (None, Some(p)) if self.prompt.is_none() && self.settings.is_none() && self.history.is_none() => p.view.read(cx).focus_handle().clone().focus(window, cx),
+                (None, Some(p)) if self.prompt.is_none() && self.settings.is_none() && self.history.is_none() && self.task.is_none() => p.view.read(cx).focus_handle().clone().focus(window, cx),
                 _ => self.focus.clone().focus(window, cx),
             }
         }
@@ -9352,6 +9452,8 @@ impl Render for Workspace {
             Some(self.settings_page(cx))
         } else if self.history.is_some() {
             Some(self.history_page(cx))
+        } else if self.task.is_some() {
+            Some(self.task_page(cx))
         } else {
             None
         };
@@ -9469,7 +9571,7 @@ impl Render for Workspace {
         };
         // Only while no terminal can have the keys: tracked always, a click
         // on the tab strip would take them from the terminal.
-        let own_focus = self.prompt.is_some() || self.badge_pick.is_some() || self.tabs.is_empty() || self.settings.is_some() || self.history.as_ref().is_some_and(|h| h.viewer.is_none());
+        let own_focus = self.prompt.is_some() || self.badge_pick.is_some() || self.tabs.is_empty() || self.settings.is_some() || self.task.is_some() || self.history.as_ref().is_some_and(|h| h.viewer.is_none());
         root.when(own_focus, |r| r.track_focus(&self.focus))
             .capture_key_down(cx.listener(Self::on_key))
             // A click anywhere else ends a rename, keeping what was typed.
@@ -9839,6 +9941,9 @@ fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut 
                 track_fetched: false,
                 cover: None,
                 user_closed: Default::default(),
+                task: None,
+                git_infos: HashMap::new(),
+                git_asking: false,
                 tab_armed: None,
                 wsl: false,
                 hooks: Default::default(),

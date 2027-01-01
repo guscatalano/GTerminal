@@ -18,6 +18,8 @@
   /* An agent waiting for you: orange, told from the accent's blue by
      lightness as well as hue. */
   --wait: #e5a03e;
+  /* Lines a change added, in a diff and a task's counts. */
+  --add: #98c379;
 
   --bar: color-mix(in srgb, var(--bg) 94%, var(--tint));
   --sidebar: color-mix(in srgb, var(--bg) 97%, var(--tint));
@@ -1376,6 +1378,245 @@ input.set-control {
   color: var(--text);
 }
 
+/* ── sessions' repos, and agent tasks (tasks.ts) ───────────────────────── */
+
+/* A row's branch and changed files: gives way to its buttons on hover. */
+.side-git {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 45%;
+  margin-left: 4px;
+  color: var(--muted2);
+  font: 10.5px "Segoe UI", sans-serif;
+}
+.side-git-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.side-git-task {
+  flex: none;
+  padding: 0 4px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  color: var(--accent);
+  font-size: 10px;
+  line-height: 13px;
+}
+.side-git-n {
+  flex: none;
+  padding: 0 4px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--add) 18%, transparent);
+  color: var(--add);
+  font-weight: 600;
+}
+.side-row:hover .side-git {
+  display: none;
+}
+
+/* A task's tab: how many files it changed. */
+.tab-git {
+  flex: none;
+  margin-left: 5px;
+  padding: 0 4px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--add) 18%, transparent);
+  color: var(--add);
+  font: 600 10px "Segoe UI", sans-serif;
+  line-height: 14px;
+}
+
+#task-page {
+  display: none;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  background: color-mix(in srgb, var(--bg) var(--wash-pct, 55%), transparent);
+}
+#app.task-on #task-page {
+  display: block;
+}
+#app.task-on #panes,
+#app.task-on #settings-page,
+#app.task-on #history-page {
+  display: none;
+}
+#task-body {
+  max-width: 760px;
+  margin-top: 14px;
+  color: var(--text);
+  font: 12.5px "Segoe UI", sans-serif;
+}
+.task-sub {
+  color: var(--muted);
+  margin: -4px 0 14px;
+}
+.task-form {
+  display: grid;
+  grid-template-columns: 130px 1fr;
+  gap: 10px 14px;
+  align-items: center;
+}
+.task-form label {
+  color: var(--muted);
+}
+.task-form .task-hint {
+  grid-column: 2;
+  margin-top: -6px;
+  color: var(--muted2);
+  font-size: 11.5px;
+}
+.task-form input[type="text"],
+.task-form select,
+.task-form textarea {
+  background: var(--panel2);
+  color: var(--text);
+  border: 1px solid var(--border2);
+  border-radius: 6px;
+  font: 12.5px "Segoe UI", sans-serif;
+  padding: 6px 8px;
+  min-width: 0;
+}
+.task-form textarea {
+  font-family: "Cascadia Mono", Consolas, monospace;
+  min-height: 110px;
+  resize: vertical;
+  align-self: stretch;
+}
+.task-form label.task-top {
+  align-self: start;
+  padding-top: 6px;
+}
+.task-form input:focus,
+.task-form select:focus,
+.task-form textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.task-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+}
+.task-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 18px;
+}
+.task-go {
+  background: var(--accent);
+  color: var(--bg);
+  border: none;
+  border-radius: 6px;
+  font: 600 12.5px "Segoe UI", sans-serif;
+  padding: 7px 16px;
+  cursor: pointer;
+}
+.task-go:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.task-go.danger {
+  background: var(--danger);
+}
+.task-error {
+  color: var(--danger);
+  white-space: pre-wrap;
+}
+.task-changes {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.task-change {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  cursor: pointer;
+  border-top: 1px solid var(--border);
+}
+.task-change:first-child {
+  border-top: none;
+}
+.task-change:hover,
+.task-change.open {
+  background: var(--hover);
+}
+.task-status {
+  flex: none;
+  width: 64px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.task-status.added,
+.task-status.new {
+  color: var(--add);
+}
+.task-status.deleted {
+  color: var(--danger);
+}
+.task-path {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+}
+.task-count {
+  flex: none;
+  color: var(--muted2);
+  font: 11px "Cascadia Mono", Consolas, monospace;
+}
+.task-diff {
+  margin: 0;
+  padding: 8px 0;
+  max-height: 420px;
+  overflow: auto;
+  background: color-mix(in srgb, var(--bg) 92%, black);
+  border-top: 1px solid var(--border);
+  font: 12px/1.45 "Cascadia Mono", Consolas, monospace;
+  cursor: text;
+  user-select: text;
+}
+.task-diff div {
+  padding: 0 12px;
+  white-space: pre;
+}
+.task-diff .add {
+  background: color-mix(in srgb, var(--add) 14%, transparent);
+  color: color-mix(in srgb, var(--add) 80%, var(--text));
+}
+.task-diff .del {
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  color: color-mix(in srgb, var(--danger) 80%, var(--text));
+}
+.task-diff .hunk {
+  color: var(--accent);
+}
+.task-diff .head {
+  color: var(--muted2);
+}
+.task-finish {
+  margin-top: 22px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.task-finish.warn {
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--border));
+  background: color-mix(in srgb, var(--danger) 7%, transparent);
+}
+.task-finish p {
+  margin: 0 0 10px;
+}
+
 /* ── history page (transcripts of past sessions) ─────────────────────── */
 
 #history-page {
@@ -1645,7 +1886,8 @@ input.set-control {
   color: var(--text);
 }
 
-#settings-close {
+#settings-close,
+#task-close {
   border: none;
   background: none;
   color: var(--muted);
@@ -1656,7 +1898,8 @@ input.set-control {
   cursor: pointer;
 }
 
-#settings-close:hover {
+#settings-close:hover,
+#task-close:hover {
   background: var(--panel);
   color: var(--text);
 }

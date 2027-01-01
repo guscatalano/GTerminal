@@ -3,6 +3,7 @@
 //! depends on a window toolkit.
 
 pub mod agent;
+pub mod git;
 pub mod claude_plugin;
 pub mod hermes_plugin;
 pub mod hooks;

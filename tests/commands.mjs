@@ -30,6 +30,12 @@ const srcDir = join(here, "..", "src-tauri", "src");
 // bound on its size.
 const OFF_UI_THREAD = new Set([
   "agent_seen", // a request to the daemon
+  "git_info", // runs git
+  "task_start", // runs git, copies files
+  "task_leftovers", // runs git
+  "task_finish", // ends sessions, then git, retried for seconds
+  "git_changes", // runs git, reads files
+  "git_diff", // runs git, reads a file
   "session_name", // a request to the daemon
   "toast", // a Windows toast, under the package's app id when packaged
   "system_stats",

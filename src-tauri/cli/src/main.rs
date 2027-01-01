@@ -26,6 +26,12 @@ gterminal-cli: GTerminal's sessions from the command line
   gterminal-cli report --state <state> [--agent <name>] [--message <text>] [--id <id>]
   gterminal-cli name <id> [<name>]
   gterminal-cli kill <id> [--now]
+  gterminal-cli task new --name <name> [--cwd <dir>] [--agent claude|codex|opencode|shell]
+                         [--base <branch>] [--setup <command>] [--no-env] [--json]
+                         [--prompt <text> | -- <prompt>...]
+  gterminal-cli task changes <id> [--json]
+  gterminal-cli task diff <id> [<file>]
+  gterminal-cli task finish <id> [--force]
 
 A session is its number, as `ls` shows it, or its name.
 Exit codes: 0 done, 1 error, 2 wait timed out, 3 the session ended.";
@@ -153,6 +159,137 @@ pub fn new_args(mut args: Vec<String>) -> Result<(Option<String>, Option<String>
     let words: Vec<String> = args.into_iter().chain(after).collect();
     let command = if words.len() == 1 { words[0].clone() } else { words.iter().map(|w| quote_word(w)).collect::<Vec<_>>().join(" ") };
     Ok((cwd, name, shell, (!command.trim().is_empty()).then_some(command)))
+}
+
+/// `task new`'s options, and its prompt: what follows `--`, or the words
+/// left once the options are taken (PowerShell removes a bare `--`).
+pub fn task_args(mut args: Vec<String>) -> Result<gterminal_core::git::TaskRequest, String> {
+    let after = args.iter().position(|a| a == "--").map(|i| args.split_off(i)[1..].to_vec()).unwrap_or_default();
+    let name = take_opt(&mut args, "--name")?.ok_or("task new needs --name")?;
+    let dir = take_opt(&mut args, "--cwd")?.unwrap_or_else(|| ".".into());
+    let agent = take_opt(&mut args, "--agent")?.unwrap_or_else(|| "claude".into());
+    if !gterminal_core::git::AGENTS.iter().any(|(a, _)| *a == agent) {
+        return Err(format!("task new: no agent {agent} (claude, codex, opencode or shell)"));
+    }
+    let base = take_opt(&mut args, "--base")?;
+    let setup = take_opt(&mut args, "--setup")?;
+    let copy_env = !take_flag(&mut args, "--no-env");
+    let given = take_opt(&mut args, "--prompt")?;
+    if let Some(bad) = args.iter().find(|a| a.starts_with("--")) {
+        return Err(format!("task new: no option {bad}"));
+    }
+    let prompt = given.into_iter().chain(args).chain(after).collect::<Vec<_>>().join(" ");
+    Ok(gterminal_core::git::TaskRequest { dir, name, base, agent, prompt, setup, shell: String::new(), copy_env })
+}
+
+/// A session's folder, for the task commands.
+fn session_cwd(which: &str) -> Result<(u32, String), String> {
+    let (sessions, _) = list()?;
+    let id = resolve(&sessions, which)?;
+    let cwd = sessions.iter().find(|s| s["id"].as_u64() == Some(id as u64)).and_then(|s| s["cwd"].as_str()).unwrap_or("").to_string();
+    if cwd.is_empty() {
+        return Err(format!("session {id} has not said which folder it is in"));
+    }
+    Ok((id, cwd))
+}
+
+fn task(mut args: Vec<String>, out: &mut dyn Write) -> Result<i32, String> {
+    use gterminal_core::git;
+    let w = |out: &mut dyn Write, s: &str| writeln!(out, "{s}").map_err(|e| e.to_string());
+    let sub = if args.is_empty() { String::new() } else { args.remove(0) };
+    match sub.as_str() {
+        "new" => {
+            let json = take_flag(&mut args, "--json");
+            let mut r = task_args(args)?;
+            let (_, can) = list()?;
+            needs(&can, "name")?;
+            r.dir = std::fs::canonicalize(&r.dir).map(|p| p.to_string_lossy().trim_start_matches(r"\\?\").to_string()).unwrap_or(r.dir);
+            let config = gterminal_core::mux::read_config();
+            let shell = config["default_shell"].as_str().filter(|s| !s.is_empty() && *s != "auto").map(str::to_string);
+            r.shell = shell.clone().unwrap_or_default();
+            // The setup command remembered for the repo, unless one was given.
+            // Not written back: the window owns the config file.
+            if r.setup.is_none() {
+                if let Some(i) = git::info(std::path::Path::new(&r.dir)) {
+                    r.setup = git::setup_for(&config, &i.main);
+                }
+            }
+            let started = git::start_task(&r)?;
+            let command = (!started.command.is_empty()).then(|| started.command.clone());
+            let v = request(json!({"cmd": "create", "cols": 120, "rows": 30, "shell": shell, "cwd": started.task.path, "command": command, "headless": true}))?;
+            let id = v["id"].as_u64().ok_or("the daemon did not say which session it made")? as u32;
+            request(json!({"cmd": "name", "id": id, "name": r.name.trim()}))?;
+            if json {
+                let mut j = serde_json::to_value(&started).unwrap_or_default();
+                j["id"] = id.into();
+                w(out, &serde_json::to_string_pretty(&j).unwrap_or_default())?;
+            } else {
+                w(out, &id.to_string())?;
+            }
+            Ok(0)
+        }
+        "changes" => {
+            let json = take_flag(&mut args, "--json");
+            let [which] = <[String; 1]>::try_from(args).map_err(|_| "task changes <id> [--json]".to_string())?;
+            let (_, cwd) = session_cwd(&which)?;
+            let changes = git::changes(std::path::Path::new(&cwd))?;
+            if json {
+                w(out, &serde_json::to_string_pretty(&changes).unwrap_or_default())?;
+            } else {
+                for c in &changes {
+                    let counts = match (c.added, c.removed) {
+                        (Some(a), Some(r)) => format!("+{a} -{r}"),
+                        _ => "binary".into(),
+                    };
+                    w(out, &format!("{:<2} {:<10} {}", c.status, counts, c.path))?;
+                }
+            }
+            Ok(0)
+        }
+        "diff" => {
+            let which = if args.is_empty() { return Err("task diff <id> [<file>]".into()) } else { args.remove(0) };
+            let (_, cwd) = session_cwd(&which)?;
+            let dir = std::path::Path::new(&cwd);
+            let files: Vec<String> = match args.first() {
+                Some(f) => vec![f.clone()],
+                None => git::changes(dir)?.into_iter().map(|c| c.path).collect(),
+            };
+            for f in files {
+                write!(out, "{}", git::diff(dir, &f)?).map_err(|e| e.to_string())?;
+            }
+            Ok(0)
+        }
+        "finish" => {
+            let force = take_flag(&mut args, "--force");
+            let [which] = <[String; 1]>::try_from(args).map_err(|_| "task finish <id> [--force]".to_string())?;
+            let (_, cwd) = session_cwd(&which)?;
+            let info = git::info(std::path::Path::new(&cwd)).ok_or("not in a git repository")?;
+            let root = std::path::Path::new(&info.root);
+            let left = git::task_leftovers(root)?;
+            if !left.branch.starts_with(git::TASK_PREFIX) {
+                return Err(format!("{} is not a task (its branch is {})", info.root, left.branch));
+            }
+            if !force && !left.none() {
+                return Err(format!("not finished: {} would be lost; commit or merge them, or pass --force to delete them", left.lost()));
+            }
+            // Its sessions end first: Windows keeps a folder that a shell
+            // is in, and their folder is about to go.
+            let (sessions, _) = list()?;
+            for s in &sessions {
+                if s["cwd"].as_str().is_some_and(|c| git::is_inside(c, &info.root)) {
+                    if let Some(id) = s["id"].as_u64() {
+                        // The second ends it at once; the first may already have.
+                        let _ = request(json!({"cmd": "kill", "id": id}));
+                        let _ = request(json!({"cmd": "kill", "id": id}));
+                    }
+                }
+            }
+            git::remove_task(root, force)?;
+            w(out, &format!("finished: removed {} and {}", info.root, left.branch))?;
+            Ok(0)
+        }
+        _ => Err("task new|changes|diff|finish (see gterminal-cli --help)".into()),
+    }
 }
 
 /// `send`'s session and text. The text may come as several words, joined
@@ -534,6 +671,7 @@ fn run(args: &[String], out: &mut dyn Write) -> Result<i32, String> {
             }
             Ok(0)
         }
+        "task" => task(args, out),
         other => Err(format!("no command {other}\n\n{USAGE}")),
     }
 }
@@ -632,6 +770,20 @@ mod tests {
         assert_eq!(send_args(v(&["build", "echo", "hi", "there"])).unwrap(), ("build".to_string(), "echo hi there".to_string()));
         assert!(send_args(v(&["3"])).is_err(), "no text");
         assert!(send_args(v(&[])).is_err());
+    }
+
+    #[test]
+    fn task_new_takes_its_options_and_prompt() {
+        let r = task_args(v(&["--name", "fix login", "--cwd", "C:\\r", "--agent", "codex", "--base", "dev", "--setup", "npm ci", "--", "fix", "the --redirect"])).unwrap();
+        assert_eq!((r.name.as_str(), r.dir.as_str(), r.agent.as_str(), r.base.as_deref(), r.setup.as_deref(), r.prompt.as_str(), r.copy_env), ("fix login", "C:\\r", "codex", Some("dev"), Some("npm ci"), "fix the --redirect", true));
+        // The defaults: here, Claude, the .env files copied.
+        let r = task_args(v(&["--name", "x", "add", "tests"])).unwrap();
+        assert_eq!((r.dir.as_str(), r.agent.as_str(), r.prompt.as_str(), r.base, r.setup), (".", "claude", "add tests", None, None));
+        assert!(!task_args(v(&["--name", "x", "--no-env"])).unwrap().copy_env);
+        assert!(task_args(v(&["add", "tests"])).is_err(), "a task needs a name");
+        assert!(task_args(v(&["--name", "x", "--agent", "gpt"])).is_err(), "only agents core knows");
+        assert_eq!(task_args(v(&["--name", "x", "--prompt", "fix it"])).unwrap().prompt, "fix it");
+        assert!(task_args(v(&["--name", "x", "--promt", "y"])).is_err(), "a misspelt option is not a prompt");
     }
 
     #[test]
