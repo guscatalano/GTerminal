@@ -1900,6 +1900,47 @@ else {
   $no = Gtc ls
   Remove-Item Env:GTERMINAL_DIR
   if ($no.code -eq 1 -and $no.out -match "not running") { Pass "cli: with no GTerminal running it says so" } else { Fail "cli-no-daemon" "exit $($no.code): $($no.out)" }
+
+  # ── tasks: a worktree per task (core git.rs, docs/cli.md) ──
+  # Started from a real repo, its setup run in it, a change made and read
+  # back, finishing refused while that change would be lost, then forced.
+  if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Fail "task" "git is not on PATH" }
+  else {
+    $cliPort = Start-Daemon
+    $taskTop = Join-Path $env:TEMP "gterminal-task-test"
+    Remove-Item $taskTop -Recurse -Force -ErrorAction SilentlyContinue
+    $repoDir = Join-Path $taskTop "app"
+    New-Item -ItemType Directory -Force $repoDir | Out-Null
+    git -C $repoDir init -q -b main 2>&1 | Out-Null
+    git -C $repoDir config user.email t@example.com; git -C $repoDir config user.name t
+    Set-Content (Join-Path $repoDir "a.txt") "one"
+    git -C $repoDir add . 2>&1 | Out-Null; git -C $repoDir commit -q -m first 2>&1 | Out-Null
+    $tk = Gtc task new --cwd $repoDir --name "Try it" --agent shell --setup "echo setup-ran-8181"
+    $tid = 0
+    $wt = Join-Path $taskTop "app.worktrees\try-it"
+    if ($tk.code -eq 0 -and [int]::TryParse($tk.out, [ref]$tid) -and (Test-Path (Join-Path $wt "a.txt"))) { Pass "task: new makes a worktree beside the repo and prints the session" }
+    else { Fail "task-new" "exit $($tk.code): $($tk.out)" }
+    $br = (git -C $wt rev-parse --abbrev-ref HEAD 2>&1 | Out-String).Trim()
+    $ts = Get-Sessions $cliPort | Where-Object id -eq $tid
+    if ($br -eq "gt/try-it" -and $ts.name -eq "Try it" -and $ts.cwd -like "*app.worktrees*try-it*") { Pass "task: on its own branch, named, in its worktree" }
+    else { Fail "task-where" "branch '$br' name '$($ts.name)' cwd '$($ts.cwd)'" }
+    if (Wait-For { (Gtc read $tid).out -match "setup-ran-8181" } 15000) { Pass "task: the setup command runs in it" }
+    else { Fail "task-setup" (Gtc read $tid).out }
+    $null = Gtc send $tid "Set-Content new.txt task-line-5151" --enter
+    if (Wait-For { (Gtc task changes $tid).out -match "new\.txt" } 10000) { Pass "task: changes lists what the agent made" }
+    else { Fail "task-changes" (Gtc task changes $tid).out }
+    $d = (Gtc task diff $tid new.txt).out
+    if ($d -match "\+task-line-5151") { Pass "task: diff shows it" } else { Fail "task-diff" $d }
+    $no = Gtc task finish $tid
+    if ($no.code -eq 1 -and $no.out -match "not finished" -and (Test-Path $wt) -and (Get-Sessions $cliPort | Where-Object id -eq $tid)) { Pass "task: finish refuses while work would be lost, and ends nothing" }
+    else { Fail "task-finish-refused" "exit $($no.code): $($no.out)" }
+    $yes = Gtc task finish $tid --force
+    $branchLeft = (git -C $repoDir branch --list "gt/try-it" 2>&1 | Out-String).Trim()
+    if ($yes.code -eq 0 -and -not (Test-Path $wt) -and -not $branchLeft -and -not (Get-Sessions $cliPort | Where-Object id -eq $tid)) { Pass "task: finish --force ends its session and removes the worktree and branch" }
+    else { Fail "task-finish" "exit $($yes.code): $($yes.out); worktree there: $(Test-Path $wt); branch '$branchLeft'" }
+    if (Test-Path (Join-Path $repoDir "a.txt")) { Pass "task: the repo itself is untouched" } else { Fail "task-repo" "a.txt is gone" }
+    Remove-Item $taskTop -Recurse -Force -ErrorAction SilentlyContinue
+  }
 }
 # ════ cleanup ════
 foreach ($d in $script:daemons) {

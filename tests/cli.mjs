@@ -21,9 +21,9 @@ const cli = read("src-tauri/cli/src/main.rs");
 const usage = cli.slice(cli.indexOf('const USAGE: &str = "'), cli.indexOf('";', cli.indexOf("const USAGE")));
 const lines = [...usage.matchAll(/^  (gterminal-cli .+)$/gm)].map((m) => m[1].trim());
 const doc = read("docs/cli.md");
-check("the usage lists eight commands", lines.length, 8);
+check("the usage lists twelve commands", lines.length, 12);
 for (const l of lines) check(`docs/cli.md shows: ${l}`, doc.includes(l), true);
-const handled = [...cli.matchAll(/^        "(\w+)"(?: \| "\w+")* => \{/gm)].map((m) => m[1]);
+const handled = [...cli.matchAll(/^        "(\w+)"(?: \| "\w+")* => (?:\{|task\()/gm)].map((m) => m[1]);
 check("every command in the usage is handled", lines.map((l) => l.split(" ")[1]).filter((c) => !handled.includes(c)), []);
 check("new is headless, so it runs with no window", /"cmd": "create",[^\n]*"headless": true/.test(cli), true);
 check("the CLI never starts a daemon", /ensure\(\)|client::control/.test(cli), false);
@@ -72,6 +72,13 @@ check("ci.yml hands it to the signed MSIX", /make-msix\.ps1 [^\n]*-CliExe src-ta
 // A fresh Windows has no VCRUNTIME140.dll: the CLI links it in, as the
 // reporter does, from the same code.
 check("the CLI links the VC++ runtime in", /include!\("\.\.\/core\/vcrt\.rs"\);[\s\S]*static_vcruntime_for\(&\["bins"\]\);/.test(read("src-tauri/cli/build.rs")), true);
+
+// A --bin names every listed package's binaries: "-p core --bin gterminal-report -p
+// gterminal-cli" builds no CLI, and v0.14.0's packaging stopped for want of it.
+for (const wf of [".github/workflows/ci.yml", ".github/workflows/store-publish.yml"]) {
+  const line = read(wf).split(/\r?\n/).find((l) => l.includes("-p gterminal-cli")) ?? "";
+  check(`${wf} builds the CLI binary it packages`, !/--bin /.test(line) || /--bin gterminal-cli\b/.test(line), true);
+}
 
 if (failed) { console.log(`\n${failed} cli check(s) failed`); process.exit(1); }
 console.log("\nall cli checks passed");

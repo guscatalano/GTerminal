@@ -146,7 +146,7 @@ jobs:
         # gterminal-core's program, which Claude's hooks run for agent
         # status, and gterminal-cli: not part of the app's own build. The
         # MSIX carries both.
-        run: cargo build --release --manifest-path src-tauri/Cargo.toml -p gterminal-core --bin gterminal-report -p gterminal-cli
+        run: cargo build --release --manifest-path src-tauri/Cargo.toml -p gterminal-core -p gterminal-cli --bin gterminal-report --bin gterminal-cli
 
       - name: 'Build the GPUI window (opt-in "Window engine: New")'
         # Its own workspace and its own pinned toolchain (rust-toolchain.toml

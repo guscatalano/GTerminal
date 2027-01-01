@@ -48,6 +48,7 @@ import {
 import type { SessionState } from "./restore";
 import { webglEvictions, WEBGL_MAX_LIVE } from "./webglbudget";
 import { agentBadge, agentNotifyEnabled, agentStatusEnabled, agentToast, mostUrgent, nextNeedingYou, shouldMarkSeen, sideAgentLook, sideNeedsYou, type AgentInfo } from "./agents";
+import { diffLines, finishWarning, gitInfoStale, gitLook, isTask, lineCounts, rememberSetup, sessionsIn, setupFor, statusWord, TASK_AGENTS, type Change, type Leftovers, type RepoInfo } from "./tasks";
 import { nextExpiryRefresh } from "./expiry";
 import { gearTarget, whenPresent } from "./settingsjump";
 import { isOnOff, splitDesc } from "./settingstext";
@@ -284,6 +285,11 @@ interface AppConfig {
   ctrl_f_find?: boolean;
   /// Badges for what coding agents in each tab are doing (docs/agent-status.md).
   agent_status?: boolean;
+  /// Show each session's repo, branch and changed files (tasks.ts). On
+  /// unless turned off.
+  git_info?: boolean;
+  /// "New agent task" remembers a setup command per repo (tasks.ts).
+  task_setup?: Record<string, string>;
   /// Toasts when an agent waits for you or finishes (agents.ts).
   agent_notify?: boolean;
   /// What the right button does in a pane: "menu" (default) or "paste",
@@ -3221,6 +3227,76 @@ function renderAgentBadges() {
       // What the badge says, in the log: the visual scene reads it, and so
       // can anyone asking why a tab did or did not change.
       logUi("agent.badge", { id: key, label });
+    }
+  }
+}
+
+// ── repo, branch and changes per session (tasks.ts, core git.rs) ──────
+
+/// Each open session's repo, asked of git every GIT_INFO_MS and at once
+/// when its folder changes. null: not in a repo.
+const gitInfos = new Map<number, { cwd: string; at: number; info: RepoInfo | null }>();
+let gitAsking = false;
+
+function gitOn(): boolean {
+  return config.git_info !== false;
+}
+
+async function refreshGitInfo() {
+  if (gitAsking || !gitOn() || document.hidden) return;
+  gitAsking = true;
+  try {
+    const now = Date.now();
+    // One git call per folder, however many tabs are in it.
+    const asked = new Map<string, Promise<RepoInfo | null>>();
+    let changed = false;
+    for (const id of tabs.keys()) {
+      const cwd = lastInfo.get(id)?.cwd ?? "";
+      const cached = gitInfos.get(id);
+      if (!cwd) {
+        if (gitInfos.delete(id)) changed = true;
+        continue;
+      }
+      if (!gitInfoStale(cached, cwd, now)) continue;
+      let p = asked.get(cwd.toLowerCase());
+      if (!p) {
+        p = invoke<RepoInfo | null>("git_info", { cwd }).catch(() => null);
+        asked.set(cwd.toLowerCase(), p);
+      }
+      const info = await p;
+      if (JSON.stringify(info) !== JSON.stringify(cached?.info ?? null)) changed = true;
+      gitInfos.set(id, { cwd, at: Date.now(), info });
+    }
+    for (const id of [...gitInfos.keys()]) if (!tabs.has(id) && gitInfos.delete(id)) changed = true;
+    if (changed) {
+      renderGitOnTabs();
+      refreshChrome();
+    }
+  } finally {
+    gitAsking = false;
+  }
+}
+
+/// A tab's label says its repo in its tooltip, and a task's tab shows how
+/// many files the task has changed.
+function renderGitOnTabs() {
+  for (const [key, tab] of tabs) {
+    if ((paneTab.get(key) ?? key) !== key) continue;
+    const look = gitOn() ? gitLook(gitInfos.get(key)?.info) : null;
+    const tip = look?.tip ?? "";
+    if (tab.label.title !== tip) tab.label.title = tip;
+    let mark = tab.button.querySelector<HTMLElement>(".tab-git");
+    const show = !!look?.task && !!look.count;
+    if (show && !mark) {
+      mark = document.createElement("span");
+      mark.className = "tab-git";
+      tab.label.after(mark);
+    }
+    if (mark) {
+      mark.hidden = !show;
+      const text = show ? look!.count : "";
+      if (mark.textContent !== text) mark.textContent = text;
+      mark.title = show ? look!.tip : "";
     }
   }
 }
@@ -7170,6 +7246,7 @@ function watchRemote() {
 }
 
 function openSettings(jumpTo?: string) {
+  app.classList.remove("task-on");
   buildSettingsPage();
   app.classList.add("settings-on");
   settingsSearch.focus();
@@ -7257,6 +7334,7 @@ function historyOpen(): boolean {
 function openHistory() {
   logUi("history.open");
   app.classList.remove("settings-on");
+  app.classList.remove("task-on");
   app.classList.add("history-on");
   void buildHistoryPage();
   // The search box takes focus, as the settings page's does. Without
@@ -7281,6 +7359,320 @@ function closeHistory() {
     fitTab(tab);
     tab.term.focus();
   }
+}
+
+// ── agent tasks: "New agent task", and what a session changed ──────────
+//
+// A page like History's: a task is a branch in its own worktree beside the
+// repo (core git.rs), started with an agent and a prompt, so two agents
+// never edit one folder. Review reads what it changed; commits, merges and
+// pull requests stay with git, the editor or the agent.
+
+type TaskView = { kind: "new"; from?: number } | { kind: "review"; id: number };
+let taskView: TaskView | null = null;
+
+interface StartedTask {
+  repo: string;
+  path: string;
+  branch: string;
+  base: string;
+  command: string;
+  copied: string[];
+}
+
+function taskOpen(): boolean {
+  return app.classList.contains("task-on");
+}
+
+function openTaskPage(view: TaskView) {
+  logUi("task.open", { kind: view.kind });
+  closeMenus();
+  closeSettings();
+  closeHistory();
+  taskView = view;
+  app.classList.add("task-on");
+  void buildTaskPage();
+}
+
+function closeTaskPage() {
+  if (!taskOpen()) return;
+  app.classList.remove("task-on");
+  taskView = null;
+  const tab = activeId !== null ? tabs.get(activeId) : undefined;
+  if (tab) {
+    fitTab(tab);
+    tab.term.focus();
+  }
+}
+
+function taskEl<K extends keyof HTMLElementTagNameMap>(tag: K, cls = "", text = ""): HTMLElementTagNameMap[K] {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text) e.textContent = text;
+  return e;
+}
+
+async function buildTaskPage() {
+  const body = document.getElementById("task-body")!;
+  const title = document.getElementById("task-title")!;
+  body.innerHTML = "";
+  const v = taskView;
+  if (!v) return;
+  if (v.kind === "new") {
+    title.textContent = "New agent task";
+    await buildNewTask(body, v.from);
+  } else {
+    title.textContent = `Changes in ${titleOf(v.id)}`;
+    await buildReview(body, v.id);
+  }
+}
+
+async function buildNewTask(body: HTMLElement, from?: number) {
+  const startId = from ?? activeId ?? undefined;
+  const cwd = startId !== undefined ? lastInfo.get(startId)?.cwd ?? "" : "";
+  const here = cwd ? await invoke<RepoInfo | null>("git_info", { cwd }).catch(() => null) : null;
+  if (taskView?.kind !== "new") return;
+
+  body.appendChild(taskEl("div", "task-sub", "A branch of its own in a new worktree beside the repo, so agents working at once never touch each other's files."));
+  const form = taskEl("div", "task-form");
+  const field = <T extends HTMLElement>(label: string, input: T, hint?: string, top = false): T => {
+    const l = taskEl("label", top ? "task-top" : "", label);
+    input.id = `task-${label.toLowerCase().replace(/[^a-z]+/g, "-")}`;
+    l.htmlFor = input.id;
+    form.append(l, input);
+    if (hint) form.appendChild(taskEl("div", "task-hint", hint));
+    return input;
+  };
+  const text = (value = "", placeholder = "") => {
+    const i = taskEl("input");
+    i.type = "text";
+    i.value = value;
+    i.placeholder = placeholder;
+    i.spellcheck = false;
+    return i;
+  };
+  const repo = field("Repository", text(here?.main ?? "", "A folder in a git repository"));
+  const repoHint = taskEl("div", "task-hint");
+  form.appendChild(repoHint);
+  const name = field("Task name", text("", "fix-login-redirect"));
+  const agent = field("Agent", taskEl("select"));
+  for (const [v, label] of TASK_AGENTS) {
+    const o = taskEl("option", "", label);
+    o.value = v;
+    agent.appendChild(o);
+  }
+  agent.value = lsGet("gterm-task-agent") ?? "claude";
+  const prompt = field("Prompt", taskEl("textarea"), undefined, true);
+  prompt.placeholder = "What should the agent do?";
+  prompt.spellcheck = true;
+  const base = field("Start from", text("", here?.branch && here.branch !== "detached" ? here.branch : "the current branch"));
+  const setup = field("Setup command", text(here ? setupFor(config, here.main) : "", "npm install"), "Runs in the new worktree first. Remembered for this repository.");
+  const envWrap = taskEl("label", "task-check");
+  const env = taskEl("input");
+  env.type = "checkbox";
+  env.checked = lsGet("gterm-task-env") !== "0";
+  envWrap.append(env, document.createTextNode("Copy the repository's .env files into it (git leaves them out)"));
+  form.append(taskEl("span"), envWrap);
+  body.appendChild(form);
+
+  // What the folder typed is: its repo and branch, and its remembered
+  // setup command, asked again whenever it changes.
+  let known: RepoInfo | null = here;
+  let knownFor = repo.value.trim();
+  /// The typed folder's repo, asked again only when the folder changed.
+  const resolve = async () => {
+    const dir = repo.value.trim();
+    if (dir === knownFor) return known;
+    const i = dir ? await invoke<RepoInfo | null>("git_info", { cwd: dir }).catch(() => null) : null;
+    known = i;
+    knownFor = dir;
+    describe(i);
+    if (i && !setup.value.trim()) setup.value = setupFor(config, i.main);
+    if (i) base.placeholder = i.branch !== "detached" ? i.branch : "the current commit";
+    return i;
+  };
+  const describe = (i: RepoInfo | null) => {
+    repoHint.textContent = i ? `${i.repo} · on ${i.branch}${i.changed ? ` · ${i.changed} file${i.changed === 1 ? "" : "s"} changed here (not carried into the task)` : ""}` : repo.value.trim() ? "Not a git repository" : "";
+    repoHint.classList.toggle("task-error", !i && !!repo.value.trim());
+  };
+  describe(here);
+  repo.addEventListener("change", () => void resolve());
+
+  const actions = taskEl("div", "task-actions");
+  const go = taskEl("button", "task-go", "Start task");
+  const err = taskEl("span", "task-error");
+  actions.append(go, err);
+  body.appendChild(actions);
+
+  const start = async () => {
+    if (go.disabled) return;
+    err.textContent = "";
+    const known = await resolve();
+    if (!known) {
+      err.textContent = repo.value.trim() ? "That folder is not in a git repository." : "Choose a folder in a git repository.";
+      repo.focus();
+      return;
+    }
+    if (!name.value.trim()) {
+      err.textContent = "Give the task a name.";
+      name.focus();
+      return;
+    }
+    go.disabled = true;
+    go.textContent = "Starting…";
+    try {
+      const started = await invoke<StartedTask>("task_start", {
+        request: {
+          dir: known.root,
+          name: name.value,
+          base: base.value.trim() || null,
+          agent: agent.value,
+          prompt: prompt.value,
+          setup: setup.value.trim() || null,
+          shell: config.default_shell ?? "auto",
+          copy_env: env.checked,
+        },
+      });
+      logUi("task.start", { agent: agent.value, branch: started.branch, copied: started.copied.length, setup: !!setup.value.trim() });
+      rememberSetup(config, started.repo, setup.value);
+      saveConfig();
+      lsSet("gterm-task-agent", agent.value);
+      lsSet("gterm-task-env", env.checked ? "1" : "0");
+      closeTaskPage();
+      await createTab(undefined, undefined, started.path, name.value.trim(), undefined, undefined, started.command || undefined);
+    } catch (e) {
+      err.textContent = String(e);
+      go.disabled = false;
+      go.textContent = "Start task";
+    }
+  };
+  go.addEventListener("click", () => void start());
+  // Ctrl+Enter starts it from anywhere in the form, the prompt included.
+  form.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.ctrlKey || (e.target as HTMLElement).tagName === "INPUT")) {
+      e.preventDefault();
+      void start();
+    }
+  });
+  (repo.value ? name : repo).focus();
+}
+
+async function buildReview(body: HTMLElement, id: number) {
+  const cwd = lastInfo.get(id)?.cwd ?? "";
+  const info = cwd ? await invoke<RepoInfo | null>("git_info", { cwd }).catch(() => null) : null;
+  if (taskView?.kind !== "review" || taskView.id !== id) return;
+  if (!info) {
+    body.appendChild(taskEl("div", "task-sub", cwd ? `${cwd} is not in a git repository.` : "This session has not said which folder it is in."));
+    return;
+  }
+  const task = isTask(info);
+  body.appendChild(taskEl("div", "task-sub", `${info.repo} · ${info.branch}${info.base ? ` · changes since it left ${info.base}, committed or not` : " · changes not yet committed"}`));
+  const changes = await invoke<Change[]>("git_changes", { dir: info.root }).catch((e) => String(e));
+  if (typeof changes === "string") {
+    body.appendChild(taskEl("div", "task-error", changes));
+    return;
+  }
+  if (!changes.length) {
+    // For a task, once merged, its work is its base's: say so, rather than
+    // a "nothing" that reads as the work having gone.
+    body.appendChild(taskEl("div", "task-sub", task ? `Everything here is in ${info.base ?? "its base"}: nothing left to review.` : "Nothing has changed."));
+  } else {
+    const list = taskEl("div", "task-changes");
+    const full = (p: string) => `${info.root}\\${p.replace(/\//g, "\\")}`;
+    for (const c of changes) {
+      const row = taskEl("div", "task-change");
+      const word = statusWord(c.status);
+      row.append(taskEl("span", `task-status ${word.replace(/\s+/g, "-")}`, word), taskEl("span", "task-path", c.path), taskEl("span", "task-count", lineCounts(c)));
+      row.title = "Show the diff";
+      if (c.status !== "D") {
+        const open = taskEl("button", "set-btn", "Open");
+        open.title = "Open in your editor (Settings > Editor)";
+        open.addEventListener("click", (e) => {
+          e.stopPropagation();
+          void openAtLine(full(c.path), 1);
+        });
+        row.appendChild(open);
+      }
+      let shown: HTMLElement | null = null;
+      row.addEventListener("click", async () => {
+        if (shown) {
+          shown.remove();
+          shown = null;
+          row.classList.remove("open");
+          return;
+        }
+        row.classList.add("open");
+        const pre = taskEl("pre", "task-diff");
+        shown = pre;
+        row.after(pre);
+        const text = await invoke<string>("git_diff", { dir: info.root, file: c.path }).catch((e) => `error: ${String(e)}`);
+        for (const l of diffLines(text)) pre.appendChild(taskEl("div", l.kind, l.text || " "));
+      });
+      list.appendChild(row);
+    }
+    body.appendChild(list);
+  }
+  if (task) buildFinish(body, info);
+}
+
+/// Finishing a task: end its sessions, remove its worktree and branch.
+/// Asked first, and asked plainly when work would be lost.
+function buildFinish(body: HTMLElement, info: RepoInfo) {
+  const box = taskEl("div", "task-finish");
+  const p = taskEl("p", "", "Done with it? Finishing ends its sessions and removes the worktree and its branch.");
+  const actions = taskEl("div", "task-actions");
+  const go = taskEl("button", "set-btn", "Finish task…");
+  const err = taskEl("span", "task-error");
+  actions.append(go, err);
+  box.append(p, actions);
+  body.appendChild(box);
+  let armed: Leftovers | null = null;
+  go.addEventListener("click", async () => {
+    err.textContent = "";
+    const all = await invoke<SessionInfo[]>("list_sessions").catch(() => [] as SessionInfo[]);
+    const ids = sessionsIn(info.root, all);
+    if (!armed) {
+      const left = await invoke<Leftovers>("task_leftovers", { path: info.root }).catch((e) => String(e));
+      if (typeof left === "string") {
+        err.textContent = left;
+        return;
+      }
+      armed = left;
+      const warn = finishWarning(left);
+      const n = ids.length;
+      p.textContent = `${warn || `Nothing is lost: everything is committed and in ${left.base ?? "its base"}.`} This ends ${n} session${n === 1 ? "" : "s"} and removes ${info.root} and the branch ${info.branch}.`;
+      box.classList.toggle("warn", !!warn);
+      go.className = warn ? "task-go danger" : "task-go";
+      go.textContent = warn ? "Delete the work and finish" : "Finish task";
+      const cancel = taskEl("button", "set-btn", "Cancel");
+      cancel.addEventListener("click", () => void buildTaskPage());
+      go.after(cancel);
+      return;
+    }
+    go.disabled = true;
+    go.textContent = "Finishing…";
+    const force = !!finishWarning(armed);
+    logUi("task.finish", { sessions: ids.length, force });
+    for (const sid of ids) removeTab(sid, false);
+    try {
+      await invoke("task_finish", { path: info.root, sessions: ids, force });
+    } catch (e) {
+      err.textContent = String(e);
+      go.disabled = false;
+      go.textContent = "Try again";
+      return;
+    }
+    for (const sid of ids) {
+      hidden.delete(sid);
+      delete groupState.assign[sid];
+      gitInfos.delete(sid);
+    }
+    saveHidden();
+    pruneGroups();
+    saveGroups();
+    refreshChrome();
+    closeTaskPage();
+  });
 }
 
 /// The lines a search landed on, under the row they belong to.
@@ -7745,6 +8137,14 @@ function showTabContextMenu(x: number, y: number, id: number) {
     );
   }
   items.push({ label: "Suggest title…", action: () => suggestTitles(id) });
+  // Its repo: what it changed, and for a task, finishing it (on the
+  // review page, where what would be lost is shown before it is).
+  const repo = gitOn() ? gitInfos.get(id)?.info : null;
+  if (repo) {
+    items.push("sep", { label: isTask(repo) ? "Review and finish task…" : "Review changes…", action: () => openTaskPage({ kind: "review", id }) });
+    items.push({ label: "New agent task from here…", action: () => openTaskPage({ kind: "new", from: id }) });
+    items.push("sep");
+  }
   // Moving a tab to another window. A drag would be the obvious gesture
   // and is not available: two webviews share no drag context, so nothing
   // dropped in one window is visible to the other.
@@ -8503,7 +8903,7 @@ async function renderSidebar(prefetched?: SessionInfo[]) {
     .filter((s) => s.expires_ms)
     .map((s) => remainingLabel(s.expires_ms!));
   const agentsOn = agentStatusEnabled(config);
-  const sig = JSON.stringify([activeId, orderedIds(), [...hidden], sessions, groupState, titles, customTitles, countdowns, agentsOn ? [...agentInfo] : []]);
+  const sig = JSON.stringify([activeId, orderedIds(), [...hidden], sessions, groupState, titles, customTitles, countdowns, agentsOn ? [...agentInfo] : [], gitOn() ? [...gitInfos].map(([k, v]) => [k, v.info]) : []]);
   if (sig === sidebarSig) return;
   sidebarSig = sig;
 
@@ -8621,6 +9021,27 @@ async function renderSidebar(prefetched?: SessionInfo[]) {
       row.append(d, badge, col);
     } else {
       row.append(d, badge, l);
+    }
+    // Its repo: the branch (a task's marked as one) and how many files it
+    // changed. Gives way to the row's buttons on hover.
+    const git = gitOn() && tabs.has(id) ? gitLook(gitInfos.get(id)?.info) : null;
+    if (git) {
+      const chip = document.createElement("span");
+      chip.className = "side-git" + (git.task ? " task" : "");
+      chip.title = git.tip;
+      // A task's branch is its own name over again: it says "task", and
+      // the branch is in the tooltip. Any other branch is named.
+      const name = document.createElement("span");
+      name.className = git.task ? "side-git-task" : "side-git-name";
+      name.textContent = git.task ? "task" : git.text;
+      chip.appendChild(name);
+      if (git.count) {
+        const n = document.createElement("span");
+        n.className = "side-git-n";
+        n.textContent = git.count;
+        chip.appendChild(n);
+      }
+      row.appendChild(chip);
     }
     row.appendChild(acts);
     row.addEventListener("click", () => {
@@ -10636,6 +11057,17 @@ function buildSettingsPage() {
     "What tells the tab what Hermes is doing. Installed as a Hermes plugin of GTerminal's own: GTerminal never edits your config.yaml or your own hooks, and removing it takes it all out. It passes on only what state Hermes is in, never your prompts. Outside GTerminal it does nothing.",
     agentHooksControl("hermes")
   );
+  settingRow(
+    "Repo and branch on sessions",
+    "Each session in a git repository shows its branch and how many files it has changed, in the sidebar and in its tab's tooltip. A task's (New agent task, on the + menu) is marked, and its tab shows its count. Asked of git every few seconds, only for open tabs.",
+    mkSelect([["on", "On"], ["off", "Off"]], gitOn() ? "on" : "off", (v) => {
+      config.git_info = v === "on" ? undefined : false;
+      changed();
+      if (!gitOn()) gitInfos.clear();
+      renderGitOnTabs();
+      refreshChrome();
+    })
+  );
   settingsSection("Notifications");
   settingRow(
     "Say when a long command finishes",
@@ -12636,6 +13068,8 @@ async function main() {
     closeMenus();
     const items: CtxItem[] = [
       { label: "New tab — default shell", action: () => createTab() },
+      // A branch and worktree of its own, with an agent started in it.
+      { label: "New agent task…", action: () => openTaskPage({ kind: "new" }) },
     ];
     const tpls = (config.templates ?? []).filter((t) => t.name.trim());
     if (tpls.length) {
@@ -12774,6 +13208,7 @@ async function main() {
     else openHistory();
   });
   document.getElementById("history-close")!.addEventListener("click", closeHistory);
+  document.getElementById("task-close")!.addEventListener("click", closeTaskPage);
   document.getElementById("history-back")!.addEventListener("click", closeViewer);
   const histSearch = document.getElementById("history-search") as HTMLInputElement;
   histSearch.addEventListener("keydown", (e) => {
@@ -12865,6 +13300,8 @@ async function main() {
   applyTabHideButton();
   void refreshWindowList();
   window.setInterval(() => void refreshWindowList(), 3000);
+  // Each tab's repo and branch (gitInfoStale decides who is asked again).
+  window.setInterval(() => void refreshGitInfo(), 1000);
   void applySummonHotkey();
   // Arriving and leaving are both a fade of the window itself now, done
   // with layered-window alpha in lib.rs. Animating the page instead left
@@ -12920,6 +13357,11 @@ async function main() {
       if (historyOpen()) {
         e.preventDefault();
         closeHistory();
+        return;
+      }
+      if (taskOpen()) {
+        e.preventDefault();
+        closeTaskPage();
         return;
       }
       if (settingsOpen()) {

@@ -2074,7 +2074,7 @@ fn finished(settings: &notify::Settings, hwnd: isize, command: &str, ran_ms: u64
 /// Open a file at a line in the editor: the program run directly, with no
 /// shell between, so a path with spaces needs no quoting. With
 /// GTPROTO_NO_OPEN it is only logged.
-fn open_file(template: &str, file: &str, line: u32, col: Option<u32>) -> Result<(), String> {
+pub(crate) fn open_file(template: &str, file: &str, line: u32, col: Option<u32>) -> Result<(), String> {
     let Some((program, args)) = crate::filelinks::editor_argv(template, file, line, col) else { return Ok(()) };
     if std::env::var_os("GTPROTO_NO_OPEN").is_some() {
         crate::trace(&format!("file: open {program} {args:?} (not, GTPROTO_NO_OPEN)"));
