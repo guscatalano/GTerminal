@@ -35,6 +35,38 @@ is detected rather than sent requests it will reject.
 state: the window sends `seen` when the session's tab is the active one in a
 focused, visible window. The daemon never guesses it.
 
+## Getting your attention (step 2)
+
+What the windows do with the state, the same in the classic window and the
+GPU window (src/agents.ts and proto/gpui-client/src/agents.rs, rule for
+rule, and tested as such):
+
+- **Toasts** when an agent starts waiting for you or finishes its turn,
+  unless you are looking at it: its tab in front, in a window that is on
+  screen and focused. A new question while already waiting is a toast too;
+  the same state again is not, and nor is what a window finds when it opens:
+  a state older than ten seconds was told by the window that was there.
+  Settings, Agents: "Tell me when an agent
+  needs me", on unless turned off, and only with Agent status on.
+- **Ctrl+Shift+J** goes to the next tab whose agent needs you: waiting ones
+  first, then finished ones, each oldest first. Pressed again, it walks on
+  through them and comes back round. It focuses the agent's own pane in a
+  split.
+- **The sidebar** lists each tab once. Its agent's state is a dot on the
+  corner of the row's shell badge: a spinner while it works, an orange ! when
+  it waits for you, a blue ✓ when it finished, nothing once seen. Tabs whose
+  agent waits for you move up under "Needs you", oldest first, with what it
+  asks on a second line, and go back to their place once answered. A
+  finished one stays where it is with "Finished at 4:47 PM" under it. The
+  spinner and status marks an agent puts in front of its title (Claude
+  Code's ✳ and ◐) are left off the tab's name: the dot already says it.
+- **The tray**: a line in its tooltip ("Claude needs permission for Bash",
+  "2 waiting for you, 1 finished") and a dot on its icon, red while one is
+  waiting, blue when one has finished. Only sessions some window has open
+  count: nothing marks a detached one seen, so it would keep the dot lit.
+- **The phone page** shows the same badge on each session, while Agent
+  status is on.
+
 ## How an agent reports: one small console program
 
 `gterminal-report.exe`, a console binary in the workspace built on

@@ -15,6 +15,9 @@
   --tint: white; /* lighten for dark themes, black for light themes */
   --accent: #61afef;
   --danger: #e06c75;
+  /* An agent waiting for you: orange, told from the accent's blue by
+     lightness as well as hue. */
+  --wait: #e5a03e;
 
   --bar: color-mix(in srgb, var(--bg) 94%, var(--tint));
   --sidebar: color-mix(in srgb, var(--bg) 97%, var(--tint));
@@ -736,7 +739,7 @@ body,
    showing one of them was the thing that read as arbitrary. */
 /* What a coding agent in the tab is doing (agents.ts). A glyph as well as a
    colour, so the state does not rest on colour alone. Blocked takes the
-   danger colour: it is the one that needs you. */
+   waiting orange, as in the sidebar: it is the one that needs you. */
 .tab-agent {
   flex: none;
   font-size: 11px;
@@ -749,7 +752,7 @@ body,
   animation: agent-pulse 1.6s ease-in-out infinite;
 }
 .tab-agent.agent-blocked {
-  color: var(--danger);
+  color: var(--wait);
 }
 .tab-agent.agent-done {
   color: var(--accent);
@@ -3591,4 +3594,93 @@ input.set-control {
 .set-switch-wrap {
   display: flex;
   align-items: center;
+}
+
+/* Agent state in the sidebar (agents.ts sideAgentLook): a dot on the
+   corner of the row's shell badge, like a presence dot - a spinner while it
+   works, an orange ! when it waits for you, a ✓ when it finished - and a
+   second line only when there is something to say. */
+.badge-wrap.has-pip {
+  position: relative;
+}
+.agent-pip {
+  position: absolute;
+  right: -6px;
+  bottom: -6px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1.5px var(--sidebar);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font: 800 7px/1 "Segoe UI", sans-serif;
+  color: var(--bg);
+}
+.agent-pip.agent-blocked {
+  background: var(--wait);
+}
+.agent-pip.agent-done {
+  background: var(--accent);
+}
+.agent-pip.agent-unknown {
+  background: var(--muted2);
+}
+.agent-pip.agent-working {
+  background: var(--sidebar);
+  border: 2px solid color-mix(in srgb, var(--accent) 22%, var(--sidebar));
+  border-top-color: var(--accent);
+  border-right-color: var(--accent);
+  animation: agent-spin 1.1s linear infinite;
+}
+@keyframes agent-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .agent-pip.agent-working {
+    animation: none;
+  }
+}
+.side-row.two-line {
+  align-items: flex-start;
+}
+.side-row.two-line > .side-dot,
+.side-row.two-line > .badge-wrap {
+  margin-top: 2px;
+}
+.side-label-col {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.side-label-col > .side-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.side-agent-what {
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted);
+}
+.side-agent-what.agent-blocked {
+  color: color-mix(in srgb, var(--wait) 80%, var(--text));
+}
+.side-agent-what.agent-done {
+  color: color-mix(in srgb, var(--accent) 70%, var(--text));
+}
+.side-row.agent-needs {
+  background: color-mix(in srgb, var(--wait) 12%, var(--sidebar));
+}
+.side-row.agent-needs:hover,
+.side-row.agent-needs.active {
+  background: color-mix(in srgb, var(--wait) 20%, var(--sidebar));
+}
+.side-header.needs-you {
+  color: color-mix(in srgb, var(--wait) 85%, var(--text));
 }

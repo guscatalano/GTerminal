@@ -708,6 +708,13 @@ pub enum Request {
         /// which is worse than either.
         #[serde(default)]
         command: Option<String>,
+        /// Started with no window to show it (`gterminal-cli new`): the
+        /// daemon answers the shell's opening cursor question itself,
+        /// which is otherwise the window's to answer on attach. Without
+        /// it a shell under ConPTY draws nothing and runs nothing - the
+        /// command included - until somebody opens it.
+        #[serde(default)]
+        headless: bool,
     },
     Kill { id: u32 },
     Attach { id: u32 },
@@ -718,6 +725,18 @@ pub enum Request {
     /// window can show you what was in a session and let you decide
     /// afterwards whether you want a shell in it.
     Peek { id: u32 },
+    /// Name a session, or clear its name with null. The daemon keeps it,
+    /// so a window, the phone and the command line all call it the same.
+    Name {
+        id: u32,
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// Keep this connection open and push every session's agent changes
+    /// on it (`{ev:"agent",id,agent}`), its renames (`{ev:"name",id,name}`)
+    /// and its end (`{ev:"gone",id}`): what `gterminal-cli wait` waits on,
+    /// without polling.
+    Subscribe,
     Write { data: String },
     /// Type into a session addressed by id, without attaching to it.
     ///
@@ -825,6 +844,10 @@ pub struct SessionInfo {
     /// session, whose process is gone.
     #[serde(default)]
     pub pid: Option<u32>,
+    /// The session's name, as a person or `gterminal-cli new --name`
+    /// gave it. Absent when it has none, and from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// The agent running in it, if one has reported. Absent from older
     /// daemons, and for a session with no agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -891,6 +914,9 @@ struct Meta {
     agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     conversation: Option<String>,
+    /// The session's name (Request::Name), so it outlives a reboot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
 fn yes() -> bool {
@@ -1711,6 +1737,8 @@ fn is_typing(data: &str) -> bool {
 }
 
 struct Session {
+    /// Its name (Request::Name), or None.
+    name: Option<String>,
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     child: Box<dyn Child + Send + Sync>,
@@ -1783,6 +1811,7 @@ struct ColdSession {
     /// From the checkpoint: see `Meta::agent`.
     agent: Option<String>,
     conversation: Option<String>,
+    name: Option<String>,
 }
 
 #[derive(Default)]
@@ -2338,6 +2367,7 @@ fn load_cold(state: &mut DaemonState) {
                 shell: meta.shell,
                 agent: meta.agent,
                 conversation: meta.conversation,
+                name: meta.name,
             },
         );
     }
@@ -2405,6 +2435,7 @@ fn checkpoint_now(sessions: &Sessions, only_dirty: bool) {
                             saw_input: s.saw_input,
                             agent: s.agent.as_ref().map(|a| a.agent.clone()),
                             conversation: s.agent.as_ref().and_then(|a| a.conversation.clone()),
+                            name: s.name.clone(),
                         },
                         ring_tail(&s.ring).to_vec(),
                         s.child_pid,
@@ -2442,9 +2473,48 @@ fn spawn_flush_thread(sessions: Sessions) {
 /// and "blocked" is the one state worth knowing at once. The line goes out
 /// in one write, as `exit` and `taken` do, so it cannot split a data line
 /// the output thread is sending on its own clone of the socket.
-fn push_agent(s: &mut Session) {
+fn push_agent(id: u32, s: &mut Session) {
     if let Some((_, w)) = s.attached.as_mut() {
         let _ = write_line(w, &json!({"ev": "agent", "agent": s.agent}));
+    }
+    publish(&json!({"ev": "agent", "id": id, "agent": s.agent}));
+}
+
+/// Answer a headless session's opening "where is the cursor?" as a window
+/// would (top left), once it is asked and only while no window has the
+/// session: a window that attaches first answers it itself. The output
+/// then counts as delivered, so a window opening it later replays the
+/// question as a recording rather than answering it a second time, which
+/// would type the answer at the prompt.
+fn answer_opening_question(sessions: Sessions, id: u32) {
+    std::thread::spawn(move || {
+        for _ in 0..400 {
+            std::thread::sleep(Duration::from_millis(25));
+            let mut state = sessions.lock().unwrap();
+            let Some(s) = state.live.get_mut(&id) else { return };
+            if s.attached.is_some() || !s.undelivered {
+                return;
+            }
+            if s.ring.windows(4).any(|w| w == b"\x1b[6n") {
+                let _ = s.writer.write_all(b"\x1b[1;1R");
+                let _ = s.writer.flush();
+                s.undelivered = false;
+                return;
+            }
+        }
+    });
+}
+
+/// Connections that asked to hear about every session (Request::Subscribe).
+fn subscribers() -> &'static Mutex<Vec<(u64, TcpStream)>> {
+    static S: std::sync::OnceLock<Mutex<Vec<(u64, TcpStream)>>> = std::sync::OnceLock::new();
+    S.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Tell every subscriber; one that cannot be written to has gone.
+fn publish(ev: &serde_json::Value) {
+    if let Ok(mut subs) = subscribers().lock() {
+        subs.retain_mut(|(_, w)| write_line(w, ev).is_ok());
     }
 }
 
@@ -2471,6 +2541,7 @@ fn end_session(sessions: &Sessions, id: u32) {
                 saw_input: s.saw_input,
                 agent: s.agent.as_ref().map(|a| a.agent.clone()),
                 conversation: s.agent.as_ref().and_then(|a| a.conversation.clone()),
+                name: s.name.clone(),
             };
             let _ = std::fs::create_dir_all(sessions_dir());
             let _ = std::fs::write(
@@ -2488,6 +2559,7 @@ fn end_session(sessions: &Sessions, id: u32) {
                     shell: s.shell,
                     agent: s.agent.as_ref().map(|a| a.agent.clone()),
                     conversation: s.agent.as_ref().and_then(|a| a.conversation.clone()),
+                    name: s.name.clone(),
                 },
             );
         } else {
@@ -2495,6 +2567,7 @@ fn end_session(sessions: &Sessions, id: u32) {
         }
     }
     drop(state);
+    publish(&json!({"ev": "gone", "id": id}));
     if deleted {
         delete_persist(id);
     }
@@ -2522,11 +2595,11 @@ fn spawn_child_monitor(sessions: Sessions) {
         // with its window - is not still working.
         {
             let mut state = sessions.lock().unwrap();
-            for s in state.live.values_mut() {
+            for (id, s) in state.live.iter_mut() {
                 if s.agent_watch.as_ref().is_some_and(|w| w.ended()) {
                     s.agent_watch = None;
                     s.agent = None;
-                    push_agent(s);
+                    push_agent(*id, s);
                 }
             }
         }
@@ -2777,6 +2850,7 @@ fn conn_loop(
                                 cols: s.cols,
                                 rows: s.rows,
                                 pid: s.child_pid,
+                                name: s.name.clone(),
                                 agent: s.agent.clone(),
                             },
                             s.child_pid,
@@ -2796,6 +2870,7 @@ fn conn_loop(
                                 cols: 0,
                                 rows: 0,
                                 pid: None,
+                                name: s.name.clone(),
                                 agent: None,
                             },
                             None,
@@ -2835,11 +2910,12 @@ fn conn_loop(
                         // Additive: a daemon older than this omits it, and
                         // an absent list means "assume nothing".
                         // report/seen: agent status (docs/agent-status.md).
-                        "can": ["shutdown", "send", "observe", "report", "seen"],
+                        // name/subscribe: the command line (gterminal-cli).
+                        "can": ["shutdown", "send", "observe", "report", "seen", "name", "subscribe"],
                     }),
                 )?;
             }
-            Request::Create { cols, rows, shell, cwd, command } => {
+            Request::Create { cols, rows, shell, cwd, command, headless } => {
                 let id = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
                 // Start directory precedence: request cwd (templates), then
                 // config.default_cwd, then home. start_session additionally
@@ -2866,6 +2942,9 @@ fn conn_loop(
                                 bytes.push(b'\r');
                                 s.pending_input = Some(bytes);
                             }
+                        }
+                        if headless {
+                            answer_opening_question(sessions.clone(), id);
                         }
                         write_line(&mut out, &json!({"ok": true, "id": id}))?
                     }
@@ -2901,7 +2980,12 @@ fn conn_loop(
                 }
                 drop(state);
                 if hard {
+                    publish(&json!({"ev": "gone", "id": id}));
                     delete_persist(id);
+                } else {
+                    // Closed into its undo window: still running, and it
+                    // can come back, but nothing is to be waited for in it.
+                    publish(&json!({"ev": "closing", "id": id}));
                 }
                 write_line(&mut out, &json!({"ok": true}))?;
                 exit_if_idle(sessions);
@@ -2947,6 +3031,11 @@ fn conn_loop(
                         if let Some(s) = sessions.lock().unwrap().live.get_mut(&id) {
                             s.pending_input = Some(cmd.into_bytes());
                         }
+                    }
+                    // Its name comes back with it.
+                    if let Some(s) = sessions.lock().unwrap().live.get_mut(&id) {
+                        s.name = cold.name.clone();
+                        s.dirty = true;
                     }
                 }
                 let mut state = sessions.lock().unwrap();
@@ -3012,8 +3101,9 @@ fn conn_loop(
                         // And what its agent is doing, so a window that reopens
                         // on a blocked agent shows it at once, not at the next
                         // change.
+                        // Only to this window: nothing changed for anyone else.
                         if s.agent.is_some() {
-                            push_agent(s);
+                            let _ = write_line(&mut out, &json!({"ev": "agent", "agent": s.agent}));
                         }
                     }
                     None => {
@@ -3112,7 +3202,7 @@ fn conn_loop(
                                 s.agent_watch = crate::agent::ProcessWatch::open(p);
                             }
                         }
-                        push_agent(s);
+                        push_agent(id, s);
                         // The conversation id goes into the checkpoint.
                         s.dirty = true;
                         json!({"ok": true, "agent": s.agent, "watching": s.agent_watch.as_ref().map(|w| w.pid)})
@@ -3128,7 +3218,7 @@ fn conn_loop(
                     Some(s) => {
                         let changed = s.agent.as_mut().is_some_and(|a| crate::agent::apply_seen(a, now_ms()));
                         if changed {
-                            push_agent(s);
+                            push_agent(id, s);
                         }
                         json!({"ok": true, "agent": s.agent})
                     }
@@ -3136,6 +3226,46 @@ fn conn_loop(
                 };
                 drop(state_lock);
                 write_line(&mut out, &reply)?;
+            }
+            Request::Name { id, name } => {
+                // Cut as an agent's message is: a name ends up in titles,
+                // toasts and a terminal's `ls`, where an escape sequence
+                // has no business.
+                let name = name.map(|n| crate::agent::clean(&n, 64)).filter(|n| !n.is_empty());
+                let mut state = sessions.lock().unwrap();
+                let found = if let Some(s) = state.live.get_mut(&id) {
+                    s.name = name.clone();
+                    s.dirty = true;
+                    true
+                } else if let Some(c) = state.cold.get_mut(&id) {
+                    c.name = name.clone();
+                    // A cold session's record is only on disk: rewrite it.
+                    if let Ok(text) = std::fs::read_to_string(meta_path(id)) {
+                        if let Ok(mut meta) = serde_json::from_str::<Meta>(&text) {
+                            meta.name = name.clone();
+                            let _ = std::fs::write(meta_path(id), serde_json::to_string(&meta).expect("serialize"));
+                        }
+                    }
+                    true
+                } else {
+                    false
+                };
+                drop(state);
+                if found {
+                    publish(&json!({"ev": "name", "id": id, "name": name}));
+                    write_line(&mut out, &json!({"ok": true, "name": name}))?;
+                } else {
+                    write_line(&mut out, &json!({"ok": false, "error": "no such session"}))?;
+                }
+            }
+            Request::Subscribe => {
+                let dup = out.try_clone()?;
+                // The reply first, under the list's lock, so no event can
+                // reach this connection before it.
+                let mut subs = subscribers().lock().unwrap();
+                write_line(&mut out, &json!({"ok": true}))?;
+                subs.retain(|(c, _)| *c != conn_id);
+                subs.push((conn_id, dup));
             }
             Request::Observe { id } => {
                 // The scrollback first, then everything after it, on one
@@ -3675,6 +3805,7 @@ fn start_session(
     sessions.lock().unwrap().live.insert(
         id,
         Session {
+            name: None,
             master: pair.master,
             writer,
             child,

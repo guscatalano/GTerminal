@@ -30,6 +30,8 @@ const srcDir = join(here, "..", "src-tauri", "src");
 // bound on its size.
 const OFF_UI_THREAD = new Set([
   "agent_seen", // a request to the daemon
+  "session_name", // a request to the daemon
+  "toast", // a Windows toast, under the package's app id when packaged
   "system_stats",
   "perf_counters",
   "perf_objects",

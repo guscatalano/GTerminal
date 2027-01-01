@@ -238,6 +238,95 @@ impl Drop for ProcessWatch {
     }
 }
 
+/// The tray's attention: whether any agent needs you, and how to say so.
+/// Waiting outranks finished. Idle, working and unknown need nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attention {
+    /// True when one is waiting for you (a permission, a question); false
+    /// when the most there is is a finished turn nobody has looked at.
+    pub blocked: bool,
+    /// One line for the tray's tooltip and menu.
+    pub line: String,
+}
+
+/// The display name the window uses for an agent ("claude" -> "Claude").
+pub fn display_name(agent: &str) -> String {
+    match agent {
+        "claude" => "Claude".into(),
+        "codex" => "Codex".into(),
+        "opencode" => "OpenCode".into(),
+        "copilot" => "Copilot".into(),
+        "agy" => "Antigravity".into(),
+        "hermes" => "Hermes".into(),
+        other => other.into(),
+    }
+}
+
+/// What the tray says about the agents in its windows, or None when none
+/// needs you. One agent is named, as its tab badge names it; several are
+/// counted.
+pub fn attention<'a>(agents: impl IntoIterator<Item = &'a AgentInfo>) -> Option<Attention> {
+    let mut blocked: Vec<&AgentInfo> = Vec::new();
+    let mut done: Vec<&AgentInfo> = Vec::new();
+    for a in agents {
+        match a.state {
+            AgentState::Blocked => blocked.push(a),
+            AgentState::Done => done.push(a),
+            _ => {}
+        }
+    }
+    let one = |a: &AgentInfo| {
+        let who = display_name(&a.agent);
+        match (a.state, a.message.as_deref().filter(|m| !m.is_empty())) {
+            (AgentState::Blocked, Some(m)) if m.to_lowercase().starts_with(&who.to_lowercase()) => m.to_string(),
+            (AgentState::Blocked, Some(m)) => format!("{who} {m}"),
+            (AgentState::Blocked, None) => format!("{who} is waiting for you"),
+            _ => format!("{who} finished"),
+        }
+    };
+    let line = match (blocked.len(), done.len()) {
+        (0, 0) => return None,
+        (1, 0) => one(blocked[0]),
+        (0, 1) => one(done[0]),
+        (b, 0) => format!("{b} agents are waiting for you"),
+        (0, d) => format!("{d} agents finished"),
+        (b, d) => format!("{b} waiting for you, {d} finished"),
+    };
+    Some(Attention { blocked: !blocked.is_empty(), line })
+}
+
+/// The tray icon with a dot in its lower right corner: red while an agent
+/// waits for you, blue when one has finished. `rgba` is the icon, `w` x
+/// `h` pixels, four bytes each; the dot is a quarter of its width across,
+/// ringed in dark so it reads on a light taskbar and a dark one.
+pub fn badge_icon(rgba: &[u8], w: u32, h: u32, blocked: bool) -> Vec<u8> {
+    let mut out = rgba.to_vec();
+    let fill: [u8; 3] = if blocked { [0xe5, 0x48, 0x4d] } else { [0x3b, 0x82, 0xf6] };
+    let r = (w.min(h) as f32) * 0.22;
+    let ring = (r * 0.25).max(1.0);
+    let (cx, cy) = (w as f32 - r - 0.5, h as f32 - r - 0.5);
+    for y in 0..h {
+        for x in 0..w {
+            let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+            if d > r + 0.5 {
+                continue;
+            }
+            let i = ((y * w + x) * 4) as usize;
+            if i + 3 >= out.len() {
+                continue;
+            }
+            let c = if d <= r - ring { fill } else { [0x10, 0x10, 0x14] };
+            // Soft edge: the outermost half pixel is blended.
+            let a = (r + 0.5 - d).clamp(0.0, 1.0);
+            for k in 0..3 {
+                out[i + k] = (out[i + k] as f32 * (1.0 - a) + c[k] as f32 * a).round() as u8;
+            }
+            out[i + 3] = (out[i + 3] as f32).max(255.0 * a).round() as u8;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,5 +481,37 @@ mod tests {
     fn this_process_is_in_the_table_under_its_parent() {
         let me = std::process::id();
         assert!(process_table().iter().any(|(p, pp)| *p == me && *pp != 0));
+    }
+
+    fn a(agent: &str, state: AgentState, message: Option<&str>) -> AgentInfo {
+        AgentInfo { agent: agent.into(), state, conversation: None, message: message.map(Into::into), since_ms: 1 }
+    }
+
+    #[test]
+    fn the_tray_says_who_needs_you() {
+        assert_eq!(attention(&[a("claude", AgentState::Working, None), a("codex", AgentState::Idle, None)]), None);
+        assert_eq!(attention(&[a("claude", AgentState::Blocked, Some("needs permission"))]).unwrap().line, "Claude needs permission");
+        assert_eq!(attention(&[a("claude", AgentState::Blocked, Some("Claude needs your permission to use Bash"))]).unwrap().line, "Claude needs your permission to use Bash");
+        assert_eq!(attention(&[a("hermes", AgentState::Done, None)]).unwrap(), Attention { blocked: false, line: "Hermes finished".into() });
+        let two = [a("claude", AgentState::Blocked, None), a("codex", AgentState::Blocked, None), a("hermes", AgentState::Done, None)];
+        assert_eq!(attention(&two).unwrap(), Attention { blocked: true, line: "2 waiting for you, 1 finished".into() });
+        assert_eq!(attention(&[a("claude", AgentState::Done, None), a("codex", AgentState::Done, None)]).unwrap().line, "2 agents finished");
+        assert_eq!(attention(&[a("claude", AgentState::Blocked, None), a("codex", AgentState::Blocked, None)]).unwrap().line, "2 agents are waiting for you");
+    }
+
+    #[test]
+    fn the_badge_is_drawn_in_the_corner_and_nowhere_else() {
+        let (w, h) = (32u32, 32u32);
+        let icon = vec![0u8; (w * h * 4) as usize];
+        let red = badge_icon(&icon, w, h, true);
+        let px = |v: &Vec<u8>, x: u32, y: u32| { let i = ((y * w + x) * 4) as usize; [v[i], v[i + 1], v[i + 2], v[i + 3]] };
+        let c = (w as f32 - 0.22 * 32.0 - 0.5) as u32;
+        assert_eq!(px(&red, c, c), [0xe5, 0x48, 0x4d, 255], "the dot's middle, red when waiting");
+        assert_eq!(px(&badge_icon(&icon, w, h, false), c, c)[..3], [0x3b, 0x82, 0xf6], "blue when finished");
+        assert_eq!(px(&red, 2, 2), [0, 0, 0, 0], "the rest of the icon is untouched");
+        assert_eq!(px(&red, 2, h - 2), [0, 0, 0, 0]);
+        // Just outside the dot's rim (its radius is 0.22 of the icon).
+        assert_eq!(px(&red, c - 10, c), [0, 0, 0, 0], "the dot stays a corner dot");
+        assert_ne!(px(&red, c - 6, c), [0, 0, 0, 0], "its rim reaches this far");
     }
 }

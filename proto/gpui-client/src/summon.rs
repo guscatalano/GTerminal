@@ -31,6 +31,8 @@ const WM_TRAY: u32 = WM_APP + 1;
 /// Settings changed the hotkey: register the new one on this thread, which
 /// is the one RegisterHotKey must be called from.
 const WM_SET_HOTKEY: u32 = WM_APP + 2;
+/// Agent attention changed: redraw the tray's tooltip and icon.
+const WM_SET_AGENTS: u32 = WM_APP + 3;
 const HOTKEY_ID: i32 = 1;
 pub const CMD_SHOW: usize = 1;
 pub const CMD_QUIT: usize = 2;
@@ -148,6 +150,10 @@ static VERSION: OnceLock<&'static str> = OnceLock::new();
 /// window's (the app's, or a second prototype's) as readily as its own.
 static OWN: AtomicIsize = AtomicIsize::new(0);
 static TRAY_ON: AtomicBool = AtomicBool::new(false);
+/// The hotkey now set, for redrawing the tray when something else changes.
+static ACCEL: Mutex<Option<String>> = Mutex::new(None);
+/// What the tray says about agents that need you (core agent::attention).
+static AGENTS: Mutex<Option<gterminal_core::agent::Attention>> = Mutex::new(None);
 /// A hotkey asked for, and where to say whether it took.
 static HOTKEY_ASK: Mutex<Option<(Option<String>, flume::Sender<bool>)>> = Mutex::new(None);
 
@@ -177,8 +183,19 @@ unsafe fn register(hwnd: HWND, accel: Option<&str>) -> bool {
 /// names the key, so it is told when the key changes (the app's
 /// refresh_tray).
 unsafe fn set_tray_strings(hwnd: HWND, accel: Option<&str>, add: bool) {
+    if let Ok(mut a) = ACCEL.lock() {
+        *a = accel.map(str::to_string);
+    }
     let shown = accel.map(pretty);
     let (tip, show) = tray_strings(shown.as_deref(), VERSION.get().copied().unwrap_or(""));
+    // An agent that needs you: a line under the tooltip, and a dot on the
+    // icon, red while one waits and blue when one has finished - the
+    // app's tray (src-tauri/src/lib.rs apply_tray_agents).
+    let agents = AGENTS.lock().ok().and_then(|a| a.clone());
+    let tip = match &agents {
+        Some(a) => format!("{tip}\n{}", a.line),
+        None => tip,
+    };
     if let Ok(mut l) = SHOW_LABEL.lock() {
         *l = show;
     }
@@ -188,7 +205,8 @@ unsafe fn set_tray_strings(hwnd: HWND, accel: Option<&str>, add: bool) {
     nid.uID = 1;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
-    nid.hIcon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
+    let icon = unsafe { app_icon(agents.as_ref().map(|a| a.blocked)) };
+    nid.hIcon = if icon.is_null() { unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) } } else { icon };
     for (d, s) in nid.szTip.iter_mut().zip(tip.encode_utf16().take(127)) {
         *d = s;
     }
@@ -199,6 +217,69 @@ unsafe fn set_tray_strings(hwnd: HWND, accel: Option<&str>, add: bool) {
         }
     } else if TRAY_ON.load(Ordering::SeqCst) && unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) } != 0 {
         crate::trace(&format!("tray: {tip}"));
+    }
+}
+
+/// The app's own icon (src-tauri/icons/32x32.png), with the attention dot
+/// when `badge` says so (Some(true) red, Some(false) blue). Null if it
+/// cannot be made; the caller falls back to the stock icon. The previous
+/// one is destroyed once the tray holds the new one.
+unsafe fn app_icon(badge: Option<bool>) -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
+    use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, DestroyIcon, ICONINFO};
+    static LAST: AtomicIsize = AtomicIsize::new(0);
+    let Some((rgba, w, h)) = icon_rgba() else { return std::ptr::null_mut() };
+    let rgba = match badge {
+        Some(blocked) => gterminal_core::agent::badge_icon(&rgba, w, h, blocked),
+        None => rgba,
+    };
+    let bgra: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+    let mask = vec![0u8; ((w + 15) / 16 * 2 * h) as usize];
+    let color = unsafe { CreateBitmap(w as i32, h as i32, 1, 32, bgra.as_ptr().cast()) };
+    let masks = unsafe { CreateBitmap(w as i32, h as i32, 1, 1, mask.as_ptr().cast()) };
+    let info = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: masks, hbmColor: color };
+    let icon = unsafe { CreateIconIndirect(&info) };
+    unsafe {
+        DeleteObject(color);
+        DeleteObject(masks);
+    }
+    let old = LAST.swap(icon as isize, Ordering::SeqCst);
+    if old != 0 {
+        // The tray copies the icon it is given, so the last one can go.
+        unsafe { DestroyIcon(old as _) };
+    }
+    icon
+}
+
+/// The app's 32-pixel icon, decoded once.
+fn icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    static ICON: OnceLock<Option<(Vec<u8>, u32, u32)>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        let bytes: &[u8] = include_bytes!("../../../src-tauri/icons/32x32.png");
+        let mut d = png::Decoder::new(std::io::Cursor::new(bytes));
+        d.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+        let mut r = d.read_info().ok()?;
+        let mut buf = vec![0; r.output_buffer_size()?];
+        let f = r.next_frame(&mut buf).ok()?;
+        (f.color_type == png::ColorType::Rgba && f.bit_depth == png::BitDepth::Eight).then(|| (buf[..f.buffer_size()].to_vec(), f.width, f.height))
+    })
+    .clone()
+}
+
+/// What the agents in this process's windows need from you, for the tray.
+/// Redraws it only when that changed.
+pub fn set_agents(now: Option<gterminal_core::agent::Attention>) {
+    {
+        let Ok(mut was) = AGENTS.lock() else { return };
+        if *was == now {
+            return;
+        }
+        crate::trace(&format!("tray: agents {}", now.as_ref().map(|a| a.line.as_str()).unwrap_or("none")));
+        *was = now;
+    }
+    let hwnd = OWN.load(Ordering::SeqCst);
+    if hwnd != 0 {
+        unsafe { PostMessageW(hwnd as HWND, WM_SET_AGENTS, 0, 0) };
     }
 }
 
@@ -289,6 +370,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     };
     match msg {
         WM_HOTKEY if wp as i32 == HOTKEY_ID => send(Ask::Toggle),
+        WM_SET_AGENTS => unsafe {
+            let accel = ACCEL.lock().ok().and_then(|a| a.clone());
+            set_tray_strings(hwnd, accel.as_deref(), false);
+        },
         WM_SET_HOTKEY => unsafe {
             let ask = HOTKEY_ASK.lock().ok().and_then(|mut a| a.take());
             if let Some((accel, tell)) = ask {

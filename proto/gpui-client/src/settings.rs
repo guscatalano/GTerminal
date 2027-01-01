@@ -166,6 +166,7 @@ pub const ROWS: &[Row] = &[
     Row { section: "Window", title: "Summon hotkey", key: "summon_hotkey", kind: Kind::Hotkey },
     Row { section: "Keys", title: "Ctrl+F finds", key: "ctrl_f_find", kind: Kind::Choice(ON_OFF, Store::Bool { on: "on", default: true }) },
     Row { section: "Agents", title: "Agent status", key: "agent_status", kind: Kind::Choice(OFF_ON, Store::Bool { on: "on", default: false }) },
+    Row { section: "Agents", title: "Tell me when an agent needs me", key: "agent_notify", kind: Kind::Choice(&[("on", "On"), ("off", "Off")], Store::Bool { on: "on", default: true }) },
     Row { section: "Notifications", title: "Say when a long command finishes", key: "notify_done", kind: Kind::Choice(OFF_ON, Store::Bool { on: "on", default: false }) },
     Row { section: "Notifications", title: "…after this long", key: "notify_after_seconds", kind: Kind::Number { min: 5, max: 3600, default: 30 } },
     Row {

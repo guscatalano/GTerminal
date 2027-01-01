@@ -16,6 +16,10 @@ pub fn mix(a: u32, p: f32, b: u32) -> u32 {
     one(16) | one(8) | one(0)
 }
 
+/// An agent waiting for you, the app's --wait: orange, told from the
+/// accent's blue by lightness as well as hue.
+pub const WAIT: u32 = 0xe5a03e;
+
 /// The app's chrome colours for a theme (styles.css :root).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Colors {

@@ -1,0 +1,21 @@
+[package]
+name = "gterminal-cli"
+# Not the shipped version: tauri.conf.json's is.
+version = "0.1.0"
+description = "GTerminal's command line: list, start, type into, read and wait on sessions"
+edition = "2021"
+publish = false
+
+# A console program, separate from gterminal.exe because that one is a
+# window app: Windows gives it no console, so nothing it prints is seen.
+# A member of src-tauri's workspace, as core is.
+
+[[bin]]
+name = "gterminal-cli"
+path = "src/main.rs"
+
+[dependencies]
+gterminal-core = { path = "../core" }
+serde_json = "1"
+# Plays a session's output into a screen, to print it as text (`read`).
+vt100 = "0.16"

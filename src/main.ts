@@ -47,7 +47,7 @@ import {
 } from "./restore";
 import type { SessionState } from "./restore";
 import { webglEvictions, WEBGL_MAX_LIVE } from "./webglbudget";
-import { agentBadge, agentStatusEnabled, mostUrgent, shouldMarkSeen, type AgentInfo } from "./agents";
+import { agentBadge, agentNotifyEnabled, agentStatusEnabled, agentToast, mostUrgent, nextNeedingYou, shouldMarkSeen, sideAgentLook, sideNeedsYou, type AgentInfo } from "./agents";
 import { nextExpiryRefresh } from "./expiry";
 import { gearTarget, whenPresent } from "./settingsjump";
 import { isOnOff, splitDesc } from "./settingstext";
@@ -66,7 +66,6 @@ import { exportFilename, transcriptToHtml, transcriptToText } from "./export";
 import {
   isPermissionGranted,
   requestPermission,
-  sendNotification,
 } from "@tauri-apps/plugin-notification";
 import {
   DEFAULT_NOTIFY_AFTER_SECONDS,
@@ -166,6 +165,9 @@ interface SessionInfo {
   /// say) is a descendant of this, so it is how a tab is matched to the
   /// process tree in Task Manager. Absent for a cold session.
   pid?: number;
+  /// Its name as the daemon keeps it: a rename here, or one given on the
+  /// command line (`gterminal-cli new --name`).
+  name?: string;
 }
 
 // Latest per-session info from the daemon (cwd, running), for labels.
@@ -282,6 +284,8 @@ interface AppConfig {
   ctrl_f_find?: boolean;
   /// Badges for what coding agents in each tab are doing (docs/agent-status.md).
   agent_status?: boolean;
+  /// Toasts when an agent waits for you or finishes (agents.ts).
+  agent_notify?: boolean;
   /// What the right button does in a pane: "menu" (default) or "paste",
   /// which is what conhost's QuickEdit and Windows Terminal both do.
   right_click?: string;
@@ -646,6 +650,12 @@ const customTitles: Record<string, string> = JSON.parse(
 );
 function saveCustomTitles() {
   lsSet("gterm-names", JSON.stringify(customTitles));
+}
+/// Tell the daemon a session's name, so the command line and the phone
+/// call it what this window does. Best effort: an older daemon keeps none.
+function nameToDaemon(id: number) {
+  const name = customTitles[id] ?? null;
+  invoke("session_name", { id, name }).catch((e) => logUi("name.daemon", { id, error: String(e) }));
 }
 
 // User-chosen badges: up to 3 per session (short text or emoji) replace
@@ -1051,6 +1061,10 @@ function clearBadge(id: number) {
 
 function baseLabel(id: number): { text: string; fromCwd: boolean } {
   if (customTitles[id]) return { text: customTitles[id], fromCwd: false };
+  // Named where this window did not see it: on the command line, or in
+  // another window.
+  const daemonName = lastInfo.get(id)?.name;
+  if (daemonName) return { text: daemonName, fromCwd: false };
   if (aiTitles[id]) return { text: aiTitles[id], fromCwd: false };
   return autoLabel(id);
 }
@@ -1168,6 +1182,7 @@ function renameTabTitle(key: number, v: string | null) {
       delete aiTitles[key]; // a name typed here supersedes a suggestion
       saveAiTitles();
       saveCustomTitles();
+      nameToDaemon(key);
     }
   }
   const tab = tabs.get(key);
@@ -3210,6 +3225,58 @@ function renderAgentBadges() {
   }
 }
 
+/// The agent that most needs you in a tab, over all its panes, and the
+/// pane it is in.
+function tabAgent(key: number): { pane: number; info: AgentInfo } | undefined {
+  let best: { pane: number; info: AgentInfo } | undefined;
+  for (const id of tabs.keys()) {
+    if ((paneTab.get(id) ?? id) !== key) continue;
+    const info = agentInfo.get(id);
+    if (info && mostUrgent([best?.info, info]) === info && info !== best?.info) best = { pane: id, info };
+  }
+  return best;
+}
+
+/// Ctrl+Shift+J: go to the next session whose agent needs you, waiting
+/// ones first (nextNeedingYou), its pane focused.
+function jumpToAgent() {
+  if (!agentStatusEnabled(config)) return;
+  const entries = [...agentInfo].filter(([id]) => tabs.has(id));
+  const to = nextNeedingYou(entries, activeId);
+  logUi("agent.jump", { from: activeId, to });
+  if (to === null) return;
+  const key = paneTab.get(to) ?? to;
+  if (hidden.has(key)) restoreHidden(key);
+  setActive(key);
+  if (to !== key) focusPane(to);
+}
+
+/// A toast when an agent starts waiting for you or finishes, unless you
+/// are looking at its tab (agentToast). Asked of Windows as the
+/// finished-command toast asks: whether the window is on screen, and in
+/// front.
+async function maybeNotifyAgent(id: number, prev: AgentInfo | undefined, next: AgentInfo | null) {
+  if (!agentNotifyEnabled(config) || !next) return;
+  const key = paneTab.get(id) ?? id;
+  if (!tabs.has(id)) return;
+  const win = getCurrentWindow();
+  const [visible, focused] = await Promise.all([win.isVisible().catch(() => true), win.isFocused().catch(() => true)]);
+  const active = activeId !== null && (paneTab.get(activeId) ?? activeId) === key;
+  const toast = agentToast(prev, next, true, { active, visible, focused }, tabTitleOf(key), Date.now());
+  if (!toast) return;
+  try {
+    const allowed = (await isPermissionGranted()) || (await requestPermission()) === "granted";
+    if (!allowed) {
+      logUi("agent.toast.refused", { id });
+      return;
+    }
+    const as = await invoke<string>("toast", toast);
+    logUi("agent.toast", { id, title: toast.title, as });
+  } catch (e) {
+    logUi("error", { message: `agent toast: ${String(e)}` });
+  }
+}
+
 /// Tell the daemon which finished agents have now been seen: every pane of
 /// the tab in front of the person, when the window itself is in front.
 function markAgentsSeen() {
@@ -4276,8 +4343,8 @@ async function maybeNotifyFinished(command: string, ranMs: number, exit: number 
       logUi("notify.refused", { ranMs });
       return;
     }
-    sendNotification({ title: notifyTitle(finished), body: notifyBody(command, ranMs) });
-    logUi("notify.sent", { ranMs, exit: exit ?? null });
+    const as = await invoke<string>("toast", { title: notifyTitle(finished), body: notifyBody(command, ranMs) });
+    logUi("notify.sent", { ranMs, exit: exit ?? null, as });
   } catch (e) {
     logUi("error", { message: `notify: ${String(e)}` });
   }
@@ -5091,7 +5158,7 @@ function makeShortcutHandler(getId: () => number) {
       // holding Ctrl+Shift+T opens tabs until you let go, Ctrl+Shift+W
       // closes more than you meant to. The pane-size and font chords are
       // deliberately absent - those are meant to be held.
-      if (e.repeat && "TWHNDBSCV".includes(key)) return false;
+      if (e.repeat && "TWHNDBSCVJ".includes(key)) return false;
       if (key === "T") {
         createTab();
         return false;
@@ -5134,6 +5201,10 @@ function makeShortcutHandler(getId: () => number) {
       }
       if (key === "Z") {
         restoreLast();
+        return false;
+      }
+      if (key === "J") {
+        jumpToAgent();
         return false;
       }
       if (key === "N") {
@@ -5732,6 +5803,7 @@ async function createTab(
   if (title && !customTitles[id]) {
     customTitles[id] = title;
     saveCustomTitles();
+    nameToDaemon(id);
   }
 
   if (hidden.delete(id)) {
@@ -6384,9 +6456,13 @@ function removeTab(id: number, closeWindowIfLast = true) {
 /// window talking to the previous release's daemon — which refuses the
 /// requests added since. Said plainly, once, with the remedy and its
 /// price attached. See docs/daemon-protocol.md.
+/// What the running daemon says it can do (its list's `can`).
+const daemonCan = new Set<string>();
 async function checkDaemonVersion(sessions: SessionInfo[]) {
   const info = await invoke<DaemonInfo & { required?: number }>("daemon_info").catch(() => null);
   if (!info) return;
+  daemonCan.clear();
+  for (const c of info.can ?? []) daemonCan.add(c);
   const action = daemonAction(info, info.required ?? 0);
   if (action === "none") return;
   // It can hand over by itself, so there is nothing worth interrupting
@@ -7804,6 +7880,7 @@ function renameSession(id: number, el: HTMLElement) {
   inlineRename(el, baseLabel(id).text, (v) => {
     if (v) customTitles[id] = v;
     saveCustomTitles();
+    if (v) nameToDaemon(id);
     sidebarSig = "";
     const tab = tabs.get(id);
     if (tab) tab.label.textContent = tabTitleOf(id);
@@ -8282,6 +8359,7 @@ function applyPickedTitle(id: number, title: string) {
   // (customTitles outranks aiTitles) would silently swallow the pick.
   customTitles[id] = title;
   saveCustomTitles();
+  nameToDaemon(id);
   delete aiTitles[id];
   saveAiTitles();
   const tab = tabs.get(id);
@@ -8375,6 +8453,11 @@ async function updateLiveInfo() {
   const sessions = await invoke<SessionInfo[]>("list_sessions").catch(() => []);
   lastInfo.clear();
   for (const s of sessions) lastInfo.set(s.id, s);
+  // Names given before the daemon kept them, handed over once: only where
+  // it has none, so a rename on the command line is not undone from here.
+  if (daemonCan.has("name")) {
+    for (const s of sessions) if (s.alive && !s.name && customTitles[s.id]) nameToDaemon(s.id);
+  }
   // The regular poll is every 5s, so an entry whose countdown reached 0:00
   // sat there showing 0:00 until the next one - on top of the daemon's own
   // delay. Look again just after the soonest deadline instead.
@@ -8419,7 +8502,8 @@ async function renderSidebar(prefetched?: SessionInfo[]) {
   const countdowns = sessions
     .filter((s) => s.expires_ms)
     .map((s) => remainingLabel(s.expires_ms!));
-  const sig = JSON.stringify([activeId, orderedIds(), [...hidden], sessions, groupState, titles, customTitles, countdowns]);
+  const agentsOn = agentStatusEnabled(config);
+  const sig = JSON.stringify([activeId, orderedIds(), [...hidden], sessions, groupState, titles, customTitles, countdowns, agentsOn ? [...agentInfo] : []]);
   if (sig === sidebarSig) return;
   sidebarSig = sig;
 
@@ -8443,7 +8527,8 @@ async function renderSidebar(prefetched?: SessionInfo[]) {
     // key struck in that gap is lost, which is exactly one keystroke and
     // always the first one after switching.
     row.addEventListener("mousedown", (e) => {
-      if (e.target === row || (e.target as HTMLElement)?.closest(".side-label") === e.target) {
+      const t = e.target as HTMLElement | null;
+      if (e.target === row || t?.closest(".side-label") === e.target || t?.closest(".side-label-col") === e.target || t?.classList.contains("side-agent-what")) {
         e.preventDefault();
       }
     });
@@ -8510,7 +8595,34 @@ async function renderSidebar(prefetched?: SessionInfo[]) {
       acts.appendChild(b);
     }
     const info = sessions.find((s) => s.id === id);
-    row.append(d, mkShellBadge(info?.shell, id), l, acts);
+    const badge = mkShellBadge(info?.shell, id);
+    // What its agent is doing: a dot on the badge's corner, and a second
+    // line only when it has something to say (sideAgentLook).
+    const look = tabs.has(id) ? sideAgentLook(tabAgent(id)?.info, agentsOn) : null;
+    if (look) {
+      const pip = document.createElement("span");
+      pip.className = `agent-pip ${look.cls}`;
+      pip.textContent = look.glyph;
+      pip.title = look.label;
+      pip.setAttribute("role", "img");
+      pip.setAttribute("aria-label", look.label);
+      badge.classList.add("has-pip");
+      badge.appendChild(pip);
+      if (look.cls === "agent-blocked") row.classList.add("agent-needs");
+    }
+    if (look?.line) {
+      const col = document.createElement("span");
+      col.className = "side-label-col";
+      const what = document.createElement("span");
+      what.className = `side-agent-what ${look.cls}`;
+      what.textContent = look.line;
+      col.append(l, what);
+      row.classList.add("two-line");
+      row.append(d, badge, col);
+    } else {
+      row.append(d, badge, l);
+    }
+    row.appendChild(acts);
     row.addEventListener("click", () => {
       if (dragSuppressClick) {
         dragSuppressClick = false;
@@ -8594,10 +8706,35 @@ async function renderSidebar(prefetched?: SessionInfo[]) {
   const closing = sessions.filter((s) => isState(s.id, "closing"));
   const ended = sessions.filter((s) => isState(s.id, "ended") || isState(s.id, "exited"));
 
+  // Agents that need you come first, under their own header, and are not
+  // listed again below: each tab is in the list once (sideNeedsYou).
+  const needs = agentsOn
+    ? sideNeedsYou(orderedIds().flatMap((k) => {
+        const a = tabAgent(k);
+        return a ? [[k, a.info] as [number, AgentInfo]] : [];
+      }))
+    : [];
+  const needsSet = new Set(needs);
+  const listed = (id: number) => !needsSet.has(id);
+  if (needs.length) {
+    addHeader("Needs you");
+    sidebarList.lastElementChild?.classList.add("needs-you");
+    for (const key of needs) openRow(key);
+  }
+  // Without groups the rows below would have no header of their own, and
+  // would read as more of the ones that need you.
+  // Only when there is something under it: with every tab waiting, an
+  // empty header was left below them.
+  const othersBelow =
+    orderedIds().some(listed) ||
+    [...hidden].some((id) => isState(id, "hidden", "hidden")) ||
+    sessions.some((x) => isState(x.id, "detached"));
+  if (needs.length && !groupState.groups.length && othersBelow) addHeader("Other sessions");
+
   const inGroup = (id: number, gid: string) => groupState.assign[id] === gid;
   for (const g of groupState.groups) {
     addHeader(g.name, g.color, g);
-    for (const id of orderedIds()) if (inGroup(id, g.id)) openRow(id);
+    for (const id of orderedIds()) if (inGroup(id, g.id) && listed(id)) openRow(id);
     for (const id of hidden) if (inGroup(id, g.id) && isState(id, "hidden", "hidden")) hiddenRow(id);
     for (const s of sessions) {
       if (isState(s.id, "detached") && inGroup(s.id, g.id)) detachedRow(s);
@@ -8605,7 +8742,7 @@ async function renderSidebar(prefetched?: SessionInfo[]) {
   }
   const ungrouped = (id: number) => !groupById(groupState.assign[id]);
   if (groupState.groups.length) addHeader("Ungrouped");
-  for (const id of orderedIds()) if (ungrouped(id)) openRow(id);
+  for (const id of orderedIds()) if (ungrouped(id) && listed(id)) openRow(id);
   for (const id of hidden) if (ungrouped(id) && isState(id, "hidden", "hidden")) hiddenRow(id);
   for (const s of sessions) {
     if (isState(s.id, "detached") && ungrouped(s.id)) detachedRow(s);
@@ -10479,6 +10616,14 @@ function buildSettingsPage() {
       changed();
       renderAgentBadges();
       markAgentsSeen();
+    })
+  );
+  settingRow(
+    "Tell me when an agent needs me",
+    "A toast when an agent starts waiting for you or finishes its turn, unless you are looking at its tab. Needs Agent status on.",
+    mkSelect([["on", "On"], ["off", "Off"]], config.agent_notify === false ? "off" : "on", (v) => {
+      config.agent_notify = v === "on" ? undefined : false;
+      changed();
     })
   );
   settingRow(
@@ -12453,10 +12598,13 @@ async function main() {
   // not ours any more - so the tab goes without the session being touched.
   await listen<{ id: number; agent: AgentInfo | null }>("pty-agent", (event) => {
     const { id, agent } = event.payload;
+    const prev = agentInfo.get(id);
     if (agent) agentInfo.set(id, agent);
     else agentInfo.delete(id);
     logUi("agent.state", { id, state: agent?.state ?? "none" });
     renderAgentBadges();
+    void renderSidebar();
+    void maybeNotifyAgent(id, prev, agent);
     // Finishing in the tab you are looking at is seen as it happens.
     markAgentsSeen();
   });
@@ -12805,6 +12953,10 @@ async function main() {
     if (e.ctrlKey && e.shiftKey && e.key.toUpperCase() === "A") {
       e.preventDefault();
       toggleArrange();
+    }
+    if (e.ctrlKey && e.shiftKey && e.key.toUpperCase() === "J") {
+      e.preventDefault();
+      jumpToAgent();
     }
   });
   // Ctrl+scroll over the tab bar resizes tabs live.

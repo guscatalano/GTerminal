@@ -70,6 +70,7 @@ pub const BOUND: &[&str] = &[
     "Ctrl+Shift+N",
     "Ctrl+Shift+/",
     "Ctrl+Shift+H",
+    "Ctrl+Shift+J",
     "Ctrl+Shift+Z",
     "Ctrl+Shift+B",
     "Ctrl+Shift+S",

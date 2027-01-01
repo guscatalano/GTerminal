@@ -1818,6 +1818,89 @@ else {
   $rb.Client.Close()
 }
 Get-CimInstance Win32_Process -Filter "Name='claude.exe'" | Where-Object { $_.ExecutablePath -eq $fakeClaude } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+# ── the command line: gterminal-cli over this daemon (docs/cli.md) ──
+# A session started, named, typed into, read, waited on and killed from a
+# prompt, with no window anywhere. Beside the app's exe, as it is built.
+$cli = Join-Path (Split-Path $exe -Parent) "gterminal-cli.exe"
+if (-not (Test-Path $cli)) { Fail "cli" "not built: $cli" }
+else {
+  Remove-Item Env:GTERMINAL_DIR -ErrorAction SilentlyContinue
+  # Not "Cli": that is an alias of Clear-Item, and aliases win.
+  function Gtc { $o = & $cli @args 2>&1 | Out-String; @{ out = $o.TrimEnd(); code = $LASTEXITCODE } }
+  $cliPort = Start-Daemon
+  $l = Request2 $cliPort '{"cmd":"list"}'
+  if ((@($l.can) -contains "name") -and (@($l.can) -contains "subscribe")) { Pass "cli: name and subscribe are advertised" }
+  else { Fail "cli-can" "can = $($l.can -join ',')" }
+  $cliDir = Join-Path $env:TEMP "gterminal-cli-test"; New-Item -ItemType Directory -Force $cliDir | Out-Null
+  $made = Gtc new --cwd $cliDir --name build --shell cmd -- "echo cli-hello-4242"
+  $cid = 0
+  if ($made.code -eq 0 -and [int]::TryParse($made.out, [ref]$cid)) { Pass "cli: new prints the session's number" }
+  else { Fail "cli-new" "exit $($made.code): $($made.out)" }
+  $s = Get-Sessions $cliPort | Where-Object id -eq $cid
+  if ($s.name -eq "build" -and $s.cwd -like "*gterminal-cli-test*") { Pass "cli: the session has its name and folder" }
+  else { Fail "cli-name" "name '$($s.name)' cwd '$($s.cwd)'" }
+  # Nobody attached: the daemon answered the shell's opening question, so
+  # the command ran with no window ever opening it.
+  $ran = Wait-For { (Gtc read build).out -match "cli-hello-4242" } 15000
+  if ($ran) { Pass "cli: a headless session runs its command" }
+  else { Fail "cli-run" "read: $((Gtc read $cid).out)" }
+  $txt = (Gtc read build).out
+  if ($txt -notmatch "\x1b") { Pass "cli: read is text, without escape codes" } else { Fail "cli-read-clean" ($txt -replace "\x1b", "<ESC>") }
+  $null = Gtc send build "echo second-7777" --enter
+  if (Wait-For { (Gtc read build --lines 50).out -match "(?m)^second-7777" } 8000) { Pass "cli: send --enter types and runs it" }
+  else { Fail "cli-send" (Gtc read build --lines 50).out }
+  $table = (Gtc ls).out
+  if ($table -match "(?m)^$cid\s+build\s+detached\s") { Pass "cli: ls lists it by number, name and state" } else { Fail "cli-ls" $table }
+  $json = (Gtc ls --json).out | ConvertFrom-Json
+  if (@($json | Where-Object { $_.id -eq $cid -and $_.name -eq "build" }).Count -eq 1) { Pass "cli: ls --json is the daemon's list" } else { Fail "cli-ls-json" "$json" }
+  # The name is kept with the session, so it outlives the daemon.
+  $meta = "$env:LOCALAPPDATA\GTerminal\sessions\$cid.json"
+  if (Wait-For { (Test-Path $meta) -and ((Get-Content $meta -Raw) -match '"name":"build"') } 8000) { Pass "cli: the name is checkpointed" }
+  else { Fail "cli-name-saved" (Get-Content $meta -Raw -ErrorAction SilentlyContinue) }
+  # wait: already there is at once; a change is pushed, not polled for.
+  $t = Gtc wait build --state done --timeout 1s
+  if ($t.code -eq 2) { Pass "cli: wait times out with 2" } else { Fail "cli-wait-timeout" "exit $($t.code): $($t.out)" }
+  $wOut = Join-Path $cliDir "wait.out"
+  $w = Start-Process -FilePath $cli -ArgumentList "wait", "build", "--state", "blocked", "--timeout", "30s" -RedirectStandardOutput $wOut -WindowStyle Hidden -PassThru
+  Start-Sleep -Milliseconds 800
+  # Reported from inside the session, as an agent's script would: it finds
+  # its session from GTERMINAL_SESSION, with no --id.
+  $r = Gtc send build "$cli report --state blocked --agent claude --message permission" --enter
+  if ($w.WaitForExit(5000) -and $w.ExitCode -eq 0 -and (Get-Content $wOut -Raw).Trim() -eq "blocked") { Pass "cli: wait returns when report says blocked" }
+  else { if (-not $w.HasExited) { Stop-Process -Id $w.Id -Force }; Fail "cli-wait" "report exit $($r.code) $($r.out); wait exit $($w.ExitCode): $(Get-Content $wOut -Raw -ErrorAction SilentlyContinue)" }
+  $now = Gtc wait build --state blocked,done --timeout 1s
+  if ($now.code -eq 0 -and $now.out -eq "blocked") { Pass "cli: wait on a state already reached returns at once" } else { Fail "cli-wait-now" "exit $($now.code): $($now.out)" }
+  # And it stays: the daemon checks every second whether the agent's
+  # process has ended, and the program that reported is not that process.
+  Start-Sleep -Milliseconds 2500
+  $state = ((Gtc ls --json).out | ConvertFrom-Json | Where-Object id -eq $cid).agent.state
+  if ($state -eq "blocked") { Pass "cli: report sets the agent's state, and it stays" } else { Fail "cli-report" "state $state" }
+  $w2 = Start-Process -FilePath $cli -ArgumentList "wait", "build", "--state", "done", "--timeout", "30s" -WindowStyle Hidden -PassThru
+  Start-Sleep -Milliseconds 800
+  $k = Gtc kill build --now
+  if ($w2.WaitForExit(5000) -and $w2.ExitCode -eq 3) { Pass "cli: wait ends with 3 when the session is killed" }
+  else { if (-not $w2.HasExited) { Stop-Process -Id $w2.Id -Force }; Fail "cli-wait-gone" "kill exit $($k.code) $($k.out); wait exit $($w2.ExitCode)" }
+  if (-not (Get-Sessions $cliPort | Where-Object id -eq $cid)) { Pass "cli: kill ends it" } else { Fail "cli-kill" "still listed" }
+  # Without --now, kill is the window's close: an undo window first.
+  # (The last session went with the kill above, and the daemon with it.)
+  $cliPort = Start-Daemon
+  $soft = [int](Gtc new --shell cmd).out
+  # A wait on it ends when it is closed: nothing in it will get there now.
+  $w3 = Start-Process -FilePath $cli -ArgumentList "wait", "$soft", "--timeout", "30s" -WindowStyle Hidden -PassThru
+  Start-Sleep -Milliseconds 800
+  $once = Gtc kill $soft
+  if ($w3.WaitForExit(5000) -and $w3.ExitCode -eq 3) { Pass "cli: wait ends with 3 when the session is closed" }
+  else { if (-not $w3.HasExited) { Stop-Process -Id $w3.Id -Force }; Fail "cli-wait-closed" "wait exit $($w3.ExitCode)" }
+  $st = ((Gtc ls --json).out | ConvertFrom-Json | Where-Object id -eq $soft)
+  if ($once.code -eq 0 -and $once.out -match "reopened" -and $st.expires_ms) { Pass "cli: kill closes into the undo window, and says so" }
+  else { Fail "cli-kill-soft" "exit $($once.code): $($once.out); listed $($st | ConvertTo-Json -Compress)" }
+  $null = Gtc kill $soft
+  if (-not (Get-Sessions $cliPort | Where-Object id -eq $soft)) { Pass "cli: a second kill ends it" } else { Fail "cli-kill-twice" "still listed" }
+  $env:GTERMINAL_DIR = Join-Path $cliDir "nothing-here"
+  $no = Gtc ls
+  Remove-Item Env:GTERMINAL_DIR
+  if ($no.code -eq 1 -and $no.out -match "not running") { Pass "cli: with no GTerminal running it says so" } else { Fail "cli-no-daemon" "exit $($no.code): $($no.out)" }
+}
 # ════ cleanup ════
 foreach ($d in $script:daemons) {
   if (Get-Process -Id $d -ErrorAction SilentlyContinue) { Stop-DaemonTree $d }

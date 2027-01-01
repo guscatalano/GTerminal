@@ -4,7 +4,7 @@
 // people notice: a shell announcing its own name, a home directory whose
 // leaf is your username, a program that starts and finishes, a template
 // with an empty field in the middle of it.
-import { autoTitle, BORING_TITLE, cwdParts, isHomeDir, runningProgram } from "../src/titles.ts";
+import { autoTitle, BORING_TITLE, cwdParts, isHomeDir, runningProgram, stripSpinner } from "../src/titles.ts";
 
 let failed = 0;
 function check(name, got, want) {
@@ -117,6 +117,25 @@ check("shelltitle mode prefers the title", t({ mode: "shelltitle", shellTitle: "
   text: "build",
   fromCwd: false,
 });
+// Coding agents put a spinner in front of their title; GTerminal's own
+// mark says the same, and a title changing every frame flickers.
+check("Claude's idle mark comes off", stripSpinner("✳ Terminal That Never Closes"), "Terminal That Never Closes");
+check("and its working one", stripSpinner("◐ Claude Code"), "Claude Code");
+check("and a Braille spinner", stripSpinner("⠋ building"), "building");
+check("only in front", stripSpinner("fix ✳ this"), "fix ✳ this");
+check("a title of nothing but marks is kept", stripSpinner("✳"), "✳");
+check("other titles are untouched", stripSpinner("npm run dev"), "npm run dev");
+check("the tab's title is the clean one", t({ mode: "shelltitle", shellTitle: "✳ Claude Code" }).text, "Claude Code");
+{
+  const { readFileSync } = await import("fs");
+  const rs = readFileSync(new URL("../proto/gpui-client/src/titles.rs", import.meta.url), "utf8");
+  const ts = readFileSync(new URL("../src/titles.ts", import.meta.url), "utf8");
+  const marksTs = (ts.match(/const SPINNER_LEAD = \/\^\[([^\]]+)\]/)?.[1] ?? "").match(/\\u[0-9A-F]{4}(-\\u[0-9A-F]{4})?/g);
+  const marksRs = (rs.match(/let is_mark = \|c: char\| matches!\(c, ([^)]+)\);/)?.[1] ?? "").match(/\\u\{[0-9A-F]{4}\}('\.\.='\\u\{[0-9A-F]{4}\})?/g);
+  const norm = (xs) => (xs ?? []).map((x) => x.replace(/\.\.=|[^0-9A-F-]/g, (m) => (m === "..=" ? "-" : "")).replace(/-+/g, "-"));
+  check("the GPU window strips the same marks", norm(marksRs), norm(marksTs));
+  check("and strips them where the tab's title is made", /let shell_title = strip_spinner\(i\.shell_title\);/.test(rs), true);
+}
 check("shelltitle mode falls back to the folder", t({ mode: "shelltitle" }), {
   text: "app",
   fromCwd: true,

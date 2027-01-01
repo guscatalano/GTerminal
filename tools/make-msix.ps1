@@ -14,9 +14,12 @@
 # gterminal-core --bin gterminal-report` in src-tauri) goes beside it too:
 # what Claude's hooks run for agent status, copied from here by Settings'
 # "Claude Code hooks".
+# gterminal-cli.exe (src-tauri/cli, `cargo build --release -p gterminal-cli`
+# in src-tauri), the command line, goes beside them, with an execution
+# alias that puts `gterminal-cli` on PATH for every prompt once installed.
 #
-# Run: pwsh tools/make-msix.ps1 [-ForStore] [-Exe path] [-GpuiExe path] [-ReportExe path] [-OutDir path]
-param([switch] $ForStore, [string] $Exe, [string] $GpuiExe, [string] $ReportExe, [string] $OutDir)
+# Run: pwsh tools/make-msix.ps1 [-ForStore] [-Exe path] [-GpuiExe path] [-ReportExe path] [-CliExe path] [-OutDir path]
+param([switch] $ForStore, [string] $Exe, [string] $GpuiExe, [string] $ReportExe, [string] $CliExe, [string] $OutDir)
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
 $repo = Split-Path $PSScriptRoot -Parent
@@ -31,6 +34,11 @@ $report = if ($ReportExe) { $ReportExe } else { Join-Path (Split-Path $exe -Pare
 if (-not (Test-Path $report)) {
   if ($ForStore -or $ReportExe) { throw "gterminal-report.exe not found at $report - run 'cargo build --release -p gterminal-core --bin gterminal-report' in src-tauri first" }
   $report = $null
+}
+$cli = if ($CliExe) { $CliExe } else { Join-Path (Split-Path $exe -Parent) "gterminal-cli.exe" }
+if (-not (Test-Path $cli)) {
+  if ($ForStore -or $CliExe) { throw "gterminal-cli.exe not found at $cli - run 'cargo build --release -p gterminal-cli' in src-tauri first" }
+  $cli = $null
 }
 
 # version from tauri.conf.json (MSIX wants four parts)
@@ -53,7 +61,7 @@ New-Item -ItemType Directory -Force (Join-Path $stage "Assets") | Out-Null
 # Every exe must carry its own VC++ runtime: a fresh Windows has no
 # VCRUNTIME140.dll, and an exe that imports it shows a loader error and no
 # window (the GPUI one did, before its build.rs linked it in).
-foreach ($e in @($exe, $gpui, $report) | Where-Object { $_ }) {
+foreach ($e in @($exe, $gpui, $report, $cli) | Where-Object { $_ }) {
   $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($e))
   if ($text.IndexOf("vcruntime140", [StringComparison]::OrdinalIgnoreCase) -ge 0) {
     throw "$e imports VCRUNTIME140.dll, which a fresh Windows does not have - link the runtime statically"
@@ -62,6 +70,7 @@ foreach ($e in @($exe, $gpui, $report) | Where-Object { $_ }) {
 Copy-Item $exe (Join-Path $stage "gterminal.exe")
 if ($gpui) { Copy-Item $gpui (Join-Path $stage "gterminal-gpui.exe"); "with the GPUI window: $gpui" }
 if ($report) { Copy-Item $report (Join-Path $stage "gterminal-report.exe"); "with the agent reporter: $report" }
+if ($cli) { Copy-Item $cli (Join-Path $stage "gterminal-cli.exe"); "with the command line: $cli" }
 
 # scaled logos from the 256px icon
 $src = [System.Drawing.Image]::FromFile((Join-Path $repo "src-tauri\icons\128x128@2x.png"))
@@ -82,10 +91,32 @@ $src.Dispose()
 # (Partner Center > Product identity) - the Store rejects any other value.
 $publisher = if ($ForStore) { "CN=119E0257-3B74-437C-A728-AC7C50256853" } else { "CN=Gus Catalano" }
 
+# The command line as an application of its own, with no Start menu entry:
+# an execution alias is what puts a packaged exe on PATH, and it runs in
+# the package's context, so it sees the same state folder as the daemon.
+$cliApp = if ($cli) { @"
+
+    <Application Id="GTerminalCli" Executable="gterminal-cli.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="GTerminal command line"
+        Description="List, start, type into, read and wait on GTerminal's sessions"
+        BackgroundColor="transparent" AppListEntry="none"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png"/>
+      <Extensions>
+        <uap5:Extension Category="windows.appExecutionAlias" Executable="gterminal-cli.exe" EntryPoint="Windows.FullTrustApplication">
+          <uap5:AppExecutionAlias>
+            <uap5:ExecutionAlias Alias="gterminal-cli.exe"/>
+          </uap5:AppExecutionAlias>
+        </uap5:Extension>
+      </Extensions>
+    </Application>
+"@ } else { "" }
+
 $manifest = @"
 <?xml version="1.0" encoding="utf-8"?>
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
          xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
          xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities">
   <Identity Name="GusCatalano.GTerminal" Publisher="$publisher" Version="$msixVersion" ProcessorArchitecture="x64"/>
   <Properties>
@@ -105,7 +136,7 @@ $manifest = @"
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png"/>
-    </Application>
+    </Application>$cliApp
   </Applications>
 </Package>
 "@

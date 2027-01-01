@@ -50,6 +50,7 @@ export const SHORTCUTS: ShortcutGroup[] = [
         handler: "closeTab",
       },
       { keys: "Ctrl+Shift+H", what: "Park the tab as a pill in the bar", handler: "hideTab" },
+      { keys: "Ctrl+Shift+J", what: "Go to the next agent that needs you, waiting ones first", handler: "jumpToAgent" },
     ],
   },
   {
