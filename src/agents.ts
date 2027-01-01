@@ -99,7 +99,7 @@ export function mostUrgent(infos: Array<AgentInfo | undefined>): AgentInfo | und
   }
   return best;
 }
-// ── attention: toasts, the jump, the Agents list ───────────────────────
+// ── attention: toasts, the jump, the sidebar ───────────────────────
 
 /// The Settings switch for toasts. On unless turned off: agent status is
 /// itself opt-in, and someone who turned it on has asked to be told.
@@ -155,13 +155,35 @@ export function nextNeedingYou<K>(entries: Array<[K, AgentInfo]>, current: K | n
   return order[(at + 1) % order.length];
 }
 
-/// The Agents list: every session with an agent, the ones that need you on
-/// top (as needingYou), then working, then the rest, newest change first.
-export function agentsByNeed<K>(entries: Array<[K, AgentInfo]>): K[] {
-  const needing = needingYou(entries);
-  const rest = entries
-    .filter(([k]) => !needing.includes(k))
-    .sort((a, b) => URGENCY[b[1].state] - URGENCY[a[1].state] || b[1].since_ms - a[1].since_ms)
-    .map(([k]) => k);
-  return [...needing, ...rest];
+/// The sidebar's "Needs you" group: the tabs whose agent is waiting for
+/// you, the one left longest first. Finished ones stay where they are, with
+/// a line saying so: they want a look, not an answer.
+export function sideNeedsYou<K>(entries: Array<[K, AgentInfo]>): K[] {
+  return needingYou(entries.filter(([, i]) => i.state === "blocked"));
+}
+
+/// How a sidebar row shows its agent: a dot on the shell badge's corner
+/// (cls, glyph; working draws a spinner, so no glyph), and a second line
+/// only when there is something to say - what it is asking, or when it
+/// finished. Idle shows nothing, as on the tab.
+export interface SideAgentLook extends Badge {
+  line?: string;
+}
+export function sideAgentLook(
+  info: AgentInfo | null | undefined,
+  enabled: boolean,
+  clock: (ms: number) => string = (ms) => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }),
+): SideAgentLook | null {
+  const b = agentBadge(info, enabled);
+  if (!b || !info) return null;
+  switch (info.state) {
+    case "working":
+      return { ...b, glyph: "" };
+    case "blocked":
+      return { ...b, line: b.label };
+    case "done":
+      return { ...b, line: `Finished at ${clock(info.since_ms)}` };
+    default:
+      return b;
+  }
 }

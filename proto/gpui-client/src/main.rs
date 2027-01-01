@@ -4609,11 +4609,11 @@ impl Workspace {
                 }))
                 .when(!t.icon.is_empty(), |d| d.child(div().flex_none().w(px(16.0)).text_size(px(12.0)).child(t.icon)))
                 // The agent's mark: a glyph as well as a colour; blocked in
-                // the danger colour, as the app's .tab-agent.
+                // the waiting orange, as the app's .tab-agent.
                 .children(t.agent.clone().map(|b| {
                     let label: SharedString = b.label.clone().into();
                     let color = match b.state {
-                        agents::State::Blocked => alpha(ui.danger, 1.0),
+                        agents::State::Blocked => alpha(chrome::WAIT, 1.0),
                         agents::State::Done => alpha(ui.accent, 1.0),
                         agents::State::Working => alpha(ui.muted, 0.85),
                         _ => alpha(ui.muted, 0.6),
@@ -8201,7 +8201,7 @@ impl Workspace {
         let open: Vec<u32> = self.tabs.iter().flat_map(|t| layout::leaves(&t.layout)).collect();
         let parked: Vec<u32> = self.parked.iter().flat_map(|p| layout::leaves(&p.tree)).collect();
         let active: Vec<u32> = self.tabs.get(self.active).map(|t| layout::leaves(&t.layout)).unwrap_or_default();
-        let sections = sidebar::grouped(sidebar::sections(&self.sessions, &open, &parked, &|id, v| self.session_name(id, v), now_ms()), &self.groups);
+        let mut sections = sidebar::grouped(sidebar::sections(&self.sessions, &open, &parked, &|id, v| self.session_name(id, v), now_ms()), &self.groups);
         let ui = self.ui();
         let dim = chrome::mix(ui.text, 0.5, self.theme.bg);
         let accent = self.theme.accent;
@@ -8240,72 +8240,32 @@ impl Workspace {
                 .tooltip(move |_w, cx| tip(cx, tip_text))
                 .child(if on { "?" } else { text })
         };
-        // What an agent is doing, in the tab badge's colours.
-        let agent_color = move |st: agents::State| match st {
-            agents::State::Blocked => alpha(ui.danger, 1.0),
-            agents::State::Done => alpha(ui.accent, 1.0),
-            agents::State::Working => alpha(ui.muted, 0.85),
-            _ => alpha(ui.muted, 0.6),
-        };
         let agents_on = agents::enabled(&mux::read_config());
-        // The Agents section, first: every tab with an agent, those that
-        // need you on top (agents::by_need), as the app's.
+        // Agents that wait for you come first, under their own header, and
+        // are not listed again below (agents::side_needs_you), as the app's.
         let agent_tabs = if agents_on { self.agent_tabs() } else { Vec::new() };
-        let active_tab = self.tabs.get(self.active).map(|t| t.id);
-        let agents_el = (!agent_tabs.is_empty()).then(|| {
-            let order = agents::by_need(&agent_tabs);
-            div()
-                .child(
-                    div()
-                        .id("side-agents-header")
-                        .role(Role::Heading)
-                        .aria_label("Agents")
-                        .px(px(10.0))
-                        .pt(px(10.0))
-                        .pb(px(4.0))
-                        .text_size(px(11.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(ui.muted2))
-                        .child("AGENTS"),
-                )
-                .children(order.into_iter().filter_map(|tid| {
-                    let info = agent_tabs.iter().find(|(k, _)| *k == tid)?.1.clone();
-                    let t = self.tabs.iter().find(|t| t.id == tid)?;
-                    let title = self.title_of(t);
-                    let b = agents::badge(Some(&info), true);
-                    let what: SharedString = b.as_ref().map(|b| b.label.clone()).unwrap_or_else(|| format!("{} is idle", agents::name(&info.agent))).into();
-                    let lit = active_tab == Some(tid);
-                    Some(
-                        div()
-                            .id(SharedString::from(format!("side-agent-{tid}")))
-                            .role(Role::ListItem)
-                            .aria_label(SharedString::from(format!("{title} — {what}")))
-                            .flex()
-                            .flex_col()
-                            .px(px(8.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .text_color(rgb(ui.muted))
-                            .when(lit, |d| d.bg(rgb(ui.panel)).text_color(rgb(ui.text)))
-                            .hover(move |s| if lit { s } else { s.bg(rgb(ui.hover)) })
-                            .cursor_pointer()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(div().flex_none().w(px(12.0)).text_size(px(11.0)).font_weight(gpui::FontWeight::BOLD).text_color(agent_color(info.state)).child(b.as_ref().map(|b| b.glyph).unwrap_or("·")))
-                                    .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title)),
-                            )
-                            .child(div().pl(px(20.0)).text_size(px(11.0)).text_color(rgb(ui.muted)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(what))
-                            .on_click(cx.listener(move |ws, _e, _w, cx| {
-                                trace(&format!("sidebar: agent {tid}"));
-                                ws.go_to_agent(tid, cx);
-                            })),
-                    )
-                }))
-        });
+        let needs = agents::side_needs_you(&agent_tabs);
+        if !needs.is_empty() {
+            let tab_key = |id: u32| self.tab_of(id).map(|i| self.tabs[i].id);
+            let mut pulled: Vec<sidebar::Row> = Vec::new();
+            for s in sections.iter_mut() {
+                s.rows.retain(|r| {
+                    let hit = r.state == sidebar::State::Open && tab_key(r.id).is_some_and(|t| needs.contains(&t));
+                    if hit {
+                        pulled.push(r.clone());
+                    }
+                    !hit
+                });
+            }
+            pulled.sort_by_key(|r| tab_key(r.id).and_then(|t| needs.iter().position(|n| *n == t)));
+            // Without groups the rows below would have no header of their
+            // own, and would read as more of the ones that need you.
+            if let Some(first) = sections.iter_mut().find(|s| s.header.is_none() && s.group.is_none()) {
+                first.header = Some("Other sessions".to_string());
+            }
+            sections.insert(0, sidebar::Section { header: Some("Needs you".to_string()), group: None, rows: pulled });
+        }
+        let pip_ring = ui.sidebar;
         let list = div()
             .id("sidebar-list")
             .role(Role::List)
@@ -8314,7 +8274,6 @@ impl Workspace {
             .min_h_0()
             .overflow_y_scroll()
             .px(px(6.0))
-            .children(agents_el)
             .children(sections.into_iter().enumerate().map(|(si, s)| {
                 let group = s.group.clone();
                 div()
@@ -8341,7 +8300,7 @@ impl Workspace {
                             .pb(px(4.0))
                             .text_size(px(11.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(ui.muted2))
+                            .text_color(rgb(if h == "Needs you" { chrome::mix(chrome::WAIT, 0.85, ui.text) } else { ui.muted2 }))
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .text_ellipsis()
@@ -8383,6 +8342,66 @@ impl Workspace {
                             None => div().flex_1().overflow_hidden().whitespace_nowrap().text_ellipsis().child(r.label.clone()).into_any_element(),
                         };
                         let title: SharedString = r.label.clone().into();
+                        // What its agent is doing: a dot on the badge's
+                        // corner, and a second line only when it has
+                        // something to say (agents::side_look).
+                        let look = tab_i.and_then(|i| self.tab_agent(i)).and_then(|(_, a)| agents::side_look(Some(&a), agents_on, agents::clock));
+                        let waiting = look.as_ref().is_some_and(|(b, _)| b.state == agents::State::Blocked);
+                        let line = look.as_ref().and_then(|(b, l)| l.clone().map(|l| (b.state, l)));
+                        let pip = look.map(|(b, _)| {
+                            let label: SharedString = b.label.clone().into();
+                            let d = div()
+                                .id(("side-pip", n))
+                                .role(Role::Status)
+                                .aria_label(label.clone())
+                                .absolute()
+                                .right(px(-6.0))
+                                .bottom(px(-6.0))
+                                .size(px(10.0))
+                                .rounded_full()
+                                .border_2()
+                                .border_color(rgb(pip_ring))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(7.0))
+                                .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                .text_color(rgb(self.theme.bg))
+                                .tooltip(move |_w, cx| tip(cx, label.clone()))
+                                .child(b.glyph);
+                            match b.state {
+                                agents::State::Blocked => d.bg(rgb(chrome::WAIT)),
+                                agents::State::Done => d.bg(rgb(ui.accent)),
+                                // A ring while it works: the accent round a
+                                // hollow middle.
+                                agents::State::Working => d.bg(rgb(pip_ring)).border_color(rgb(ui.accent)),
+                                _ => d.bg(rgb(ui.muted2)),
+                            }
+                        });
+                        let label: gpui::AnyElement = match line {
+                            Some((st, text)) => div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(label)
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(match st {
+                                            agents::State::Blocked => chrome::mix(chrome::WAIT, 0.8, ui.text),
+                                            agents::State::Done => chrome::mix(ui.accent, 0.7, ui.text),
+                                            _ => ui.muted,
+                                        }))
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .child(text),
+                                )
+                                .into_any_element(),
+                            None => label,
+                        };
                         div()
                             .id(("side-row", n))
                             .role(Role::ListItem)
@@ -8398,13 +8417,17 @@ impl Workspace {
                             .text_color(rgb(ui.muted))
                             .when(lit, |d| d.bg(rgb(ui.panel)).text_color(rgb(ui.text)))
                             .hover(move |s| if lit { s } else { s.bg(rgb(ui.hover)) })
+                            .when(waiting, |d| {
+                                let tint = |p: f32| rgb(chrome::mix(chrome::WAIT, p, ui.sidebar));
+                                d.items_start().bg(tint(if lit { 0.2 } else { 0.12 })).hover(move |s| s.bg(tint(0.2)))
+                            })
                             .when(tab_i.is_some_and(|i| self.drop_spot.is_some_and(|sp| sp.target == Some(i))), |d| {
                                 let before = self.drop_spot.is_some_and(|sp| sp.before);
                                 d.when(before, |d| d.border_t_2()).when(!before, |d| d.border_b_2()).border_color(rgb(accent))
                             })
                             .cursor_pointer()
                             .child(div().id(("side-dot", n)).flex_none().text_size(px(10.0)).text_color(gpui::Rgba::from(rgb(dot_c))).opacity(dot_a).tooltip(move |_w, cx| tip(cx, why)).child(r.dot))
-                            .child(match self.badges.get(&id) {
+                            .child(div().relative().flex_none().children(pip).child(match self.badges.get(&id) {
                                 Some(list) => custom_badges(list, ui.accent, ("side-badges", n)),
                                 None => div()
                                     .flex_none()
@@ -8416,23 +8439,9 @@ impl Workspace {
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .child(badge)
                                     .into_any_element(),
-                            })
+                            }))
                             .when(!icon.is_empty(), |d| d.child(div().flex_none().w(px(16.0)).child(icon)))
                             .child(label)
-                            // What its agent is doing, as on the tab.
-                            .children(tab_i.and_then(|i| self.tab_agent(i)).and_then(|(_, a)| agents::badge(Some(&a), agents_on)).map(|b| {
-                                let label: SharedString = b.label.clone().into();
-                                div()
-                                    .id(("side-agent-badge", n))
-                                    .role(Role::Status)
-                                    .aria_label(label.clone())
-                                    .flex_none()
-                                    .text_size(px(11.0))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(agent_color(b.state))
-                                    .tooltip(move |_w, cx| tip(cx, label.clone()))
-                                    .child(b.glyph)
-                            }))
                             // The row's buttons, on hover (or while one waits
                             // for its second click), as the app's side-actions.
                             .child(

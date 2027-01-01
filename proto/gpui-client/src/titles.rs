@@ -22,6 +22,19 @@ pub fn is_boring(title: &str) -> bool {
     boring().is_match(title)
 }
 
+/// The spinner and status marks coding agents put in front of their title
+/// (Claude Code's ✳ and ◐, Braille spinners), as the app's stripSpinner.
+/// A title that is nothing but marks is kept.
+pub fn strip_spinner(title: &str) -> &str {
+    let is_mark = |c: char| matches!(c, '\u{2800}'..='\u{28FF}' | '\u{25D0}'..='\u{25D3}' | '\u{2722}' | '\u{2733}' | '\u{2736}' | '\u{273B}' | '\u{273D}' | '\u{00B7}' | '\u{23FA}');
+    let rest = title.trim_start_matches(is_mark);
+    if rest.len() == title.len() {
+        return title;
+    }
+    let rest = rest.trim_start();
+    if rest.is_empty() { title } else { rest }
+}
+
 pub struct Inputs<'a> {
     pub cwd: &'a str,
     pub running: &'a [String],
@@ -71,7 +84,8 @@ pub fn auto_title(i: &Inputs) -> Title {
     let tail = parts.last().copied();
     let home = is_home_dir(&parts);
     let prog = running_program(i.running);
-    let interesting = if !i.shell_title.is_empty() && !is_boring(i.shell_title) { i.shell_title } else { "" };
+    let shell_title = strip_spinner(i.shell_title);
+    let interesting = if !shell_title.is_empty() && !is_boring(shell_title) { shell_title } else { "" };
     let shell = || Title { text: i.shell_name.to_string(), from_cwd: false };
     let dir_label = || match tail {
         Some(t) if !home => Title { text: t.to_string(), from_cwd: true },
@@ -194,6 +208,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn agent_spinners_come_off_as_the_apps() {
+        assert_eq!(strip_spinner("✳ Terminal That Never Closes"), "Terminal That Never Closes");
+        assert_eq!(strip_spinner("◐ Claude Code"), "Claude Code");
+        assert_eq!(strip_spinner("⠋ building"), "building");
+        assert_eq!(strip_spinner("fix ✳ this"), "fix ✳ this");
+        assert_eq!(strip_spinner("✳"), "✳");
+        assert_eq!(strip_spinner("npm run dev"), "npm run dev");
+        assert_eq!(t("C:\\repos\\app", &[], "✳ Claude Code", "PowerShell", "shelltitle", None).text, "Claude Code");
+    }
 
     fn t(cwd: &str, running: &[&str], shell_title: &str, shell_name: &str, mode: &str, template: Option<&str>) -> Title {
         let running: Vec<String> = running.iter().map(|s| s.to_string()).collect();

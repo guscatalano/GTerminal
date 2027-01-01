@@ -47,7 +47,7 @@ import {
 } from "./restore";
 import type { SessionState } from "./restore";
 import { webglEvictions, WEBGL_MAX_LIVE } from "./webglbudget";
-import { agentBadge, agentName, agentNotifyEnabled, agentStatusEnabled, agentToast, agentsByNeed, mostUrgent, nextNeedingYou, shouldMarkSeen, type AgentInfo } from "./agents";
+import { agentBadge, agentNotifyEnabled, agentStatusEnabled, agentToast, mostUrgent, nextNeedingYou, shouldMarkSeen, sideAgentLook, sideNeedsYou, type AgentInfo } from "./agents";
 import { nextExpiryRefresh } from "./expiry";
 import { gearTarget, whenPresent } from "./settingsjump";
 import { isOnOff, splitDesc } from "./settingstext";
@@ -8527,7 +8527,8 @@ async function renderSidebar(prefetched?: SessionInfo[]) {
     // key struck in that gap is lost, which is exactly one keystroke and
     // always the first one after switching.
     row.addEventListener("mousedown", (e) => {
-      if (e.target === row || (e.target as HTMLElement)?.closest(".side-label") === e.target) {
+      const t = e.target as HTMLElement | null;
+      if (e.target === row || t?.closest(".side-label") === e.target || t?.closest(".side-label-col") === e.target || t?.classList.contains("side-agent-what")) {
         e.preventDefault();
       }
     });
@@ -8594,16 +8595,32 @@ async function renderSidebar(prefetched?: SessionInfo[]) {
       acts.appendChild(b);
     }
     const info = sessions.find((s) => s.id === id);
-    row.append(d, mkShellBadge(info?.shell, id), l);
-    // What its agent is doing, as on the tab.
-    const ab = tabs.has(id) ? agentBadge(tabAgent(id)?.info, agentsOn) : null;
-    if (ab) {
-      const m = document.createElement("span");
-      m.className = `tab-agent side-agent ${ab.cls}`;
-      m.textContent = ab.glyph;
-      m.title = ab.label;
-      m.setAttribute("aria-label", ab.label);
-      row.appendChild(m);
+    const badge = mkShellBadge(info?.shell, id);
+    // What its agent is doing: a dot on the badge's corner, and a second
+    // line only when it has something to say (sideAgentLook).
+    const look = tabs.has(id) ? sideAgentLook(tabAgent(id)?.info, agentsOn) : null;
+    if (look) {
+      const pip = document.createElement("span");
+      pip.className = `agent-pip ${look.cls}`;
+      pip.textContent = look.glyph;
+      pip.title = look.label;
+      pip.setAttribute("role", "img");
+      pip.setAttribute("aria-label", look.label);
+      badge.classList.add("has-pip");
+      badge.appendChild(pip);
+      if (look.cls === "agent-blocked") row.classList.add("agent-needs");
+    }
+    if (look?.line) {
+      const col = document.createElement("span");
+      col.className = "side-label-col";
+      const what = document.createElement("span");
+      what.className = `side-agent-what ${look.cls}`;
+      what.textContent = look.line;
+      col.append(l, what);
+      row.classList.add("two-line");
+      row.append(d, badge, col);
+    } else {
+      row.append(d, badge, l);
     }
     row.appendChild(acts);
     row.addEventListener("click", () => {
@@ -8689,53 +8706,29 @@ async function renderSidebar(prefetched?: SessionInfo[]) {
   const closing = sessions.filter((s) => isState(s.id, "closing"));
   const ended = sessions.filter((s) => isState(s.id, "ended") || isState(s.id, "exited"));
 
-  // The Agents section, first: every tab with an agent, the ones that need
-  // you on top (agentsByNeed). A row goes to the agent's own pane.
-  if (agentsOn) {
-    const withAgent: Array<[number, AgentInfo]> = [];
-    const paneOf = new Map<number, number>();
-    for (const key of orderedIds()) {
-      const a = tabAgent(key);
-      if (a) {
-        withAgent.push([key, a.info]);
-        paneOf.set(key, a.pane);
-      }
-    }
-    if (withAgent.length) {
-      addHeader("Agents");
-      for (const key of agentsByNeed(withAgent)) {
-        const info = withAgent.find(([k]) => k === key)![1];
-        const b = agentBadge(info, true);
-        const row = document.createElement("div");
-        row.className = "side-row side-agent-row" + (key === (activeId === null ? null : paneTab.get(activeId) ?? activeId) ? " active" : "");
-        row.dataset.agentFor = String(key);
-        row.addEventListener("mousedown", (e) => e.preventDefault());
-        const m = document.createElement("span");
-        m.className = `side-dot tab-agent ${b?.cls ?? "agent-idle"}`;
-        m.textContent = b?.glyph ?? "·";
-        const l = document.createElement("span");
-        l.className = "side-label";
-        l.textContent = tabTitleOf(key);
-        const what = document.createElement("span");
-        what.className = "side-agent-what";
-        what.textContent = b?.label ?? `${agentName(info.agent)} is idle`;
-        row.title = what.textContent;
-        row.append(m, l, what);
-        row.addEventListener("click", () => {
-          if (hidden.has(key)) restoreHidden(key);
-          setActive(key);
-          const pane = paneOf.get(key);
-          if (pane !== undefined && pane !== key) focusPane(pane);
-        });
-        sidebarList.appendChild(row);
-      }
-    }
+  // Agents that need you come first, under their own header, and are not
+  // listed again below: each tab is in the list once (sideNeedsYou).
+  const needs = agentsOn
+    ? sideNeedsYou(orderedIds().flatMap((k) => {
+        const a = tabAgent(k);
+        return a ? [[k, a.info] as [number, AgentInfo]] : [];
+      }))
+    : [];
+  const needsSet = new Set(needs);
+  if (needs.length) {
+    addHeader("Needs you");
+    sidebarList.lastElementChild?.classList.add("needs-you");
+    for (const key of needs) openRow(key);
   }
+  // Without groups the rows below would have no header of their own, and
+  // would read as more of the ones that need you.
+  if (needs.length && !groupState.groups.length) addHeader("Other sessions");
+  const listed = (id: number) => !needsSet.has(id);
 
   const inGroup = (id: number, gid: string) => groupState.assign[id] === gid;
   for (const g of groupState.groups) {
     addHeader(g.name, g.color, g);
-    for (const id of orderedIds()) if (inGroup(id, g.id)) openRow(id);
+    for (const id of orderedIds()) if (inGroup(id, g.id) && listed(id)) openRow(id);
     for (const id of hidden) if (inGroup(id, g.id) && isState(id, "hidden", "hidden")) hiddenRow(id);
     for (const s of sessions) {
       if (isState(s.id, "detached") && inGroup(s.id, g.id)) detachedRow(s);
@@ -8743,7 +8736,7 @@ async function renderSidebar(prefetched?: SessionInfo[]) {
   }
   const ungrouped = (id: number) => !groupById(groupState.assign[id]);
   if (groupState.groups.length) addHeader("Ungrouped");
-  for (const id of orderedIds()) if (ungrouped(id)) openRow(id);
+  for (const id of orderedIds()) if (ungrouped(id) && listed(id)) openRow(id);
   for (const id of hidden) if (ungrouped(id) && isState(id, "hidden", "hidden")) hiddenRow(id);
   for (const s of sessions) {
     if (isState(s.id, "detached") && ungrouped(s.id)) detachedRow(s);

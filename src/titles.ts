@@ -13,6 +13,17 @@ export const SHELLS = /^(pwsh|powershell|cmd|conhost|wsl|bash)$/i;
 export const BORING_TITLE =
   /^(Administrator:\s*)?([A-Za-z]:\\[^|—-]*\\)?(pwsh|powershell|cmd)(\.exe)?$|^Windows PowerShell$|^Command Prompt$|^[A-Za-z]:\\\S*$/i;
 
+/// The spinner and status marks coding agents put in front of their title
+/// (Claude Code's ✳ and ◐, Braille spinners): the agent's state is shown
+/// by GTerminal's own mark, and a title that changes every frame would
+/// both flicker and say it twice. Nothing else is removed, and a title
+/// that is nothing but marks is kept.
+const SPINNER_LEAD = /^[\u2800-\u28FF\u25D0-\u25D3\u2722\u2733\u2736\u273B\u273D\u00B7\u23FA]+\s*/u;
+export function stripSpinner(title: string): string {
+  const rest = title.replace(SPINNER_LEAD, "");
+  return rest ? rest : title;
+}
+
 export interface TitleInputs {
   /// Working directory as the shell last reported it.
   cwd: string;
@@ -47,7 +58,8 @@ export function autoTitle(i: TitleInputs): { text: string; fromCwd: boolean } {
   const tail = parts[parts.length - 1];
   const home = isHomeDir(parts);
   const prog = runningProgram(i.running);
-  const interesting = i.shellTitle && !BORING_TITLE.test(i.shellTitle) ? i.shellTitle : "";
+  const shellTitle = stripSpinner(i.shellTitle);
+  const interesting = shellTitle && !BORING_TITLE.test(shellTitle) ? shellTitle : "";
   const dirLabel = () =>
     tail && !home ? { text: tail, fromCwd: true } : { text: i.shellName, fromCwd: false };
 

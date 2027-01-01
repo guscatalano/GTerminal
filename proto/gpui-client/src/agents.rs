@@ -122,7 +122,7 @@ pub fn most_urgent<'a>(infos: impl IntoIterator<Item = Option<&'a Info>>) -> Opt
     best
 }
 
-// ── attention: toasts, the jump, the Agents list (the app's agents.ts) ──
+// ── attention: toasts, the jump, the sidebar (the app's agents.ts) ──
 
 /// The Settings switch for toasts: on unless turned off, under Agent status.
 pub fn notify_enabled(config: &Value) -> bool {
@@ -176,14 +176,34 @@ pub fn next_needing_you<K: Copy + PartialEq>(entries: &[(K, Info)], current: Opt
     order.get(at.map_or(0, |a| (a + 1) % order.len())).copied()
 }
 
-/// The Agents list: those that need you on top, then working, then the
-/// rest, newest change first.
-pub fn by_need<K: Copy + PartialEq>(entries: &[(K, Info)]) -> Vec<K> {
-    let mut out = needing_you(entries);
-    let mut rest: Vec<&(K, Info)> = entries.iter().filter(|(k, _)| !out.contains(k)).collect();
-    rest.sort_by(|a, b| urgency(b.1.state).cmp(&urgency(a.1.state)).then(b.1.since_ms.cmp(&a.1.since_ms)));
-    out.extend(rest.into_iter().map(|(k, _)| *k));
-    out
+/// The sidebar's "Needs you" group, as the app's sideNeedsYou: the tabs
+/// whose agent waits for you, the one left longest first.
+pub fn side_needs_you<K: Copy>(entries: &[(K, Info)]) -> Vec<K> {
+    let waiting: Vec<(K, Info)> = entries.iter().filter(|(_, i)| i.state == State::Blocked).cloned().collect();
+    needing_you(&waiting)
+}
+
+/// How a sidebar row shows its agent, as the app's sideAgentLook: the dot
+/// on the badge's corner (working draws a ring, so no glyph) and a second
+/// line only when there is something to say.
+pub fn side_look(info: Option<&Info>, enabled: bool, clock: impl Fn(u64) -> String) -> Option<(Badge, Option<String>)> {
+    let b = badge(info, enabled)?;
+    let info = info?;
+    Some(match info.state {
+        State::Working => (Badge { glyph: "", ..b }, None),
+        State::Blocked => {
+            let line = b.label.clone();
+            (b, Some(line))
+        }
+        State::Done => (b, Some(format!("Finished at {}", clock(info.since_ms)))),
+        _ => (b, None),
+    })
+}
+
+/// The wall-clock time of `ms`, as the sidebar says it ("4:47 PM").
+pub fn clock(ms: u64) -> String {
+    use chrono::TimeZone;
+    chrono::Local.timestamp_millis_opt(ms as i64).single().map(|t| t.format("%-I:%M %p").to_string()).unwrap_or_default()
 }
 
 /// What the tray says about these agents (core's agent::attention).
@@ -373,6 +393,18 @@ mod tests {
         assert_eq!(next_needing_you(&crowd, Some(2)), Some(4));
         assert_eq!(next_needing_you(&crowd, Some(1)), Some(4));
         assert_eq!(next_needing_you(&[(1, at(State::Working, 1))], Some(1)), None);
-        assert_eq!(by_need(&crowd), vec![4, 3, 2, 1, 5]);
+        assert_eq!(side_needs_you(&crowd), vec![4, 3], "only the waiting ones, oldest first");
+    }
+
+    #[test]
+    fn the_sidebar_says_only_what_helps() {
+        let c = |_ms: u64| "4:47 PM".to_string();
+        assert_eq!(side_look(Some(&info(State::Working, None)), true, c).map(|(b, l)| (b.glyph, l)), Some(("", None)), "a ring, no words");
+        assert_eq!(side_look(Some(&info(State::Blocked, Some("needs permission for Write"))), true, c).and_then(|(_, l)| l).as_deref(), Some("Claude needs permission for Write"));
+        assert_eq!(side_look(Some(&info(State::Done, None)), true, c).and_then(|(_, l)| l).as_deref(), Some("Finished at 4:47 PM"));
+        assert_eq!(side_look(Some(&info(State::Unknown, None)), true, c).map(|(b, l)| (b.glyph, l)), Some(("?", None)));
+        assert_eq!(side_look(Some(&at(State::Done, 123)), true, |ms| ms.to_string()).and_then(|(_, l)| l).as_deref(), Some("Finished at 123"), "at its own time");
+        assert!(side_look(Some(&info(State::Idle, None)), true, c).is_none(), "idle shows nothing");
+        assert!(side_look(Some(&info(State::Done, None)), false, c).is_none(), "off shows nothing");
     }
 }

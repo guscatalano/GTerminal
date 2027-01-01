@@ -52,9 +52,14 @@ rule, and tested as such):
   first, then finished ones, each oldest first. Pressed again, it walks on
   through them and comes back round. It focuses the agent's own pane in a
   split.
-- **An Agents section** at the top of the sidebar: every tab with an agent,
-  the ones that need you on top, each saying what its agent is doing. A
-  tab's own row carries the same badge as the tab.
+- **The sidebar** lists each tab once. Its agent's state is a dot on the
+  corner of the row's shell badge: a spinner while it works, an orange ! when
+  it waits for you, a blue ✓ when it finished, nothing once seen. Tabs whose
+  agent waits for you move up under "Needs you", oldest first, with what it
+  asks on a second line, and go back to their place once answered. A
+  finished one stays where it is with "Finished at 4:47 PM" under it. The
+  spinner and status marks an agent puts in front of its title (Claude
+  Code's ✳ and ◐) are left off the tab's name: the dot already says it.
 - **The tray**: a line in its tooltip ("Claude needs permission for Bash",
   "2 waiting for you, 1 finished") and a dot on its icon, red while one is
   waiting, blue when one has finished. Only sessions some window has open

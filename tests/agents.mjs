@@ -1,6 +1,6 @@
 // Agent status on a tab (src/agents.ts): which badge, and when a finished
 // agent counts as seen. Run: node tests/agents.mjs
-import { agentBadge, agentName, agentNotifyEnabled, agentStatusEnabled, agentToast, agentsByNeed, mostUrgent, needingYou, nextNeedingYou, shouldMarkSeen, TOAST_FRESH_MS } from "../src/agents.ts";
+import { agentBadge, agentName, agentNotifyEnabled, agentStatusEnabled, agentToast, mostUrgent, needingYou, nextNeedingYou, shouldMarkSeen, sideAgentLook, sideNeedsYou, TOAST_FRESH_MS } from "../src/agents.ts";
 
 let failed = 0;
 function check(name, got, want) {
@@ -80,7 +80,19 @@ check("and walks on from where you are", nextNeedingYou(crowd, 4), 3);
 check("and comes back round", nextNeedingYou(crowd, 2), 4);
 check("from a tab that needs nothing, the first", nextNeedingYou(crowd, 1), 4);
 check("nobody needs you, nowhere to go", nextNeedingYou([[1, at("working", 1)]], 1), null);
-check("the Agents list: needing you, then working, then the rest", agentsByNeed(crowd), [4, 3, 2, 1, 5]);
+check("the sidebar's Needs you: only the waiting ones, oldest first", sideNeedsYou(crowd), [4, 3]);
+
+// ── the sidebar row ────────────────────────────────────────────────────
+// A dot on the badge's corner, and a second line only when it says
+// something.
+const clock = () => "4:47 PM";
+check("working: a spinner, no glyph, no words", [sideAgentLook(info("working"), true, clock)?.glyph, sideAgentLook(info("working"), true, clock)?.line], ["", undefined]);
+check("waiting: what it asks", sideAgentLook(info("blocked", { message: "needs permission for Write" }), true, clock)?.line, "Claude needs permission for Write");
+check("finished: when", sideAgentLook(info("done"), true, clock)?.line, "Finished at 4:47 PM");
+check("finished at its own time", sideAgentLook(info("done", { since_ms: 123 }), true, (ms) => String(ms))?.line, "Finished at 123");
+check("unknown: a ? and no words", [sideAgentLook(info("unknown"), true, clock)?.glyph, sideAgentLook(info("unknown"), true, clock)?.line], ["?", undefined]);
+check("idle: nothing", sideAgentLook(info("idle"), true, clock), null);
+check("off: nothing", sideAgentLook(info("done"), false, clock), null);
 
 // ── wired in ───────────────────────────────────────────────────────────
 // The rules above only matter if the window asks them.
@@ -98,6 +110,12 @@ check("the Agents list: needing you, then working, then the rest", agentsByNeed(
   const gpuMain = readFileSync(new URL("../proto/gpui-client/src/main.rs", import.meta.url), "utf8");
   check("and the GPU window passes the wall clock too", /let now_ms = std::time::SystemTime::now\(\)\.duration_since\(std::time::UNIX_EPOCH\)[^;]*;\s*match agents::toast\([^;]*&title, now_ms\)/.test(gpuMain), true);
   const gpuAgents = readFileSync(new URL("../proto/gpui-client/src/agents.rs", import.meta.url), "utf8");
+  check("the GPU window pulls the waiting ones up with side_needs_you", /let needs = agents::side_needs_you\(&agent_tabs\);/.test(gpuMain), true);
+  check("and out of the list below", /s\.rows\.retain\(\|r\| \{\s*let hit = r\.state == sidebar::State::Open && tab_key\(r\.id\)\.is_some_and\(\|t\| needs\.contains\(&t\)\);/.test(gpuMain), true);
+  check("under the same header", /header: Some\("Needs you"\.to_string\(\)\)/.test(gpuMain), true);
+  check("and the rest under the app's", /first\.header = Some\("Other sessions"\.to_string\(\)\);/.test(gpuMain) && /addHeader\("Other sessions"\)/.test(main), true);
+  check("its rows ask side_look", /agents::side_look\(Some\(&a\), agents_on, agents::clock\)/.test(gpuMain), true);
+  check("and no Agents section there either", /aria_label\("Agents"\)/.test(gpuMain), false);
   const gpuFresh = Number((gpuAgents.match(/pub const TOAST_FRESH_MS: u64 = ([\d_]+);/)?.[1] ?? "NaN").replace(/_/g, ""));
   check("both windows call a state fresh for the same ten seconds", [TOAST_FRESH_MS, gpuFresh], [10_000, 10_000]);
   const listener = main.slice(main.indexOf('listen<{ id: number; agent: AgentInfo | null }>("pty-agent"'));
@@ -106,7 +124,18 @@ check("the Agents list: needing you, then working, then the rest", agentsByNeed(
   check("and redraws the sidebar", /void renderSidebar\(\);/.test(listener.slice(0, 1500)), true);
   check("Ctrl+Shift+J jumps, from a terminal and from anywhere", (main.match(/jumpToAgent\(\);/g) || []).length, 2);
   check("the jump asks nextNeedingYou", /nextNeedingYou\(entries, activeId\)/.test(main), true);
-  check("the sidebar's Agents list is in agentsByNeed's order", /for \(const key of agentsByNeed\(withAgent\)\)/.test(main), true);
+  check("the sidebar's Needs you group asks sideNeedsYou", /const needs = agentsOn\s*\? sideNeedsYou\(/.test(main), true);
+  check("and lists them first", /addHeader\("Needs you"\);[\s\S]{0,120}for \(const key of needs\) openRow\(key\);/.test(main), true);
+  check("and not again below, in a group", /if \(inGroup\(id, g\.id\) && listed\(id\)\) openRow\(id\)/.test(main), true);
+  check("or out of one", /if \(ungrouped\(id\) && listed\(id\)\) openRow\(id\)/.test(main), true);
+  check("no Agents section any more", /addHeader\("Agents"\)/.test(main), false);
+  check("each row asks sideAgentLook", /const look = tabs\.has\(id\) \? sideAgentLook\(tabAgent\(id\)\?\.info, agentsOn\) : null;/.test(main), true);
+  check("and puts the dot on its badge", /badge\.appendChild\(pip\);/.test(main), true);
+  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  const gpuChrome = readFileSync(new URL("../proto/gpui-client/src/chrome.rs", import.meta.url), "utf8");
+  check("both windows wait in the same orange", [css.match(/--wait: #([0-9a-f]{6});/)?.[1], gpuChrome.match(/pub const WAIT: u32 = 0x([0-9a-f]{6});/)?.[1]], ["e5a03e", "e5a03e"]);
+  check("the tab's waiting mark is orange too", /\.tab-agent\.agent-blocked \{\s*color: var\(--wait\);/.test(css), true);
+  check("the spinner stops for Reduce Motion", /@media \(prefers-reduced-motion: reduce\) \{\s*\.agent-pip\.agent-working \{\s*animation: none;/.test(css), true);
   check("the sidebar redraws when an agent changes", /countdowns, agentsOn \? \[\.\.\.agentInfo\] : \[\]\]/.test(main), true);
   const lib = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
   check("the tray follows the agents", /apply_tray_agents\(&handle, agent_attention\(\)\);/.test(lib), true);
