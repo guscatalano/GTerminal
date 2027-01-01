@@ -427,6 +427,35 @@ check(
   "Off. Nothing is listening, and no port is open."
 );
 
+// ── agent states on the phone ─────────────────────────────────────────
+// The page draws the desktop's tab badge: its own copy of agentBadge, run
+// here against the app's for the same reports, so the two cannot drift.
+{
+  const { agentBadge: appBadge } = await import("../src/agents.ts");
+  const src = page.slice(page.indexOf("const AGENT_NAMES"), page.indexOf("function stateOf"));
+  const phone = new Function("agentsOn", src + "; return agentBadge;");
+  const on = phone(true), off = phone(false);
+  const reports = [
+    { agent: "claude", state: "working", since_ms: 1 },
+    { agent: "claude", state: "blocked", message: "needs permission for Bash", since_ms: 1 },
+    { agent: "claude", state: "blocked", message: "Claude needs your permission to use Bash", since_ms: 1 },
+    { agent: "hermes", state: "blocked", since_ms: 1 },
+    { agent: "codex", state: "done", since_ms: 1 },
+    { agent: "opencode", state: "idle", since_ms: 1 },
+    { agent: "newthing", state: "unknown", since_ms: 1 },
+  ];
+  for (const r of reports) {
+    const want = appBadge(r, true);
+    const got = on(r);
+    check(`the phone says what the tab says: ${r.agent} ${r.state}`, got && { glyph: got.glyph, label: got.label }, want && { glyph: want.glyph, label: want.label });
+  }
+  check("nothing while Agent status is off", off(reports[0]), null);
+  check("a session with no agent, nothing", on(undefined), null);
+  check("the server sends the setting with the list", /"agents": agents,/.test(server) && /"agent_status"/.test(server), true);
+  check("the page takes it", /agentsOn = !!payload\.agents/.test(page), true);
+  check("and draws it on the chip", /agentBadge\(s\.agent\)/.test(page), true);
+}
+
 if (failed) {
   console.log(`${failed} remote test(s) failed`);
   process.exit(1);

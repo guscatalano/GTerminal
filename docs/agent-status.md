@@ -35,6 +35,33 @@ is detected rather than sent requests it will reject.
 state: the window sends `seen` when the session's tab is the active one in a
 focused, visible window. The daemon never guesses it.
 
+## Getting your attention (step 2)
+
+What the windows do with the state, the same in the classic window and the
+GPU window (src/agents.ts and proto/gpui-client/src/agents.rs, rule for
+rule, and tested as such):
+
+- **Toasts** when an agent starts waiting for you or finishes its turn,
+  unless you are looking at it: its tab in front, in a window that is on
+  screen and focused. A new question while already waiting is a toast too;
+  the same state again is not, and nor is what a window finds when it opens:
+  a state older than ten seconds was told by the window that was there.
+  Settings, Agents: "Tell me when an agent
+  needs me", on unless turned off, and only with Agent status on.
+- **Ctrl+Shift+J** goes to the next tab whose agent needs you: waiting ones
+  first, then finished ones, each oldest first. Pressed again, it walks on
+  through them and comes back round. It focuses the agent's own pane in a
+  split.
+- **An Agents section** at the top of the sidebar: every tab with an agent,
+  the ones that need you on top, each saying what its agent is doing. A
+  tab's own row carries the same badge as the tab.
+- **The tray**: a line in its tooltip ("Claude needs permission for Bash",
+  "2 waiting for you, 1 finished") and a dot on its icon, red while one is
+  waiting, blue when one has finished. Only sessions some window has open
+  count: nothing marks a detached one seen, so it would keep the dot lit.
+- **The phone page** shows the same badge on each session, while Agent
+  status is on.
+
 ## How an agent reports: one small console program
 
 `gterminal-report.exe`, a console binary in the workspace built on

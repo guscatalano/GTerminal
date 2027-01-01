@@ -44,7 +44,7 @@ lose four shells" and "this is free".
 
 ## Verbs added since, and how they avoid the same trap
 
-Two requests have been added without bumping `protocol`, because a bump
+Requests have been added without bumping `protocol`, because a bump
 marks every daemon now running as stale and shows its user a restart
 notice — for a feature that only helps the update *after* this one. They
 are advertised in the `list` reply's `can` array instead, which is
@@ -130,6 +130,30 @@ report a folder:
   report fired before), but titles stop following `cd` and blocks stop
   being cut from that point on. This is the one case, and it is named
   here rather than guessed at.
+
+- **`name`** — `{cmd:"name", id, name}` names a session, or clears its
+  name with `null`. The daemon keeps it with the session (checkpointed,
+  so it outlives a reboot) and lists it as `name`; both windows send a
+  rename here, and show a name given elsewhere when they have none of
+  their own. Names that lived only in a window are handed over once, and
+  only to a session the daemon has no name for, so a rename on the
+  command line is not undone by a window.
+- **`subscribe`** — keeps the connection open and pushes, for every
+  session, `{"ev":"agent","id","agent"}` when its agent's state changes,
+  `{"ev":"name","id","name"}` when it is renamed, `{"ev":"closing","id"}`
+  when it is closed into its undo window, and `{"ev":"gone","id"}` when it
+  ends. Replied to with `{"ok":true}` first, under the same lock
+  the events are sent from, so no event can arrive ahead of the reply.
+  It is what `gterminal-cli wait` waits on instead of polling
+  (docs/cli.md).
+
+`create` also takes `headless: true`, for a session started with no
+window to show it. A shell under ConPTY opens by asking where the cursor
+is and does nothing until it is answered - normally by the window, on
+attach. A headless session is answered by the daemon instead, once, while
+no window has it; its output then counts as delivered, so a window that
+opens it later replays the question as a recording and does not answer
+it a second time.
 
 ## The token
 

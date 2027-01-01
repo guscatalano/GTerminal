@@ -228,6 +228,26 @@
         text-overflow: ellipsis;
       }
 
+      .chip .agent {
+        display: inline-block;
+        width: 1.1em;
+        margin-right: 4px;
+        font-weight: 700;
+        text-align: center;
+      }
+      .chip .agent.working {
+        color: var(--ink-faint);
+      }
+      .chip .agent.blocked {
+        color: #ff6b5e;
+      }
+      .chip .agent.done {
+        color: var(--accent);
+      }
+      .chip .agent.unknown {
+        color: var(--ink-faint);
+      }
+
       .chip .meta {
         display: flex;
         align-items: center;
@@ -782,6 +802,26 @@
       // ── the session strip ──────────────────────────────────────────
       let sessions = [];
       let activeId = null;
+      // The desktop's Agent status setting, sent with the list.
+      let agentsOn = false;
+
+      // What a coding agent in the session is doing, as the desktop's tab
+      // badge says it (src/agents.ts): a glyph so it does not rest on
+      // colour, and the words for the tooltip and screen readers.
+      const AGENT_NAMES = { claude: "Claude", codex: "Codex", opencode: "OpenCode", copilot: "Copilot", agy: "Antigravity", hermes: "Hermes" };
+      function agentBadge(a) {
+        if (!agentsOn || !a) return null;
+        const who = AGENT_NAMES[a.agent] || a.agent;
+        if (a.state === "working") return { cls: "working", glyph: "●", label: who + " is working" };
+        if (a.state === "blocked") {
+          const m = a.message || "";
+          const label = !m ? who + " is waiting for you" : m.toLowerCase().startsWith(who.toLowerCase()) ? m : who + " " + m;
+          return { cls: "blocked", glyph: "!", label };
+        }
+        if (a.state === "done") return { cls: "done", glyph: "✓", label: who + " finished" };
+        if (a.state === "unknown") return { cls: "unknown", glyph: "?", label: who + " is running; its state is not known" };
+        return null;
+      }
 
       // The daemon's own vocabulary, so that what the phone says about a
       // session is what the desktop sidebar says about it.
@@ -830,6 +870,15 @@
             (isCmd ? "&gt;_" : "PS") +
             "</span><span></span></span>";
           b.querySelector(".name").textContent = nameOf(s);
+          const ab = agentBadge(s.agent);
+          if (ab) {
+            const m = document.createElement("span");
+            m.className = "agent " + ab.cls;
+            m.textContent = ab.glyph;
+            m.title = ab.label;
+            m.setAttribute("aria-label", ab.label);
+            b.querySelector(".name").prepend(m);
+          }
           b.querySelector(".meta span:last-child").textContent =
             (leaf(s.cwd) || "?") + " · " + ageOf(s.created_ms);
           b.addEventListener("click", () => select(s.id));
@@ -881,6 +930,7 @@
           setLive(true);
           const payload = JSON.parse(e.data);
           sessions = payload.sessions || [];
+          agentsOn = !!payload.agents;
           if (activeId !== null && !sessions.some((s) => s.id === activeId)) activeId = null;
           if (activeId === null && sessions.length) {
             activeId = sessions[sessions.length - 1].id;

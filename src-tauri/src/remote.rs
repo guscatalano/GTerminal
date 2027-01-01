@@ -644,12 +644,16 @@ fn sessions_json() -> Value {
     // which half of its bottom bar to draw, and asking twice for one
     // boolean is a second round trip over a tunnel.
     let can_type = input_allowed();
+    // Whether to show what agents are doing, as the desktop's Agent status
+    // setting says: the phone shows the same states, and none when it is off.
+    let agents = mux::read_config().get("agent_status").and_then(Value::as_bool) == Some(true);
     match daemon(&Request::List) {
         Ok(v) => json!({
             "sessions": v.get("sessions").cloned().unwrap_or(json!([])),
             "can_type": can_type,
+            "agents": agents,
         }),
-        Err(e) => json!({ "sessions": [], "can_type": can_type, "error": e }),
+        Err(e) => json!({ "sessions": [], "can_type": can_type, "agents": agents, "error": e }),
     }
 }
 

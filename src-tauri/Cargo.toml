@@ -21,7 +21,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 # so tests, coverage and mutation testing cover both with --workspace; the
 # lock file and target folder stay here.
 [workspace]
-members = [".", "core"]
+members = [".", "core", "cli"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -63,6 +63,9 @@ tauri-plugin-notification = "2"
 # Pinned to what wry already links, so there is only one WebView2 binding
 # in the build.
 webview2-com = "0.38"
+# Toasts under the MSIX package's own app id (lib.rs toast): the version
+# the notification plugin already links.
+tauri-winrt-notification = "0.7"
 windows = { version = "0.61", features = [
   "Win32_Foundation",
   # SMTC — the system "now playing": whatever is playing (Spotify, a

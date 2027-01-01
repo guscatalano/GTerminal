@@ -155,7 +155,7 @@ fn create_session(
     cwd: Option<String>,
     command: Option<String>,
 ) -> Result<u32, String> {
-    let v = mux::client::control(&Request::Create { cols, rows, shell, cwd, command })?;
+    let v = mux::client::control(&Request::Create { cols, rows, shell, cwd, command, headless: false })?;
     let id = v.get("id").and_then(Value::as_u64).ok_or("bad response")? as u32;
     attach_internal(&app, &state, id, Some(window.label()))?;
     Ok(id)
@@ -471,6 +471,36 @@ fn file_exists(path: String) -> bool {
     std::path::Path::new(&path).is_file()
 }
 
+/// This process's app id when it runs from the MSIX (Store) package:
+/// `<family>!GTerminal`. None unpackaged.
+fn package_app_id() -> Option<String> {
+    use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentApplicationUserModelId;
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    // Zero is success; unpackaged it is APPMODEL_ERROR_NO_APPLICATION.
+    let ok = unsafe { GetCurrentApplicationUserModelId(&mut len, buf.as_mut_ptr()) } == 0;
+    ok.then(|| String::from_utf16_lossy(&buf[..len.saturating_sub(1) as usize])).filter(|s| !s.is_empty())
+}
+
+/// A toast. Windows shows one only for an app it knows by the id the
+/// toast names. The notification plugin names the bundle identifier,
+/// which the MSI and setup.exe register (their Start menu shortcut
+/// carries it) but the MSIX does not: there the app is known by its
+/// package app id, and a toast under any other id is dropped without a
+/// word - every toast the Store build sent was. So packaged, the toast
+/// goes out under the package's id, as the GPU window's do. Returns the
+/// id used, for the log.
+#[tauri::command(async)]
+fn toast(app: tauri::AppHandle, title: String, body: String) -> Result<String, String> {
+    if let Some(id) = package_app_id() {
+        tauri_winrt_notification::Toast::new(&id).title(&title).text1(&body).show().map_err(|e| format!("{e:?}"))?;
+        return Ok(id);
+    }
+    use tauri_plugin_notification::NotificationExt;
+    app.notification().builder().title(title).body(body).show().map_err(|e| e.to_string())?;
+    Ok(app.config().identifier.clone())
+}
+
 /// Where the logs live, so the window can offer to open the folder.
 #[tauri::command]
 fn package_family_name() -> Option<String> {
@@ -732,6 +762,16 @@ fn detach_session(state: State<PtyManager>, id: u32) -> Result<(), String> {
     if let Some(mut stream) = stream {
         let _ = mux::write_line(&mut stream, &serde_json::to_value(Request::Detach).unwrap());
     }
+    Ok(())
+}
+
+/// A session's name, kept by the daemon so the command line and the phone
+/// call it what the window does (Request::Name). None clears it. An older
+/// daemon cannot keep one; the window's own copy still works.
+#[tauri::command(async)]
+fn session_name(id: u32, name: Option<String>) -> Result<(), String> {
+    let stream = mux::client::connect().map_err(|e| e.to_string())?;
+    mux::client::request(stream, &Request::Name { id, name })?;
     Ok(())
 }
 
@@ -1692,11 +1732,65 @@ fn tray_strings_base(key: Option<&str>, version: &str) -> (String, String) {
 }
 
 fn tray_text() -> (String, String) {
-    tray_strings_with(
+    let (tip, show) = tray_strings_with(
         summon_label().as_deref(),
         env!("GTERMINAL_VERSION"),
         remote::tray_line().as_deref(),
-    )
+    );
+    match TRAY_AGENTS.lock().unwrap().as_ref() {
+        Some(a) => (format!("{tip}\n{}", a.line), show),
+        None => (tip, show),
+    }
+}
+
+/// What the tray last said about agents that need you (core agent::attention).
+static TRAY_AGENTS: Mutex<Option<gterminal_core::agent::Attention>> = Mutex::new(None);
+
+/// The agents in sessions some window has open, from the daemon's list -
+/// any window's, the GPU window's too, since the tray is the one place
+/// that sees past one window. None when Agent status is off, or nothing
+/// needs you. A detached session's agent is left out: nothing marks one
+/// seen, so it would keep the dot lit for a session nobody has open.
+fn agent_attention() -> Option<gterminal_core::agent::Attention> {
+    if mux::read_config().get("agent_status").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let stream = mux::client::connect().ok()?;
+    let list = mux::client::request(stream, &Request::List).ok()?;
+    let agents: Vec<gterminal_core::agent::AgentInfo> = list
+        .get("sessions")?
+        .as_array()?
+        .iter()
+        .filter(|s| s.get("attached").and_then(Value::as_bool) == Some(true))
+        .filter_map(|s| serde_json::from_value(s.get("agent")?.clone()).ok())
+        .collect();
+    gterminal_core::agent::attention(&agents)
+}
+
+/// Put `now` on the tray when it differs from what is there: the line in
+/// the tooltip, and a dot on the icon - red while one waits for you, blue
+/// when one has finished.
+fn apply_tray_agents(app: &AppHandle, now: Option<gterminal_core::agent::Attention>) {
+    {
+        let mut was = TRAY_AGENTS.lock().unwrap();
+        if *was == now {
+            return;
+        }
+        *was = now.clone();
+    }
+    let _ = apply_tray_text(app);
+    let (Some(tray), Some(icon)) = (app.tray_by_id("main"), app.default_window_icon()) else {
+        return;
+    };
+    let img = match &now {
+        Some(a) => tauri::image::Image::new_owned(
+            gterminal_core::agent::badge_icon(icon.rgba(), icon.width(), icon.height(), a.blocked),
+            icon.width(),
+            icon.height(),
+        ),
+        None => icon.clone().to_owned(),
+    };
+    let _ = tray.set_icon(Some(img));
 }
 
 fn apply_tray_text(app: &AppHandle) -> Result<(), String> {
@@ -1900,6 +1994,7 @@ pub fn run() {
                     if remote::set_windows(n) {
                         let _ = apply_tray_text(&handle);
                     }
+                    apply_tray_agents(&handle, agent_attention());
                 });
             }
             // The window is created hidden (visible:false) so the webview's
@@ -2011,8 +2106,10 @@ pub fn run() {
         .manage(PtyManager::default())
         .invoke_handler(tauri::generate_handler![
             gpui_available,
+            toast,
             list_sessions,
             agent_seen,
+            session_name,
             claude_hooks_status,
             claude_hooks_install,
             claude_hooks_remove,

@@ -157,13 +157,13 @@ fn create_session_with(cwd: Option<String>, shell: Option<String>) -> Result<u32
     let cwd = cwd.or_else(|| default_cwd(&config));
     // No shell of its own: "Default shell", as the app's createSession.
     let preferred = shell.is_none().then(|| default_shell(&config)).flatten();
-    let made = match control(Request::Create { cols: COLS, rows: ROWS, shell: shell.or(preferred.clone()), cwd: cwd.clone(), command: None }) {
+    let made = match control(Request::Create { cols: COLS, rows: ROWS, shell: shell.or(preferred.clone()), cwd: cwd.clone(), command: None, headless: false }) {
         // A default that will not start (a shell since uninstalled) falls
         // back to the daemon's own choice: otherwise the window could not
         // open at all, and Settings, where it is changed, with it.
         Err(e) if preferred.is_some() => {
             trace(&format!("default shell: {:?} could not start ({e}); the daemon's own instead", preferred.unwrap_or_default()));
-            control(Request::Create { cols: COLS, rows: ROWS, shell: None, cwd, command: None })?
+            control(Request::Create { cols: COLS, rows: ROWS, shell: None, cwd, command: None, headless: false })?
         }
         other => other?,
     };
@@ -212,10 +212,12 @@ fn open_workspace_from_args(config: &Value) -> Vec<u32> {
             shell: t["shell"].as_str().filter(|s| !s.is_empty()).map(str::to_string).or_else(|| default_shell(config)),
             cwd: t["cwd"].as_str().filter(|s| !s.is_empty()).map(str::to_string).or_else(|| default_cwd(config)),
             command: t["command"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+            headless: false,
         });
         if let Some(id) = made.ok().and_then(|m| m["id"].as_u64()).map(|i| i as u32) {
             if let Some(title) = t["title"].as_str().filter(|s| !s.is_empty()) {
                 restore::set_name(&restore::order_path(&state_dir()), id, title);
+                name_to_daemon(id, title);
             }
             ids.push(id);
         }
@@ -265,6 +267,7 @@ fn startup_sessions() -> Result<Startup> {
             let id = create_session_with(t["cwd"].as_str().map(str::to_string), t["shell"].as_str().map(str::to_string))?;
             if let Some(title) = t["title"].as_str().filter(|s| !s.is_empty()) {
                 restore::set_name(&restore::order_path(&state_dir()), id, title);
+                name_to_daemon(id, title);
             }
             free.push(id);
         }
@@ -1723,6 +1726,73 @@ impl Render for NoGhost {
 const DIVIDER: f32 = 4.0;
 
 impl Workspace {
+    /// The agent that most needs you in tab `i`, and the pane it is in.
+    fn tab_agent(&self, i: usize) -> Option<(u32, agents::Info)> {
+        let t = self.tabs.get(i)?;
+        let infos: Vec<(u32, agents::Info)> = layout::leaves(&t.layout).into_iter().filter_map(|id| agents::get(id).map(|a| (id, a))).collect();
+        let best = agents::most_urgent(infos.iter().map(|(_, a)| Some(a)))?.clone();
+        infos.into_iter().find(|(_, a)| *a == best)
+    }
+
+    /// Every tab with an agent, by its tab id: (tab id, its agent).
+    fn agent_tabs(&self) -> Vec<(u32, agents::Info)> {
+        (0..self.tabs.len()).filter_map(|i| self.tab_agent(i).map(|(_, a)| (self.tabs[i].id, a))).collect()
+    }
+
+    /// Go to tab id `tid` and the pane of its agent.
+    fn go_to_agent(&mut self, tid: u32, cx: &mut Context<Self>) {
+        let Some(i) = self.tabs.iter().position(|t| t.id == tid) else { return };
+        let pane = self.tab_agent(i).map(|(p, _)| p);
+        self.activate(i, cx);
+        if let Some(p) = pane {
+            self.focus_pane(p, cx);
+        }
+    }
+
+    /// Ctrl+Shift+J: the next tab whose agent needs you, waiting ones
+    /// first (agents::next_needing_you), as the app's jumpToAgent.
+    fn jump_to_agent(&mut self, cx: &mut Context<Self>) {
+        if !agents::enabled(&mux::read_config()) {
+            return;
+        }
+        let from = self.tabs.get(self.active).map(|t| t.id);
+        let to = agents::next_needing_you(&self.agent_tabs(), from);
+        trace(&format!("agent: jump from {from:?} to {to:?}"));
+        if let Some(tid) = to {
+            self.go_to_agent(tid, cx);
+        }
+    }
+
+    /// The agents' changes since last asked: a toast for each that is
+    /// worth one (agents::toast), and the tray brought up to date.
+    fn agent_changes(&mut self, hwnd: Option<isize>) {
+        let config = mux::read_config();
+        let on = agents::notify_enabled(&config);
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetForegroundWindow() -> isize;
+            fn IsWindowVisible(h: isize) -> i32;
+        }
+        let (visible, focused) = match hwnd {
+            Some(h) => unsafe { (IsWindowVisible(h) != 0, GetForegroundWindow() == h) },
+            None => (true, true),
+        };
+        for (id, prev, next) in agents::take_changes(|id| self.tab_of(id).is_some()) {
+            let Some(i) = self.tab_of(id) else { continue };
+            let title = self.title_of(&self.tabs[i]).to_string();
+            let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+            match agents::toast(prev.as_ref(), next.as_ref(), on, i == self.active, visible, focused, &title, now_ms) {
+                Some((t, b)) => notify::send(&t, &b),
+                None if next.as_ref().is_some_and(|n| matches!(n.state, agents::State::Blocked | agents::State::Done)) => {
+                    trace(&format!("agent: {id} no toast, active {}, visible {visible}, focused {focused}, on {on}", i == self.active));
+                }
+                None => {}
+            }
+        }
+        let all = agents::all();
+        summon::set_agents(if agents::enabled(&config) { agents::attention(all.iter().map(|(_, a)| a)) } else { None });
+    }
+
     /// Tell the daemon which finished agents have now been seen (done →
     /// idle): every pane of the tab in front of the person, while this
     /// window is the active one (a minimized or tray-hidden window is not).
@@ -1795,7 +1865,17 @@ impl Workspace {
         if let Some(n) = self.names.get(&t.id) {
             return n.clone().into();
         }
+        // Named where this window did not see it: the command line, or the
+        // app's window (the daemon keeps names now).
+        if let Some(n) = self.daemon_name(t.id) {
+            return n.into();
+        }
         self.panes.get(&t.focused).map(|p| p.title.clone()).unwrap_or_else(|| format!("session {}", t.id).into())
+    }
+
+    /// A session's name as the daemon keeps it, from its last list.
+    fn daemon_name(&self, id: u32) -> Option<String> {
+        self.sessions.iter().find(|v| v["id"].as_u64() == Some(id as u64)).and_then(|v| v["name"].as_str()).filter(|n| !n.is_empty()).map(str::to_string)
     }
 
     /// Every tab's name, identical ones told apart, as the app's labels.
@@ -1969,6 +2049,7 @@ impl Workspace {
     /// A picked title is a name given by hand, as a rename is.
     fn pick_title(&mut self, id: u32, title: &str, cx: &mut Context<Self>) {
         restore::set_name(&restore::order_path(&state_dir()), id, title);
+        name_to_daemon(id, title);
         self.names.insert(id, title.to_string());
         trace(&format!("titles: tab {id} named {title:?}"));
         cx.notify();
@@ -2055,6 +2136,7 @@ impl Workspace {
             return;
         }
         restore::set_name(&restore::order_path(&state_dir()), id, text.trim());
+        name_to_daemon(id, text.trim());
         self.names.insert(id, text.trim().to_string());
         trace(&format!("rename: tab {id} {:?}", text.trim()));
         self.refocus = true;
@@ -2224,6 +2306,18 @@ impl Workspace {
             cx.notify();
         }
         self.sessions = now;
+        // Names given before the daemon kept them, handed over once: only
+        // where it has none, so a rename on the command line stands.
+        if list["can"].as_array().is_some_and(|c| c.iter().any(|x| x == "name")) {
+            for v in &self.sessions {
+                let Some(id) = v["id"].as_u64().map(|i| i as u32) else { continue };
+                if v["alive"].as_bool() == Some(true) && v["name"].is_null() {
+                    if let Some(n) = self.names.get(&id) {
+                        name_to_daemon(id, n);
+                    }
+                }
+            }
+        }
         for v in list["sessions"].as_array().into_iter().flatten() {
             let Some(id) = v["id"].as_u64().map(|i| i as u32) else { continue };
             let Some(p) = self.panes.get_mut(&id) else { continue };
@@ -2515,13 +2609,14 @@ impl Workspace {
         let Some(t) = config["templates"].get(i).cloned() else { return };
         let some = |k: &str| t[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         trace(&format!("new tab: template {:?}", t["name"].as_str().unwrap_or_default()));
-        let made = control(Request::Create { cols: COLS, rows: ROWS, shell: some("shell").or_else(|| default_shell(&config)), cwd: some("cwd").or_else(|| default_cwd(&config)), command: some("command") });
+        let made = control(Request::Create { cols: COLS, rows: ROWS, shell: some("shell").or_else(|| default_shell(&config)), cwd: some("cwd").or_else(|| default_cwd(&config)), command: some("command"), headless: false });
         let Some(id) = made.ok().and_then(|m| m["id"].as_u64()).map(|i| i as u32) else {
             trace("new tab failed: the daemon made no session");
             return;
         };
         if let Some(title) = some("title") {
             restore::set_name(&restore::order_path(&state_dir()), id, &title);
+            name_to_daemon(id, &title);
             self.names.insert(id, title);
         }
         match self.open_tab(layout::leaf(id), cx) {
@@ -4040,6 +4135,7 @@ impl Workspace {
             Ok(new) => {
                 if let Some(n) = name {
                     restore::set_name(&restore::order_path(&state_dir()), new, &n);
+                    name_to_daemon(new, &n);
                     self.names.insert(new, n);
                 }
                 self.activate(self.tabs.len() - 1, cx);
@@ -5376,6 +5472,11 @@ impl Workspace {
                 self.park_active(cx);
                 true
             }
+            // The app's Ctrl+Shift+J: the next agent that needs you.
+            "j" if ctrl && shift && !alt && !e.is_held => {
+                self.jump_to_agent(cx);
+                true
+            }
             "z" if ctrl && shift && !alt && !e.is_held => {
                 self.restore_last(cx);
                 true
@@ -5686,6 +5787,9 @@ impl Workspace {
     fn session_name(&self, id: u32, v: &Value) -> String {
         if let Some(n) = self.names.get(&id) {
             return n.clone();
+        }
+        if let Some(n) = v["name"].as_str().filter(|n| !n.is_empty()) {
+            return n.to_string();
         }
         if let Some(p) = self.panes.get(&id) {
             return p.title.to_string();
@@ -8136,6 +8240,72 @@ impl Workspace {
                 .tooltip(move |_w, cx| tip(cx, tip_text))
                 .child(if on { "?" } else { text })
         };
+        // What an agent is doing, in the tab badge's colours.
+        let agent_color = move |st: agents::State| match st {
+            agents::State::Blocked => alpha(ui.danger, 1.0),
+            agents::State::Done => alpha(ui.accent, 1.0),
+            agents::State::Working => alpha(ui.muted, 0.85),
+            _ => alpha(ui.muted, 0.6),
+        };
+        let agents_on = agents::enabled(&mux::read_config());
+        // The Agents section, first: every tab with an agent, those that
+        // need you on top (agents::by_need), as the app's.
+        let agent_tabs = if agents_on { self.agent_tabs() } else { Vec::new() };
+        let active_tab = self.tabs.get(self.active).map(|t| t.id);
+        let agents_el = (!agent_tabs.is_empty()).then(|| {
+            let order = agents::by_need(&agent_tabs);
+            div()
+                .child(
+                    div()
+                        .id("side-agents-header")
+                        .role(Role::Heading)
+                        .aria_label("Agents")
+                        .px(px(10.0))
+                        .pt(px(10.0))
+                        .pb(px(4.0))
+                        .text_size(px(11.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(ui.muted2))
+                        .child("AGENTS"),
+                )
+                .children(order.into_iter().filter_map(|tid| {
+                    let info = agent_tabs.iter().find(|(k, _)| *k == tid)?.1.clone();
+                    let t = self.tabs.iter().find(|t| t.id == tid)?;
+                    let title = self.title_of(t);
+                    let b = agents::badge(Some(&info), true);
+                    let what: SharedString = b.as_ref().map(|b| b.label.clone()).unwrap_or_else(|| format!("{} is idle", agents::name(&info.agent))).into();
+                    let lit = active_tab == Some(tid);
+                    Some(
+                        div()
+                            .id(SharedString::from(format!("side-agent-{tid}")))
+                            .role(Role::ListItem)
+                            .aria_label(SharedString::from(format!("{title} — {what}")))
+                            .flex()
+                            .flex_col()
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .text_color(rgb(ui.muted))
+                            .when(lit, |d| d.bg(rgb(ui.panel)).text_color(rgb(ui.text)))
+                            .hover(move |s| if lit { s } else { s.bg(rgb(ui.hover)) })
+                            .cursor_pointer()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(div().flex_none().w(px(12.0)).text_size(px(11.0)).font_weight(gpui::FontWeight::BOLD).text_color(agent_color(info.state)).child(b.as_ref().map(|b| b.glyph).unwrap_or("·")))
+                                    .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title)),
+                            )
+                            .child(div().pl(px(20.0)).text_size(px(11.0)).text_color(rgb(ui.muted)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(what))
+                            .on_click(cx.listener(move |ws, _e, _w, cx| {
+                                trace(&format!("sidebar: agent {tid}"));
+                                ws.go_to_agent(tid, cx);
+                            })),
+                    )
+                }))
+        });
         let list = div()
             .id("sidebar-list")
             .role(Role::List)
@@ -8144,6 +8314,7 @@ impl Workspace {
             .min_h_0()
             .overflow_y_scroll()
             .px(px(6.0))
+            .children(agents_el)
             .children(sections.into_iter().enumerate().map(|(si, s)| {
                 let group = s.group.clone();
                 div()
@@ -8248,6 +8419,20 @@ impl Workspace {
                             })
                             .when(!icon.is_empty(), |d| d.child(div().flex_none().w(px(16.0)).child(icon)))
                             .child(label)
+                            // What its agent is doing, as on the tab.
+                            .children(tab_i.and_then(|i| self.tab_agent(i)).and_then(|(_, a)| agents::badge(Some(&a), agents_on)).map(|b| {
+                                let label: SharedString = b.label.clone().into();
+                                div()
+                                    .id(("side-agent-badge", n))
+                                    .role(Role::Status)
+                                    .aria_label(label.clone())
+                                    .flex_none()
+                                    .text_size(px(11.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(agent_color(b.state))
+                                    .tooltip(move |_w, cx| tip(cx, label.clone()))
+                                    .child(b.glyph)
+                            }))
                             // The row's buttons, on hover (or while one waits
                             // for its second click), as the app's side-actions.
                             .child(
@@ -9711,10 +9896,16 @@ fn open_workspace(ids: Vec<u32>, ask: Option<Vec<restore::PromptRow>>, cx: &mut 
             cx.observe_window_activation(window, |_, _w, cx| cx.notify()).detach();
             // An agent's state changed: redraw the badges, and a finish in
             // front of the person is seen as it happens.
+            let hwnd = hwnd_of(window);
             cx.spawn(async move |this, cx| {
                 let changes = agents::changes();
                 while changes.recv_async().await.is_ok() {
-                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    if this.update(cx, |ws, cx| {
+                        ws.agent_changes(hwnd);
+                        cx.notify()
+                    })
+                    .is_err()
+                    {
                         break;
                     }
                 }
@@ -9927,6 +10118,18 @@ fn hwnd_of(window: &Window) -> Option<isize> {
         Ok(RawWindowHandle::Win32(h)) => Some(h.hwnd.get()),
         _ => None,
     }
+}
+
+/// Tell the daemon a session's name, so the command line, the phone and
+/// the app's window call it what this one does (Request::Name). Off the UI
+/// thread, and best effort: an older daemon keeps none.
+fn name_to_daemon(id: u32, name: &str) {
+    let name = (!name.trim().is_empty()).then(|| name.trim().to_string());
+    std::thread::spawn(move || {
+        if let Err(e) = control(Request::Name { id, name }) {
+            trace(&format!("name: daemon {id}: {e}"));
+        }
+    });
 }
 
 /// The window the hotkey and tray act on: the last one in front, or else

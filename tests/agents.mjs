@@ -1,6 +1,6 @@
 // Agent status on a tab (src/agents.ts): which badge, and when a finished
 // agent counts as seen. Run: node tests/agents.mjs
-import { agentBadge, agentName, agentStatusEnabled, mostUrgent, shouldMarkSeen } from "../src/agents.ts";
+import { agentBadge, agentName, agentNotifyEnabled, agentStatusEnabled, agentToast, agentsByNeed, mostUrgent, needingYou, nextNeedingYou, shouldMarkSeen, TOAST_FRESH_MS } from "../src/agents.ts";
 
 let failed = 0;
 function check(name, got, want) {
@@ -50,6 +50,68 @@ check("a blocked pane beats a working one", mostUrgent([info("working"), info("b
 check("finished beats working", mostUrgent([info("working"), info("done")])?.state, "done");
 check("anything beats idle", mostUrgent([info("idle"), info("unknown")])?.state, "unknown");
 check("no agents, nothing", mostUrgent([undefined, undefined]), undefined);
+
+// ── toasts ─────────────────────────────────────────────────────────────
+const away = { active: false, visible: true, focused: true };
+check("toasts are on with agent status", agentNotifyEnabled({ agent_status: true }), true);
+check("and can be turned off", agentNotifyEnabled({ agent_status: true, agent_notify: false }), false);
+check("never without agent status", agentNotifyEnabled({ agent_notify: true }), false);
+check("waiting, in another tab, is a toast", agentToast(info("working"), info("blocked", { message: "needs permission" }), true, away, "repo · pwsh"), { title: "Claude needs permission", body: "repo · pwsh" });
+check("finishing is a toast", agentToast(info("working"), info("done"), true, away, "t")?.title, "Claude finished");
+check("working is not", agentToast(info("blocked"), info("working"), true, away, "t"), null);
+check("idle and unknown are not", [agentToast(info("done"), info("idle"), true, away, "t"), agentToast(undefined, info("unknown"), true, away, "t")], [null, null]);
+check("the same state again is not", agentToast(info("done"), info("done"), true, away, "t"), null);
+check("a new question while waiting is", agentToast(info("blocked", { message: "needs permission for Bash" }), info("blocked", { message: "has a question" }), true, away, "t")?.title, "Claude has a question");
+check("not for the tab you are looking at", agentToast(info("working"), info("done"), true, front, "t"), null);
+check("but yes when its window is behind another", agentToast(info("working"), info("done"), true, { ...front, focused: false }, "t")?.title, "Claude finished");
+check("nor when turned off", agentToast(info("working"), info("done"), false, away, "t"), null);
+// A window that attaches is handed the state as it stands: news only when
+// it is fresh, else the window that was there has already told you.
+check("first seen and fresh: a toast", agentToast(undefined, info("done", { since_ms: 50_000 }), true, away, "t", 55_000)?.title, "Claude finished");
+check("first seen and stale: none", agentToast(undefined, info("blocked", { since_ms: 50_000 }), true, away, "t", 50_000 + TOAST_FRESH_MS + 1), null);
+check("a change seen live is news however old its start", agentToast(info("working"), info("done", { since_ms: 1 }), true, away, "t", 10_000_000)?.title, "Claude finished");
+
+// ── who needs you ──────────────────────────────────────────────────────
+const at = (state, since_ms) => info(state, { since_ms });
+const crowd = [[1, at("working", 1)], [2, at("done", 5)], [3, at("blocked", 9)], [4, at("blocked", 3)], [5, at("idle", 2)]];
+check("waiting first, oldest first, then finished", needingYou(crowd), [4, 3, 2]);
+check("the jump starts at the first", nextNeedingYou(crowd, null), 4);
+check("and walks on from where you are", nextNeedingYou(crowd, 4), 3);
+check("and comes back round", nextNeedingYou(crowd, 2), 4);
+check("from a tab that needs nothing, the first", nextNeedingYou(crowd, 1), 4);
+check("nobody needs you, nowhere to go", nextNeedingYou([[1, at("working", 1)]], 1), null);
+check("the Agents list: needing you, then working, then the rest", agentsByNeed(crowd), [4, 3, 2, 1, 5]);
+
+// ── wired in ───────────────────────────────────────────────────────────
+// The rules above only matter if the window asks them.
+{
+  const { readFileSync } = await import("fs");
+  const main = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+  check("the toast asks agentToast, with the tab's title and the clock", /agentToast\(prev, next, true, \{ active, visible, focused \}, tabTitleOf\(key\), Date\.now\(\)\)/.test(main), true);
+  // Toasts go through the app's own command: the plugin's names the
+  // bundle identifier, which an MSIX install does not register, so every
+  // toast from the Store build was dropped without a word.
+  check("no toast goes straight to the plugin", /sendNotification/.test(main), false);
+  check("both toasts use the toast command", (main.match(/await invoke<string>\("toast", /g) || []).length, 2);
+  check("which uses the package's app id when packaged, first",
+    /fn toast\([^)]*\)[^{]*\{\s*if let Some\(id\) = package_app_id\(\) \{\s*tauri_winrt_notification::Toast::new\(&id\)/.test(readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8")), true);
+  const gpuMain = readFileSync(new URL("../proto/gpui-client/src/main.rs", import.meta.url), "utf8");
+  check("and the GPU window passes the wall clock too", /let now_ms = std::time::SystemTime::now\(\)\.duration_since\(std::time::UNIX_EPOCH\)[^;]*;\s*match agents::toast\([^;]*&title, now_ms\)/.test(gpuMain), true);
+  const gpuAgents = readFileSync(new URL("../proto/gpui-client/src/agents.rs", import.meta.url), "utf8");
+  const gpuFresh = Number((gpuAgents.match(/pub const TOAST_FRESH_MS: u64 = ([\d_]+);/)?.[1] ?? "NaN").replace(/_/g, ""));
+  check("both windows call a state fresh for the same ten seconds", [TOAST_FRESH_MS, gpuFresh], [10_000, 10_000]);
+  const listener = main.slice(main.indexOf('listen<{ id: number; agent: AgentInfo | null }>("pty-agent"'));
+  check("a change asks for a toast", /maybeNotifyAgent\(id, prev, agent\)/.test(listener.slice(0, 1500)), true);
+  check("with what it was before", /const prev = agentInfo\.get\(id\);\s*if \(agent\) agentInfo\.set/.test(listener.slice(0, 800)), true);
+  check("and redraws the sidebar", /void renderSidebar\(\);/.test(listener.slice(0, 1500)), true);
+  check("Ctrl+Shift+J jumps, from a terminal and from anywhere", (main.match(/jumpToAgent\(\);/g) || []).length, 2);
+  check("the jump asks nextNeedingYou", /nextNeedingYou\(entries, activeId\)/.test(main), true);
+  check("the sidebar's Agents list is in agentsByNeed's order", /for \(const key of agentsByNeed\(withAgent\)\)/.test(main), true);
+  check("the sidebar redraws when an agent changes", /countdowns, agentsOn \? \[\.\.\.agentInfo\] : \[\]\]/.test(main), true);
+  const lib = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
+  check("the tray follows the agents", /apply_tray_agents\(&handle, agent_attention\(\)\);/.test(lib), true);
+  check("only in sessions a window has open", /"attached"\)\.and_then\(Value::as_bool\) == Some\(true\)/.test(lib), true);
+}
 
 if (failed) { console.log(`\n${failed} agent check(s) failed`); process.exit(1); }
 console.log("\nall agent checks passed");

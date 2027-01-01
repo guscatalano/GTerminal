@@ -99,3 +99,69 @@ export function mostUrgent(infos: Array<AgentInfo | undefined>): AgentInfo | und
   }
   return best;
 }
+// ── attention: toasts, the jump, the Agents list ───────────────────────
+
+/// The Settings switch for toasts. On unless turned off: agent status is
+/// itself opt-in, and someone who turned it on has asked to be told.
+export function agentNotifyEnabled(config: { agent_status?: boolean; agent_notify?: boolean }): boolean {
+  return agentStatusEnabled(config) && config.agent_notify !== false;
+}
+
+/// A toast, or null for none, when a session's agent goes from `prev` to
+/// `next`. Only a change into waiting or finished is worth one, and only
+/// while you are not looking at that session: the tab in front, in a window
+/// that is on screen and focused, has already told you. A blocked agent
+/// asking something new (another permission) is a change too. An agent
+/// this window has not seen before is news only if its state is fresh: a
+/// window that attaches is handed every session's state as it stands, and
+/// what was waiting or finished before it came was told by the window
+/// that was there then.
+export const TOAST_FRESH_MS = 10_000;
+export function agentToast(
+  prev: AgentInfo | undefined,
+  next: AgentInfo | null | undefined,
+  enabled: boolean,
+  where: { active: boolean; visible: boolean; focused: boolean },
+  tabTitle: string,
+  nowMs: number = Date.now(),
+): { title: string; body: string } | null {
+  if (!enabled || !next) return null;
+  if (next.state !== "blocked" && next.state !== "done") return null;
+  if (!prev && nowMs - next.since_ms > TOAST_FRESH_MS) return null;
+  if (prev && prev.state === next.state && (prev.message ?? "") === (next.message ?? "")) return null;
+  if (where.active && where.visible && where.focused) return null;
+  const title = agentBadge(next, true)?.label ?? agentName(next.agent);
+  return { title, body: tabTitle };
+}
+
+/// The sessions that need you, in the order to go to them: waiting ones
+/// first, then finished ones, each oldest first - the one left longest is
+/// the one most likely forgotten.
+export function needingYou<K>(entries: Array<[K, AgentInfo]>): K[] {
+  const rank = (s: AgentState) => (s === "blocked" ? 0 : s === "done" ? 1 : 2);
+  return entries
+    .filter(([, i]) => i.state === "blocked" || i.state === "done")
+    .sort((a, b) => rank(a[1].state) - rank(b[1].state) || a[1].since_ms - b[1].since_ms)
+    .map(([k]) => k);
+}
+
+/// Where "Next agent that needs you" goes from `current`: the first in
+/// needingYou's order, or the one after `current` when you are already on
+/// one, so pressing it again walks the list and comes back round.
+export function nextNeedingYou<K>(entries: Array<[K, AgentInfo]>, current: K | null): K | null {
+  const order = needingYou(entries);
+  if (!order.length) return null;
+  const at = current === null ? -1 : order.indexOf(current);
+  return order[(at + 1) % order.length];
+}
+
+/// The Agents list: every session with an agent, the ones that need you on
+/// top (as needingYou), then working, then the rest, newest change first.
+export function agentsByNeed<K>(entries: Array<[K, AgentInfo]>): K[] {
+  const needing = needingYou(entries);
+  const rest = entries
+    .filter(([k]) => !needing.includes(k))
+    .sort((a, b) => URGENCY[b[1].state] - URGENCY[a[1].state] || b[1].since_ms - a[1].since_ms)
+    .map(([k]) => k);
+  return [...needing, ...rest];
+}
