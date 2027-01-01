@@ -68,6 +68,10 @@ const child = spawn(
     "--remote-allow-origins=*",
     "--no-first-run",
     "--no-default-browser-check",
+    // No crash reporter: nothing here reads its dumps, and its handler is a
+    // process of its own that can outlive the browser (tests/leaks.mjs).
+    "--disable-crash-reporter",
+    "--disable-breakpad",
     "about:blank",
   ],
   { stdio: ["ignore", "ignore", "pipe"] }
@@ -102,13 +106,26 @@ function closeBrowser() {
     }
   });
 }
+// Resolves when the spawned process has exited, or after `ms`.
+function exited(ms) {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    child.once("exit", () => { clearTimeout(t); resolve(); });
+  });
+}
 async function finish(code, html) {
   await closeBrowser();
   try {
     ws && ws.close();
   } catch {}
+  // Let a closing browser finish: where the spawned msedge.exe is the
+  // browser itself (the CI runners), killing it the moment it was told to
+  // close left its crashpad handler and a utility process running, orphans
+  // of a browser already gone. Kill only one that has not gone in 5 s.
+  await exited(5000);
   try {
-    child.kill();
+    if (child.exitCode === null && child.signalCode === null) child.kill();
   } catch {}
   const done = () => {
     // The profile folder goes too. A browser told to close still holds its
