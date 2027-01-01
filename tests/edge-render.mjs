@@ -36,7 +36,9 @@ if (!edge || !url) {
 // A fresh profile per launch, the reason the suites always passed a unique
 // --user-data-dir: a second Edge sharing one can attach to the first, or
 // find it locked, and exit having rendered nothing.
-const userDataDir = mkdtempSync(join(tmpdir(), "gt-cdp-"));
+// GT_CDP_PREFIX names it for a caller that must find its own afterwards:
+// tests/leaks.mjs, checking that nothing of the browser is left behind.
+const userDataDir = mkdtempSync(join(tmpdir(), process.env.GT_CDP_PREFIX || "gt-cdp-"));
 
 const child = spawn(
   edge,
@@ -77,7 +79,31 @@ child.stderr.on("data", (b) => {
 });
 
 let ws;
-function finish(code, html) {
+// Close the browser itself, over CDP. Killing the child is not enough: on
+// Windows the msedge.exe spawned here can hand off to a browser process of
+// its own (parented to explorer.exe, not to us) and exit, so child.kill()
+// hits a process already gone and the real browser - and its eight
+// helpers - lived on, one set per render, thousands over a day of test runs.
+// Browser.close reaches it whichever process it is. It goes over the page's
+// own socket - a second socket opened for it made Node on Windows assert
+// on exit (UV_HANDLE_CLOSING) and die with a crash code - and the exit
+// waits, up to three seconds, for the browser to drop that socket, so the
+// command is known to have arrived.
+function closeBrowser() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.resolve();
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, 3000);
+    ws.addEventListener("close", () => { clearTimeout(t); setImmediate(resolve); }, { once: true });
+    try {
+      ws.send(JSON.stringify({ id: 1e9, method: "Browser.close" }));
+    } catch {
+      clearTimeout(t);
+      resolve();
+    }
+  });
+}
+async function finish(code, html) {
+  await closeBrowser();
   try {
     ws && ws.close();
   } catch {}
@@ -85,10 +111,20 @@ function finish(code, html) {
     child.kill();
   } catch {}
   const done = () => {
-    // Best-effort profile cleanup; Edge may still hold a handle on exit.
-    try {
-      rmSync(userDataDir, { recursive: true, force: true });
-    } catch {}
+    // The profile folder goes too. A browser told to close still holds its
+    // files for a moment, so this retries, with a real wait between tries:
+    // rmSync's own maxRetries did not wait here (Node 24 on Windows), and
+    // every profile folder was left behind in Temp. Up to ten seconds.
+    const end = Date.now() + 10000;
+    for (;;) {
+      try {
+        rmSync(userDataDir, { recursive: true, force: true });
+        break;
+      } catch {
+        if (Date.now() > end) break;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+      }
+    }
     process.exit(code);
   };
   if (html != null) process.stdout.write(html, done);
