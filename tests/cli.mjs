@@ -73,5 +73,12 @@ check("ci.yml hands it to the signed MSIX", /make-msix\.ps1 [^\n]*-CliExe src-ta
 // reporter does, from the same code.
 check("the CLI links the VC++ runtime in", /include!\("\.\.\/core\/vcrt\.rs"\);[\s\S]*static_vcruntime_for\(&\["bins"\]\);/.test(read("src-tauri/cli/build.rs")), true);
 
+// A --bin names every listed package's binaries: "-p core --bin gterminal-report -p
+// gterminal-cli" builds no CLI, and v0.14.0's packaging stopped for want of it.
+for (const wf of [".github/workflows/ci.yml", ".github/workflows/store-publish.yml"]) {
+  const line = read(wf).split(/\r?\n/).find((l) => l.includes("-p gterminal-cli")) ?? "";
+  check(`${wf} builds the CLI binary it packages`, !/--bin /.test(line) || /--bin gterminal-cli\b/.test(line), true);
+}
+
 if (failed) { console.log(`\n${failed} cli check(s) failed`); process.exit(1); }
 console.log("\nall cli checks passed");
